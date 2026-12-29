@@ -285,6 +285,20 @@ def _build_heavy_conv_onnx(*, hidden_channels: int = 32, kernel_size: int = 31) 
     return _wrap_onnx_model(b"".join(graph_parts))
 
 
+def _build_drums_only_onnx() -> bytes:
+    """Build a valid ONNX time-domain model emitting strictly a single 'drums' stem."""
+    w_drums = np.array([[[0.8], [0.0]], [[0.0], [0.8]]], dtype=np.float32)
+    node = _onnx_node("Conv", ["mix", "W_drums"], ["drums"], "conv_drums")
+    graph_proto = (
+        _pb_field_bytes(1, node)
+        + _pb_field_str(2, "drums_only_separator")
+        + _pb_field_bytes(5, _onnx_tensor_f32("W_drums", w_drums))
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "frames"]))
+        + _pb_field_bytes(12, _onnx_value_info("drums", [1, 2, "frames"]))
+    )
+    return _wrap_onnx_model(graph_proto)
+
+
 def _build_invalid_graph_onnx() -> bytes:
     """Valid ModelProto protobuf containing an unknown operator to trigger real InvalidGraph."""
     bad_node = _onnx_node("NonExistentSeparationOp", ["mix"], ["vocals"], "bad_node")
@@ -1300,3 +1314,310 @@ def test_child_entrypoint_restores_previous_sigterm_handler(tmp_path: Path) -> N
         assert signal.getsignal(signal.SIGTERM) == prev_handler
     finally:
         parent_conn.close()
+
+
+def test_subprocess_two_stage_dry_vocal_and_bleed_gate_end_to_end(tmp_path: Path) -> None:
+    """SubprocessStemSeparator wires two_stage_dry_vocal & bleed_gate_enabled with distinct keys."""
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    # Identity-passthrough vocal extractor + side instrumental (model passes stereo vocal mix)
+    # Build a 2-stem ONNX model where 'vocals' keeps center lead + stereo backing + reverb + bleed,
+    # and 'instrumental' carries a quiet side instrument so both stages have genuine DSP signal.
+    sr = 48_000
+    n_frames = int(2.4 * sr)
+    t = np.arange(n_frames, dtype=np.float64) / sr
+
+    # Active lead vocal burst in [0.2s, 0.8s] (center-panned)
+    lead_env = np.where((t >= 0.20) & (t <= 0.80), 1.0, 0.0)
+    lead_sig = 0.45 * lead_env * np.sin(2.0 * np.pi * 620.0 * t)
+
+    # Late decaying reverb tail in [0.82s, 1.35s] (center-panned, decaying exponentially)
+    tail_t = np.maximum(0.0, t - 0.80)
+    reverb_env = np.where((t > 0.80) & (t <= 1.35), 0.14 * np.exp(-tail_t / 0.25), 0.0)
+    reverb_sig = reverb_env * np.sin(2.0 * np.pi * 620.0 * t)
+
+    # Wide stereo backing harmony during [0.2s, 0.8s] (anti-phase L/R)
+    backing_l = 0.25 * lead_env * np.sin(2.0 * np.pi * 930.0 * t)
+    backing_r = -backing_l
+
+    # Faint ghost hi-hat bleed during vocal pause [1.6s, 2.2s] (~-44 dBFS)
+    pause_mask = (t >= 1.60) & (t <= 2.20)
+    ghost_bleed = np.where(pause_mask, 0.004 * np.sin(2.0 * np.pi * 6_500.0 * t), 0.0)
+
+    vocal_l = (lead_sig + reverb_sig + backing_l + ghost_bleed).astype(np.float32)
+    vocal_r = (lead_sig + reverb_sig + backing_r + ghost_bleed).astype(np.float32)
+    stereo_mix = np.stack([vocal_l, vocal_r], axis=1)
+
+    wav_path = tmp_path / "vocal_post_source.wav"
+    soundfile.write(str(wav_path), stereo_mix, sr, subtype="FLOAT")
+    source_sha = compute_file_sha256(wav_path)
+
+    # Identity 2-channel vocal model so extracted vocal == stereo_mix cleanly before post-processing
+    w_ident = np.array([[[1.0], [0.0]], [[0.0], [1.0]]], dtype=np.float32)
+    node = _onnx_node("Conv", ["mix", "W_id"], ["vocals"], "conv_id")
+    graph_proto = (
+        _pb_field_bytes(1, node)
+        + _pb_field_str(2, "identity_vocal_extractor")
+        + _pb_field_bytes(5, _onnx_tensor_f32("W_id", w_ident))
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "frames"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "frames"]))
+    )
+    ref, _ = _register_and_install_onnx(
+        model_mgr,
+        "vocal-post-onnx",
+        "vocal_post_onnx.onnx",
+        _wrap_onnx_model(graph_proto),
+        output_stems=(StemKind.VOCALS,),
+    )
+
+    cfg = SeparationEngineConfig(
+        segment_frames=8_192,
+        chunk_frames=n_frames,
+        crossfade_frames=512,
+        prefer_gpu=False,
+    )
+    raw_params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+        two_stage_dry_vocal=False,
+        bleed_gate_enabled=False,
+    )
+    dry_params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=False,
+    )
+    gate_params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+        two_stage_dry_vocal=False,
+        bleed_gate_enabled=True,
+    )
+    both_params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=True,
+    )
+
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=cfg,
+        max_workers=2,
+    ) as separator:
+        # 1. Raw extraction baseline
+        raw_keys = separator.separate(wav_path, source_sha, raw_params, [StemKind.VOCALS])
+        raw_vocal = np.array(cache_store.open_memmap(raw_keys[StemKind.VOCALS]))
+
+        # 2. two_stage_dry_vocal=True populates LEAD_VOCALS, VOCALS, and BACKING_VOCALS
+        dry_keys = separator.separate(
+            wav_path,
+            source_sha,
+            dry_params,
+            [StemKind.VOCALS, StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS],
+        )
+        assert dry_keys[StemKind.VOCALS].digest() != raw_keys[StemKind.VOCALS].digest()
+        dry_telemetry = separator.last_telemetry
+        assert dry_telemetry is not None
+        assert dry_telemetry.two_stage_dry_vocal is True
+        assert dry_telemetry.bleed_gate_enabled is False
+
+        dry_voc = np.array(cache_store.open_memmap(dry_keys[StemKind.VOCALS]))
+        dry_lead = np.array(cache_store.open_memmap(dry_keys[StemKind.LEAD_VOCALS]))
+        backing = np.array(cache_store.open_memmap(dry_keys[StemKind.BACKING_VOCALS]))
+        np.testing.assert_array_equal(dry_voc, dry_lead)
+
+        # Reverb tail [0.95s..1.30s] is attenuated vs raw vocal; backing harmony captured separately
+        tail_lo, tail_hi = int(0.95 * sr), int(1.30 * sr)
+        raw_tail_rms = float(np.sqrt(np.mean(raw_vocal[tail_lo:tail_hi] ** 2)))
+        dry_tail_rms = float(np.sqrt(np.mean(dry_lead[tail_lo:tail_hi] ** 2)))
+        assert dry_tail_rms < raw_tail_rms * 0.75
+        backing_active_rms = float(np.sqrt(np.mean(backing[int(0.30 * sr) : int(0.70 * sr)] ** 2)))
+        assert backing_active_rms > 0.10
+
+        # 3. bleed_gate_enabled=True attenuates faint vocal-pause ghost bleed under distinct key
+        gate_keys = separator.separate(wav_path, source_sha, gate_params, [StemKind.VOCALS])
+        assert gate_keys[StemKind.VOCALS].digest() not in {
+            raw_keys[StemKind.VOCALS].digest(),
+            dry_keys[StemKind.VOCALS].digest(),
+        }
+        gate_telemetry = separator.last_telemetry
+        assert gate_telemetry is not None
+        assert gate_telemetry.bleed_gate_enabled is True
+
+        gated_voc = np.array(cache_store.open_memmap(gate_keys[StemKind.VOCALS]))
+        pause_lo, pause_hi = int(1.75 * sr), int(2.15 * sr)
+        raw_pause_rms = float(np.sqrt(np.mean(raw_vocal[pause_lo:pause_hi] ** 2)))
+        gated_pause_rms = float(np.sqrt(np.mean(gated_voc[pause_lo:pause_hi] ** 2)))
+        assert gated_pause_rms < raw_pause_rms * 0.25
+
+        # Active lead vocal burst [0.35s..0.70s] remains strong
+        act_lo, act_hi = int(0.35 * sr), int(0.70 * sr)
+        gated_act_rms = float(np.sqrt(np.mean(gated_voc[act_lo:act_hi] ** 2)))
+        assert gated_act_rms > 0.25
+
+        # 4. Both flags enabled simultaneously produce a fourth distinct cached artifact
+        both_keys = separator.separate(
+            wav_path,
+            source_sha,
+            both_params,
+            [StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS],
+        )
+        assert both_keys[StemKind.LEAD_VOCALS].digest() != dry_keys[StemKind.LEAD_VOCALS].digest()
+        both_telemetry = separator.last_telemetry
+        assert both_telemetry is not None
+        assert both_telemetry.two_stage_dry_vocal is True
+        assert both_telemetry.bleed_gate_enabled is True
+
+        # 5. Interference-assisted bleed gating with a 2-stem model emitting INSTRUMENTAL
+        two_stem_ref, _ = _register_and_install_onnx(
+            model_mgr,
+            "two-stem-bleed-onnx",
+            "two_stem_bleed_onnx.onnx",
+            _build_time_domain_mid_side_onnx(),
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        )
+        two_stem_gate_params = StemSeparationParams(
+            model_id=two_stem_ref.model_id,
+            model_sha256=two_stem_ref.sha256,
+            sample_rate_hz=sr,
+            overlap=2,
+            bleed_gate_enabled=True,
+        )
+        two_stem_keys = separator.separate(
+            wav_path,
+            source_sha,
+            two_stem_gate_params,
+            [StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        )
+        assert cache_store.contains(two_stem_keys[StemKind.VOCALS])
+        assert cache_store.contains(two_stem_keys[StemKind.INSTRUMENTAL])
+        two_stem_telemetry = separator.last_telemetry
+        assert two_stem_telemetry is not None
+        assert two_stem_telemetry.bleed_gate_enabled is True
+
+
+def test_two_stage_dry_vocal_errors_when_model_produces_no_vocal_stem(tmp_path: Path) -> None:
+    """two_stage_dry_vocal=True must raise AudioProcessingError before caching if no vocal stem."""
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    drums_ref, _ = _register_and_install_onnx(
+        model_mgr,
+        "drums-only-onnx",
+        "drums_only_onnx.onnx",
+        _build_drums_only_onnx(),
+        output_stems=(StemKind.DRUMS,),
+    )
+
+    wav_path = tmp_path / "drums_only.wav"
+    soundfile.write(str(wav_path), np.ones((2_048, 2), dtype=np.float32) * 0.2, 48_000)
+    src_sha = compute_file_sha256(wav_path)
+
+    params = StemSeparationParams(
+        model_id=drums_ref.model_id,
+        model_sha256=drums_ref.sha256,
+        sample_rate_hz=48_000,
+        overlap=2,
+        two_stage_dry_vocal=True,
+    )
+
+    with (
+        SubprocessStemSeparator(
+            model_manager=model_mgr,
+            cache_store=cache_store,
+            engine_config=SeparationEngineConfig(
+                segment_frames=1_024, chunk_frames=4_096, crossfade_frames=256, prefer_gpu=False
+            ),
+            max_workers=1,
+        ) as separator,
+        pytest.raises(AudioProcessingError, match="two_stage_dry_vocal=True"),
+    ):
+        separator.separate(wav_path, src_sha, params, [StemKind.DRUMS])
+
+    # Nothing was written to DiskStemCacheStore before the error
+    assert cache_store.total_cache_bytes() == 0
+
+
+def test_concurrent_spawned_workers_share_tight_cache_quota_safely(tmp_path: Path) -> None:
+    """Two concurrent spawned workers sharing a tight cache_quota_bytes never race or exceed it."""
+    # Each 2,048-frame stereo float32 stem is 16,384 bytes -> quota 36,000 fits at most 2 stems.
+    quota_bytes = 36_000
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+        cache_quota_bytes=quota_bytes,
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    ref, model_path = _register_and_install_onnx(
+        model_mgr,
+        "quota-race-onnx",
+        "quota_race_onnx.onnx",
+        _build_time_domain_mid_side_onnx(),
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+
+    sr = 48_000
+    wav_paths: list[tuple[Path, str]] = []
+    for idx in range(2):
+        rng = np.random.default_rng(idx + 10)
+        sig = (0.3 * rng.standard_normal((2_048, 2))).astype(np.float32)
+        wp = tmp_path / f"track_{idx}.wav"
+        soundfile.write(str(wp), sig, sr, subtype="FLOAT")
+        wav_paths.append((wp, compute_file_sha256(wp)))
+
+    params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+    )
+    cfg = SeparationEngineConfig(
+        segment_frames=1_024, chunk_frames=4_096, crossfade_frames=256, prefer_gpu=False
+    )
+
+    with SeparationWorkerPool(max_workers=2) as pool:
+        jobs = [
+            pool.submit(
+                source_path=wp,
+                source_audio_sha256=sha,
+                params=params,
+                stems=[StemKind.VOCALS, StemKind.INSTRUMENTAL],
+                model_path=model_path,
+                model_checkpoint=ref,
+                cache_dir=cache_store.cache_dir,
+                cache_quota_bytes=quota_bytes,
+                config=cfg,
+            )
+            for wp, sha in wav_paths
+        ]
+        results = [job.result(timeout=30.0) for job in jobs]
+
+    assert len(results) == 2
+    assert all(j.state is JobState.SUCCEEDED for j in jobs)
+    assert cache_store.total_cache_bytes() <= quota_bytes
+    assert cache_store.total_cache_bytes() > 0

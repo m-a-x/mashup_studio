@@ -224,7 +224,9 @@ def _validate_safe_filename(filename: str) -> str:
 
 _EXCLUDED_SEPARATOR_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("htdemucs", re.compile(r"(?<![a-z0-9])ht[-_.\s]+demucs(?![a-z])")),
+    ("htdemucs", re.compile(r"(?<![a-z0-9])demucs[-_.\s]+ht(?![a-z])")),
     ("madmom", re.compile(r"(?<![a-z0-9])mad[-_.\s]+mom(?![a-z])")),
+    ("becruily", re.compile(r"(?<![a-z0-9])be[-_.\s]+cruily(?![a-z])")),
     ("deformer", re.compile(r"(?<![a-z0-9])de[-_.\s]+former(?![a-z])")),
 )
 
@@ -677,6 +679,7 @@ class ModelManager:
         models_dir: Path | None = None,
         allow_gpl_external_data: bool = False,
         allow_unstated_verify: bool = False,
+        allow_insecure_schemes: bool = False,
         include_builtin_catalog: bool = True,
     ) -> None:
         if models_dir is not None:
@@ -699,6 +702,7 @@ class ModelManager:
 
         self._allow_gpl_external_data = bool(allow_gpl_external_data)
         self._allow_unstated_verify = bool(allow_unstated_verify)
+        self._allow_insecure_schemes = bool(allow_insecure_schemes)
         self._catalog: dict[str, ModelCatalogEntry] = {}
 
         if include_builtin_catalog:
@@ -724,6 +728,10 @@ class ModelManager:
     @property
     def allow_unstated_verify(self) -> bool:
         return self._allow_unstated_verify
+
+    @property
+    def allow_insecure_schemes(self) -> bool:
+        return self._allow_insecure_schemes
 
     @property
     def allowed_tiers(self) -> frozenset[ModelLicenseTier]:
@@ -889,7 +897,13 @@ class ModelManager:
         finally:
             tmp_notice.unlink(missing_ok=True)
 
-    def _default_url_download(self, entry: ModelCatalogEntry, tmp_dest: Path) -> None:
+    def _default_url_download(
+        self,
+        entry: ModelCatalogEntry,
+        tmp_dest: Path,
+        *,
+        allow_insecure_schemes: bool = False,
+    ) -> None:
         url = entry.download_url
         if not url:
             raise CacheIntegrityError(
@@ -897,9 +911,12 @@ class ModelManager:
                 "a custom downloader callable."
             )
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in {"https", "http", "file"}:
+        allowed_schemes = {"https", "http", "file"} if allow_insecure_schemes else {"https"}
+        if parsed.scheme not in allowed_schemes:
             raise ContractValidationError(
-                f"Unsupported download URL scheme {parsed.scheme!r} for model {entry.model_id!r}."
+                f"Unsupported or insecure download URL scheme {parsed.scheme!r} for model "
+                f"{entry.model_id!r}; only {sorted(allowed_schemes)} permitted "
+                "(use install_from_file for local paths or pass allow_insecure_schemes=True)."
             )
         with urllib.request.urlopen(url, timeout=30.0) as response, tmp_dest.open("wb") as out_fh:
             shutil.copyfileobj(response, out_fh, length=_HASH_CHUNK_BYTES)
@@ -936,6 +953,7 @@ class ModelManager:
         source_path: Path | str | None = None,
         overwrite: bool = False,
         quarantine_corrupted: bool = False,
+        allow_insecure_schemes: bool | None = None,
     ) -> InstalledModel:
         """Atomically download/install a Track-B checkpoint with streaming SHA-256 verification."""
         if downloader is not None and source_path is not None:
@@ -980,7 +998,16 @@ class ModelManager:
                 )
 
         tmp_path = self._models_dir / f".{entry.filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        fetch = self._default_url_download if downloader is None else downloader
+        insecure_ok = (
+            self._allow_insecure_schemes
+            if allow_insecure_schemes is None
+            else bool(allow_insecure_schemes)
+        )
+        fetch: ModelDownloader = (
+            (lambda e, dst: self._default_url_download(e, dst, allow_insecure_schemes=insecure_ok))
+            if downloader is None
+            else downloader
+        )
 
         try:
             fetch(entry, tmp_path)

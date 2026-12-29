@@ -32,6 +32,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ import numpy as np
 
 from mashup_studio.app import PlatformDirectoryProvider
 from mashup_studio.contracts import (
+    DEFAULT_SAMPLE_RATE_HZ,
     AppDirectoryLayout,
     AudioProcessingError,
     CacheIntegrityError,
@@ -61,9 +63,10 @@ from mashup_studio.model_manager import (
     compute_streaming_sha256,
     validate_track_b_model,
 )
+from mashup_studio.stem_post import apply_wiener_bleed_gate, extract_dry_lead_vocal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from multiprocessing.connection import Connection
     from multiprocessing.context import SpawnProcess
     from types import FrameType
@@ -248,6 +251,8 @@ class SeparationInferenceTelemetry:
     hop_frames: int
     input_domain: ModelInputDomain
     session_telemetry: SeparationSessionTelemetry
+    two_stage_dry_vocal: bool = False
+    bleed_gate_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +344,83 @@ def _ensure_stereo_f32(audio: NDArray[np.float32]) -> NDArray[np.float32]:
 # 1. DiskStemCacheStore (Conforming to contracts.StemCacheStore Protocol)
 # ---------------------------------------------------------------------------
 
+_INPROC_QUOTA_LOCKS_GUARD = threading.Lock()
+_INPROC_QUOTA_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_inproc_quota_lock(stems_root: Path) -> threading.Lock:
+    resolved = stems_root.resolve()
+    with _INPROC_QUOTA_LOCKS_GUARD:
+        lock = _INPROC_QUOTA_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _INPROC_QUOTA_LOCKS[resolved] = lock
+        return lock
+
+
+class _FcntlModuleProtocol(Protocol):
+    LOCK_EX: int
+    LOCK_UN: int
+
+    def flock(self, fd: int, operation: int) -> None: ...
+
+
+class _MsvcrtModuleProtocol(Protocol):
+    LK_NBLCK: int
+    LK_UNLCK: int
+
+    def locking(self, fd: int, mode: int, nbytes: int) -> None: ...
+
+
+@contextlib.contextmanager
+def _cross_process_quota_lock(stems_root: Path) -> Generator[None]:
+    """Serialize cache quota enforcement across threads and spawned OS worker processes."""
+    stems_root.mkdir(parents=True, exist_ok=True)
+    lock_path = stems_root / ".quota.lock"
+    thread_lock = _get_inproc_quota_lock(stems_root)
+
+    with thread_lock:
+        fcntl_mod: _FcntlModuleProtocol | None = None
+        try:
+            fcntl_mod = cast("_FcntlModuleProtocol", importlib.import_module("fcntl"))
+        except ImportError:
+            fcntl_mod = None
+
+        if fcntl_mod is not None:
+            with lock_path.open("a+b") as lock_fh:
+                fcntl_mod.flock(lock_fh.fileno(), fcntl_mod.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl_mod.flock(lock_fh.fileno(), fcntl_mod.LOCK_UN)
+            return
+
+        msvcrt_mod = cast("_MsvcrtModuleProtocol", importlib.import_module("msvcrt"))
+        with lock_path.open("a+b") as lock_fh:
+            if lock_fh.tell() == 0:
+                lock_fh.write(b"\x00")
+                lock_fh.flush()
+            lock_fh.seek(0)
+            deadline = time.monotonic() + 30.0
+            locked = False
+            while True:
+                try:
+                    msvcrt_mod.locking(lock_fh.fileno(), msvcrt_mod.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                if locked:
+                    with contextlib.suppress(OSError):
+                        lock_fh.seek(0)
+                        msvcrt_mod.locking(lock_fh.fileno(), msvcrt_mod.LK_UNLCK, 1)
+
 
 class DiskStemCacheStore:
     """Content-addressed disk stem cache with zero-copy ``numpy.memmap`` access."""
@@ -426,12 +508,11 @@ class DiskStemCacheStore:
                     total += path.stat().st_size
         return total
 
-    def evict_to_quota(
+    def _evict_to_quota_locked(
         self,
         *,
         protected_paths: frozenset[Path] = frozenset(),
     ) -> tuple[Path, ...]:
-        """Evict oldest cached ``.f32`` stems until footprint fits within ``cache_quota_bytes``."""
         if self._quota_bytes is None:
             return ()
         root = self.stems_dir
@@ -442,9 +523,9 @@ class DiskStemCacheStore:
         total = 0
         protected_resolved = {p.resolve() for p in protected_paths}
         for path in root.rglob("*.f32"):
-            if not path.is_file():
-                continue
             try:
+                if not path.is_file():
+                    continue
                 st = path.stat()
             except OSError:
                 continue
@@ -464,15 +545,31 @@ class DiskStemCacheStore:
                 continue
             try:
                 path.unlink()
+            except FileNotFoundError:
                 total -= size
-                evicted.append(path)
-                # Remove empty shard directory cleanly if possible
-                with contextlib.suppress(OSError):
-                    if path.parent != root and not any(path.parent.iterdir()):
-                        path.parent.rmdir()
+                continue
             except OSError:
                 continue
+            total -= size
+            evicted.append(path)
+            # Remove empty shard directory cleanly if possible
+            with contextlib.suppress(OSError):
+                if path.parent != root and not any(path.parent.iterdir()):
+                    path.parent.rmdir()
         return tuple(evicted)
+
+    def evict_to_quota(
+        self,
+        *,
+        protected_paths: frozenset[Path] = frozenset(),
+    ) -> tuple[Path, ...]:
+        """Evict oldest cached ``.f32`` stems until footprint fits within ``cache_quota_bytes``."""
+        if self._quota_bytes is None:
+            return ()
+        if not self.stems_dir.exists():
+            return ()
+        with _cross_process_quota_lock(self.stems_dir):
+            return self._evict_to_quota_locked(protected_paths=protected_paths)
 
     def put_stem(self, key: StemCacheKey, audio: NDArray[np.float32]) -> Path:
         """Atomically write a 32-bit float stem file and enforce optional cache quota."""
@@ -482,8 +579,11 @@ class DiskStemCacheStore:
                 f"Mono DiskStemCacheStore cannot store {arr.shape[1]}-channel audio."
             )
         path = self.resolve_path(key)
-        written = write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
-        if self._quota_bytes is not None:
+        if self._quota_bytes is None:
+            return write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
+
+        with _cross_process_quota_lock(self.stems_dir):
+            written = write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
             file_size = written.stat().st_size
             if file_size > self._quota_bytes:
                 written.unlink(missing_ok=True)
@@ -491,8 +591,8 @@ class DiskStemCacheStore:
                     f"Stem artifact {written.name} ({file_size} bytes) exceeds configured "
                     f"cache_quota_bytes ({self._quota_bytes} bytes)."
                 )
-            self.evict_to_quota(protected_paths=frozenset({written}))
-        return written
+            self._evict_to_quota_locked(protected_paths=frozenset({written}))
+            return written
 
     def open_memmap(self, key: StemCacheKey) -> np.memmap[tuple[int, ...], np.dtype[np.float32]]:
         """Open a cached stem file via zero-copy read-only ``numpy.memmap``."""
@@ -1323,6 +1423,9 @@ class OnnxStemEngine:
         segment: NDArray[np.float32],
         requested_stems: tuple[StemKind, ...],
         phase_exact_subtraction: bool,
+        *,
+        two_stage_dry_vocal: bool = False,
+        bleed_gate_enabled: bool = False,
     ) -> dict[StemKind, NDArray[np.float32]]:
         inputs = self._handle.session.get_inputs()
         input_meta = inputs[0]
@@ -1350,6 +1453,8 @@ class OnnxStemEngine:
             mix_segment=segment,
             requested_stems=requested_stems,
             phase_exact_subtraction=phase_exact_subtraction,
+            two_stage_dry_vocal=two_stage_dry_vocal,
+            bleed_gate_enabled=bleed_gate_enabled,
         )
 
     def _extract_segment_stems_stft(
@@ -1357,6 +1462,9 @@ class OnnxStemEngine:
         segment: NDArray[np.float32],
         requested_stems: tuple[StemKind, ...],
         phase_exact_subtraction: bool,
+        *,
+        two_stage_dry_vocal: bool = False,
+        bleed_gate_enabled: bool = False,
     ) -> dict[StemKind, NDArray[np.float32]]:
         seg_len, channels = segment.shape
         spec = numpy_stft(
@@ -1406,6 +1514,8 @@ class OnnxStemEngine:
             mix_segment=segment,
             requested_stems=requested_stems,
             phase_exact_subtraction=phase_exact_subtraction,
+            two_stage_dry_vocal=two_stage_dry_vocal,
+            bleed_gate_enabled=bleed_gate_enabled,
         )
 
     def _to_segment_f32(
@@ -1586,14 +1696,17 @@ class OnnxStemEngine:
         mix_segment: NDArray[np.float32],
         requested_stems: tuple[StemKind, ...],
         phase_exact_subtraction: bool,
+        two_stage_dry_vocal: bool = False,
+        bleed_gate_enabled: bool = False,
     ) -> dict[StemKind, NDArray[np.float32]]:
         # Enforce phase-exact polarity-inverted vocal subtraction whenever instrumental
         # is requested with phase_exact_subtraction=True (per docs/SPEC.md), even when
         # a 2-stem model also emits a direct neural instrumental output.
         if (
             phase_exact_subtraction
-            and StemKind.INSTRUMENTAL in requested_stems
+            and (StemKind.INSTRUMENTAL in requested_stems or bleed_gate_enabled)
             and StemKind.VOCALS in produced
+            and (StemKind.INSTRUMENTAL in requested_stems or StemKind.INSTRUMENTAL in produced)
         ):
             produced[StemKind.INSTRUMENTAL] = np.ascontiguousarray(
                 mix_segment + (-produced[StemKind.VOCALS]), dtype=np.float32
@@ -1608,26 +1721,60 @@ class OnnxStemEngine:
                 mix_segment + (-produced[StemKind.INSTRUMENTAL]), dtype=np.float32
             )
 
-        missing = [s for s in requested_stems if s not in produced]
+        deferred_stems: frozenset[StemKind] = frozenset()
+        extra_keep: list[StemKind] = []
+        if two_stage_dry_vocal:
+            vocal_src = (
+                StemKind.VOCALS
+                if StemKind.VOCALS in produced
+                else (StemKind.LEAD_VOCALS if StemKind.LEAD_VOCALS in produced else None)
+            )
+            if vocal_src is None:
+                raise AudioProcessingError(
+                    f"two_stage_dry_vocal=True requires model {self._model_path.name} to produce "
+                    "a vocal stem (vocals or lead_vocals), but it produced only: "
+                    f"{[s.value for s in produced]}."
+                )
+            extra_keep.append(vocal_src)
+            deferred_stems = frozenset(
+                {StemKind.VOCALS, StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS}
+            )
+
+        if bleed_gate_enabled and StemKind.INSTRUMENTAL in produced:
+            extra_keep.append(StemKind.INSTRUMENTAL)
+
+        missing = [s for s in requested_stems if s not in produced and s not in deferred_stems]
         if missing:
             raise AudioProcessingError(
                 f"ONNX model {self._model_path.name} did not produce requested stem(s): "
                 f"{[s.value for s in missing]} (available: {[s.value for s in produced]})."
             )
-        return {stem: produced[stem] for stem in requested_stems}
+
+        result: dict[StemKind, NDArray[np.float32]] = {}
+        for stem in requested_stems:
+            if stem in produced:
+                result[stem] = produced[stem]
+        for stem in extra_keep:
+            if stem in produced and stem not in result:
+                result[stem] = produced[stem]
+        return result
 
     def separate_array(
         self,
         audio: NDArray[np.float32],
         *,
         stems: Sequence[StemKind],
+        sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ,
         overlap: int | OverlapMode = OverlapMode.BALANCED,
         phase_exact_subtraction: bool = True,
+        two_stage_dry_vocal: bool = False,
+        bleed_gate_enabled: bool = False,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> SeparationOutput:
-        """Run chunked, overlap-add ONNX separation on a stereo float32 audio array."""
+        """Run chunked, overlap-add ONNX separation and optional Track-B post-processing."""
         if not stems:
             raise ContractValidationError("stems must contain at least one StemKind.")
+        sr = _require_positive_int(sample_rate_hz, "sample_rate_hz")
         requested = tuple(dict.fromkeys(stems))
         ov = validate_overlap(overlap)
         stereo = _ensure_stereo_f32(audio)
@@ -1654,14 +1801,14 @@ class OnnxStemEngine:
             chunk_plans.append((chunk, hop, starts))
             total_passes += len(starts)
 
-        per_stem_chunks: dict[StemKind, list[NDArray[np.float32]]] = {s: [] for s in requested}
+        per_stem_chunks: dict[StemKind, list[NDArray[np.float32]]] = {}
         completed_passes = 0
         hop_used = seg_frames // ov
 
         for chunk, _chunk_hop, starts in chunk_plans:
             chunk_audio = chunk.audio
             chunk_len = int(chunk_audio.shape[0])
-            acc_buffers = {s: np.zeros((chunk_len, channels), dtype=np.float64) for s in requested}
+            acc_buffers: dict[StemKind, NDArray[np.float64]] = {}
             weight_acc = np.zeros(chunk_len, dtype=np.float64)
 
             for start in starts:
@@ -1674,19 +1821,29 @@ class OnnxStemEngine:
 
                 if self._resolved_domain is ModelInputDomain.STFT:
                     seg_out = self._extract_segment_stems_stft(
-                        seg_in, requested, phase_exact_subtraction
+                        seg_in,
+                        requested,
+                        phase_exact_subtraction,
+                        two_stage_dry_vocal=two_stage_dry_vocal,
+                        bleed_gate_enabled=bleed_gate_enabled,
                     )
                 else:
                     seg_out = self._extract_segment_stems_time(
-                        seg_in, requested, phase_exact_subtraction
+                        seg_in,
+                        requested,
+                        phase_exact_subtraction,
+                        two_stage_dry_vocal=two_stage_dry_vocal,
+                        bleed_gate_enabled=bleed_gate_enabled,
                     )
 
                 w_slice_1d = win_1d[:valid_len]
                 w_slice_2d = win_2d[:valid_len]
                 weight_acc[start : start + valid_len] += w_slice_1d
-                for stem_kind in requested:
+                for stem_kind, stem_seg in seg_out.items():
+                    if stem_kind not in acc_buffers:
+                        acc_buffers[stem_kind] = np.zeros((chunk_len, channels), dtype=np.float64)
                     acc_buffers[stem_kind][start : start + valid_len] += (
-                        seg_out[stem_kind][:valid_len].astype(np.float64, copy=False) * w_slice_2d
+                        stem_seg[:valid_len].astype(np.float64, copy=False) * w_slice_2d
                     )
 
                 completed_passes += 1
@@ -1694,22 +1851,58 @@ class OnnxStemEngine:
                     progress_callback(completed_passes, total_passes)
 
             inv_weights = (1.0 / np.maximum(weight_acc, 1e-12))[:, np.newaxis]
-            for stem_kind in requested:
-                normalized = np.ascontiguousarray(
-                    acc_buffers[stem_kind] * inv_weights, dtype=np.float32
-                )
-                per_stem_chunks[stem_kind].append(normalized)
+            for stem_kind, buf in acc_buffers.items():
+                normalized = np.ascontiguousarray(buf * inv_weights, dtype=np.float32)
+                per_stem_chunks.setdefault(stem_kind, []).append(normalized)
 
         stitched_stems: dict[StemKind, NDArray[np.float32]] = {}
-        for stem_kind in requested:
+        for stem_kind, stem_chunks in per_stem_chunks.items():
             stitched_stems[stem_kind] = stitch_crossfaded_chunks(
-                per_stem_chunks[stem_kind],
+                stem_chunks,
                 crossfade_frames=self._config.crossfade_frames,
                 total_frames=total_frames,
             )
 
+        # Post-processing Stage 1: Two-Stage Dry Lead Acapella (Karaoke -> Dereverb)
+        if two_stage_dry_vocal:
+            vocal_audio = (
+                stitched_stems[StemKind.VOCALS]
+                if StemKind.VOCALS in stitched_stems
+                else stitched_stems.get(StemKind.LEAD_VOCALS)
+            )
+            if vocal_audio is None:
+                raise AudioProcessingError(
+                    "two_stage_dry_vocal=True requires an extracted vocal stem "
+                    "(vocals or lead_vocals), but none was produced."
+                )
+            dry_result = extract_dry_lead_vocal(vocal_audio, sample_rate_hz=sr)
+            stitched_stems[StemKind.LEAD_VOCALS] = dry_result.dry_lead_vocals
+            if StemKind.VOCALS in requested or StemKind.VOCALS in stitched_stems:
+                stitched_stems[StemKind.VOCALS] = dry_result.dry_lead_vocals
+            if StemKind.BACKING_VOCALS in requested:
+                stitched_stems[StemKind.BACKING_VOCALS] = dry_result.backing_vocals
+
+        # Post-processing Stage 2: 10-second Chunked Wiener Soft-Mask + RMS Bleed Gate
+        if bleed_gate_enabled:
+            interference = stitched_stems.get(StemKind.INSTRUMENTAL)
+            gated_by_buf_id: dict[int, NDArray[np.float32]] = {}
+            for vocal_kind in (StemKind.VOCALS, StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS):
+                if vocal_kind in requested and vocal_kind in stitched_stems:
+                    vocal_buf = stitched_stems[vocal_kind]
+                    buf_id = id(vocal_buf)
+                    gated = gated_by_buf_id.get(buf_id)
+                    if gated is None:
+                        gated = apply_wiener_bleed_gate(
+                            vocal_buf,
+                            sample_rate_hz=sr,
+                            interference_audio=interference,
+                        )
+                        gated_by_buf_id[buf_id] = gated
+                    stitched_stems[vocal_kind] = gated
+
+        final_stems = {stem: stitched_stems[stem] for stem in requested}
         return SeparationOutput(
-            stems=stitched_stems,
+            stems=final_stems,
             telemetry=SeparationInferenceTelemetry(
                 forward_passes=completed_passes,
                 chunk_count=len(chunks),
@@ -1718,6 +1911,8 @@ class OnnxStemEngine:
                 hop_frames=hop_used,
                 input_domain=self._resolved_domain,
                 session_telemetry=self._handle.telemetry,
+                two_stage_dry_vocal=two_stage_dry_vocal,
+                bleed_gate_enabled=bleed_gate_enabled,
             ),
         )
 
@@ -1824,8 +2019,11 @@ def _separation_child_entrypoint(
         output = engine.separate_array(
             decoded.audio,
             stems=payload.stems,
+            sample_rate_hz=payload.params.sample_rate_hz,
             overlap=payload.params.overlap,
             phase_exact_subtraction=payload.params.phase_exact_subtraction,
+            two_stage_dry_vocal=payload.params.two_stage_dry_vocal,
+            bleed_gate_enabled=payload.params.bleed_gate_enabled,
             progress_callback=_report_progress,
         )
 
@@ -2206,16 +2404,16 @@ class SeparationWorkerPool:
 
     @staticmethod
     def _terminate_process(proc: SpawnProcess, *, grace_seconds: float) -> None:
-        if proc.is_alive():
-            with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ValueError):
+            if proc.is_alive():
                 proc.terminate()
             proc.join(timeout=max(0.05, grace_seconds))
-        if proc.is_alive():
-            with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ValueError):
+            if proc.is_alive():
                 proc.kill()
             proc.join(timeout=2.0)
-        if not proc.is_alive():
-            with contextlib.suppress(ValueError, OSError):
+        with contextlib.suppress(ValueError, OSError):
+            if not proc.is_alive():
                 proc.join(timeout=0.0)
 
     def _cancel_job(self, job: SeparationJob, *, grace_seconds: float) -> bool:
@@ -2242,14 +2440,16 @@ class SeparationWorkerPool:
                 child_pid = job._worker_pid
 
         # Signal immediate termination outside pool lock; watcher thread owns proc.join()
-        if proc is not None and proc.is_alive():
-            with contextlib.suppress(OSError):
-                proc.terminate()
+        if proc is not None:
+            with contextlib.suppress(OSError, ValueError):
+                if proc.is_alive():
+                    proc.terminate()
         if watcher is not None and watcher is not threading.current_thread():
             watcher.join(timeout=max(2.0, grace_seconds + 2.5))
-            if proc is not None and proc.is_alive():
-                with contextlib.suppress(OSError):
-                    proc.kill()
+            if proc is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    if proc.is_alive():
+                        proc.kill()
                 watcher.join(timeout=2.0)
         if child_pid is not None:
             _cleanup_pid_temp_files(Path(job._payload.cache_dir), child_pid)
