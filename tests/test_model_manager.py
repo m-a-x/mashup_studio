@@ -216,11 +216,25 @@ def test_opt_in_gpl_external_data_and_unstated_verify_tiers(tmp_path: Path) -> N
         ("deformer-v1", "model.onnx"),
         ("ht-demucs", "ht-demucs.onnx"),
         ("ht_demucs", "ht_demucs_ft.onnx"),
+        ("demucs_ht", "demucs_ht_6s.onnx"),
+        ("demucs-ht", "model.onnx"),
         ("meta-ht.demucs-6s", "weights.onnx"),
+        ("be-cruily", "be-cruily.ckpt"),
+        ("be_cruily", "be_cruily_roformer.onnx"),
+        ("HT__DEMUCS", "HT__DEMUCS.onnx"),
+        ("mad__mom", "mad__mom.onnx"),
+        ("de__former", "de__former.onnx"),
+        ("htdemucsv4", "htdemucsv4.onnx"),
+        ("madmomv2", "madmomv2.onnx"),
+        ("deformerv1", "deformerv1.onnx"),
+        ("sucialv1", "sucialv1.onnx"),
+        ("becruilyv1", "becruilyv1.onnx"),
         ("mad-mom", "mad-mom.onnx"),
         ("mad_mom_dbn", "beats.onnx"),
         ("de-former", "de-former.ckpt"),
         ("de_former_v2", "vocals.onnx"),
+        ("innocent-looking-id", "be-cruily_v2.onnx"),
+        ("innocent-looking-id", "demucs_ht_v4.onnx"),
         ("innocent-looking-id", "ht-demucs_ft.onnx"),
         ("innocent-looking-id", "mad_mom_rnn.onnx"),
         ("innocent-looking-id", "de-former_v1.onnx"),
@@ -503,6 +517,63 @@ def test_separator_regex_does_not_false_positive_on_permissive_names(tmp_path: P
         )
         registered = mgr.register_model(ref)
         assert registered.model_id == model_id
+
+
+def test_default_url_download_rejects_insecure_schemes_unless_opted_in(tmp_path: Path) -> None:
+    payload = b"local-file-scheme-checkpoint-bytes"
+    local_file = tmp_path / "local_ckpt.onnx"
+    local_file.write_bytes(payload)
+    file_url = local_file.as_uri()
+    digest = _sha256_bytes(payload)
+
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    http_ref = ModelCheckpointRef(
+        model_id="mit-http-model",
+        filename="mit_http_model.onnx",
+        sha256=digest,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(http_ref, download_url="http://example.invalid/mit_http_model.onnx")
+
+    file_ref = ModelCheckpointRef(
+        model_id="mit-file-url-model",
+        filename="mit_file_url_model.onnx",
+        sha256=digest,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(file_ref, download_url=file_url)
+
+    # Default policy rejects both http:// and file:// schemes
+    with pytest.raises(ContractValidationError, match="insecure download URL scheme"):
+        mgr.download_model("mit-http-model")
+    with pytest.raises(ContractValidationError, match="insecure download URL scheme"):
+        mgr.download_model("mit-file-url-model")
+
+    # Local files remain cleanly installable via install_from_file without insecure URL opt-in
+    installed_local = mgr.install_from_file("mit-file-url-model", local_file)
+    assert installed_local.verified is True
+    assert installed_local.path.read_bytes() == payload
+
+    # Explicit opt-in allow_insecure_schemes=True permits file:// URI download
+    opt_in_mgr = ModelManager(models_dir=tmp_path / "models_optin", allow_insecure_schemes=True)
+    opt_in_mgr.register_model(file_ref, download_url=file_url)
+    installed_uri = opt_in_mgr.download_model("mit-file-url-model")
+    assert installed_uri.verified is True
+    assert installed_uri.path.read_bytes() == payload
+
+    # Disallowed schemes like ftp:// remain rejected even with allow_insecure_schemes=True
+    ftp_ref = ModelCheckpointRef(
+        model_id="mit-ftp-model",
+        filename="mit_ftp_model.onnx",
+        sha256=digest,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    opt_in_mgr.register_model(ftp_ref, download_url="ftp://example.invalid/mit_ftp_model.onnx")
+    with pytest.raises(ContractValidationError, match="insecure download URL scheme"):
+        opt_in_mgr.download_model("mit-ftp-model")
 
 
 def test_aborted_download_cleans_up_partial_temp_files(tmp_path: Path) -> None:
