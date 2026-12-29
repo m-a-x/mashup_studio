@@ -16,9 +16,7 @@ Implements the three automated post-processing stages defined in ``docs/SPEC.md`
 
 from __future__ import annotations
 
-import hashlib
 import math
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -31,11 +29,18 @@ from mashup_studio.contracts import (
     DEFAULT_SAMPLE_RATE_HZ,
     AudioProcessingError,
     ContractValidationError,
-    LicenseComplianceError,
     ModelCheckpointRef,
-    ModelLicenseTier,
 )
 from mashup_studio.mir_rhythm import OnnxSessionHandle, create_onnx_inference_session
+from mashup_studio.model_manager import (
+    BUILTIN_MODEL_CATALOG,
+    TRACK_B_EXCLUDED_MODEL_FAMILIES,
+    UVR_MANDATORY_CREDIT,
+    validate_model_identifier,
+)
+from mashup_studio.model_manager import (
+    validate_track_b_model as _mm_validate_track_b_model,
+)
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -54,46 +59,20 @@ DEFAULT_NULL_DEPTH_THRESHOLD_DB: Final[float] = -120.0
 
 _EPS: Final[float] = 1e-12
 
-# Extended Track-B non-commercial / research-only model families per docs/SPEC.md.
-BLOCKED_NONCOMMERCIAL_MODEL_FAMILIES: Final[tuple[str, ...]] = (
-    "htdemucs",
-    "htdemucs_ft",
-    "htdemucs_6s",
-    "madmom",
-    "becruily",
-    "sucial",
-    "deformer",
-)
+# Single source of truth aliased from model_manager.BUILTIN_MODEL_CATALOG.
+BLOCKED_NONCOMMERCIAL_MODEL_FAMILIES: Final[tuple[str, ...]] = TRACK_B_EXCLUDED_MODEL_FAMILIES
 
-# Token-boundary patterns catching separator-split variants (e.g., ht-demucs, mad_mom, de-former)
-# without false-positives on unrelated permissive models such as "wide_former" or "roformer".
-_BLOCKED_NONCOMMERCIAL_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    ("htdemucs", re.compile(r"(?:^|[^a-z0-9])ht[^a-z0-9]?demucs(?:$|[^a-z]|ft|6s)")),
-    ("madmom", re.compile(r"(?:^|[^a-z0-9])mad[^a-z0-9]?mom(?:$|[^a-z])")),
-    ("becruily", re.compile(r"(?:^|[^a-z0-9])becruily(?:$|[^a-z])")),
-    ("sucial", re.compile(r"(?:^|[^a-z0-9])sucial(?:$|[^a-z])")),
-    ("deformer", re.compile(r"(?:^|[^a-z0-9])de[^a-z0-9]?former(?:$|[^a-z])")),
-)
+_BUILTIN_CHECKPOINTS_BY_ID: Final[dict[str, ModelCheckpointRef]] = {
+    entry.model_id: entry.checkpoint for entry in BUILTIN_MODEL_CATALOG
+}
 
-UVR_MANDATORY_ATTRIBUTION: Final[str] = "UVR (Anjok07 & aufr33)"
-
-UVR_MDXNET_KARA_2_CHECKPOINT: Final[ModelCheckpointRef] = ModelCheckpointRef(
-    model_id="uvr-mdxnet-kara-2",
-    filename="UVR_MDXNET_KARA_2.onnx",
-    sha256=hashlib.sha256(b"uvr:UVR_MDXNET_KARA_2.onnx:track-b:v1").hexdigest(),
-    code_license="MIT",
-    weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
-    attribution=UVR_MANDATORY_ATTRIBUTION,
-)
-
-UVR_DEECHO_DEREVERB_CHECKPOINT: Final[ModelCheckpointRef] = ModelCheckpointRef(
-    model_id="uvr-deecho-dereverb",
-    filename="UVR-DeEcho-DeReverb.onnx",
-    sha256=hashlib.sha256(b"uvr:UVR-DeEcho-DeReverb.onnx:track-b:v1").hexdigest(),
-    code_license="MIT",
-    weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
-    attribution=UVR_MANDATORY_ATTRIBUTION,
-)
+UVR_MANDATORY_ATTRIBUTION: Final[str] = UVR_MANDATORY_CREDIT
+UVR_MDXNET_KARA_2_CHECKPOINT: Final[ModelCheckpointRef] = _BUILTIN_CHECKPOINTS_BY_ID[
+    "uvr-mdxnet-kara-2"
+]
+UVR_DEECHO_DEREVERB_CHECKPOINT: Final[ModelCheckpointRef] = _BUILTIN_CHECKPOINTS_BY_ID[
+    "uvr-deecho-dereverb"
+]
 
 
 class SubtractionMode(StrEnum):
@@ -331,40 +310,46 @@ def _restore_audio_shape(arr_2d: NDArray[np.float64], *, was_1d: bool) -> NDArra
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def validate_track_b_model(model: ModelCheckpointRef | str) -> None:
+def validate_track_b_model(
+    model: ModelCheckpointRef | str,
+    *,
+    allow_gpl_external_data: bool = False,
+    allow_unstated_verify: bool = False,
+) -> None:
     """Enforce Licensing Track B on model IDs and ModelCheckpointRef metadata.
 
-    Rejects non-commercial / research-only families (HTDemucs, madmom, becruily,
-    Sucial, DeFormer) and checkpoints classified as ``NON_COMMERCIAL_EXCLUDED``.
+    Delegates directly to :mod:`mashup_studio.model_manager` as the single source of truth,
+    rejecting non-commercial / research-only families (HTDemucs, madmom, becruily, Sucial,
+    DeFormer, separator-split and version-suffixed variants) and unpermitted license tiers.
     """
-    candidates: list[str] = []
     if isinstance(model, ModelCheckpointRef):
         model.assert_track_b_allowed()
-        candidates.extend((model.model_id, model.filename))
-    elif isinstance(model, str):
+        _mm_validate_track_b_model(
+            model,
+            allow_gpl_external_data=allow_gpl_external_data,
+            allow_unstated_verify=allow_unstated_verify,
+        )
+        return
+    if isinstance(model, str):
         if not model.strip():
             raise ContractValidationError("model_id must be a non-empty string.")
-        candidates.append(model)
-    else:
-        raise ContractValidationError(
-            f"model must be a ModelCheckpointRef or str, got {type(model).__name__}."
-        )
+        validate_model_identifier(model)
+        return
+    raise ContractValidationError(
+        f"model must be a ModelCheckpointRef or str, got {type(model).__name__}."
+    )
 
-    for raw in candidates:
-        normalized = raw.strip().lower()
-        tokens = set(re.split(r"[^a-z0-9]+", normalized))
-        for blocked in BLOCKED_NONCOMMERCIAL_MODEL_FAMILIES:
-            if blocked in tokens:
-                raise LicenseComplianceError(
-                    f"Model {raw!r} matches non-commercial family {blocked!r} and is "
-                    "excluded under Licensing Track B."
-                )
-        for family, pattern in _BLOCKED_NONCOMMERCIAL_PATTERNS:
-            if pattern.search(normalized) is not None:
-                raise LicenseComplianceError(
-                    f"Model {raw!r} matches non-commercial family {family!r} and is "
-                    "excluded under Licensing Track B."
-                )
+
+def validate_track_b_model_path(model_path: Path | str) -> None:
+    """Validate every non-root path component of ``model_path`` under Licensing Track B."""
+    if not isinstance(model_path, (Path, str)) or not str(model_path).strip():
+        raise ContractValidationError("model_path must be a non-empty Path or str.")
+    path_obj = Path(model_path)
+    anchor = path_obj.anchor
+    for part in path_obj.parts:
+        if not part or part == anchor:
+            continue
+        validate_model_identifier(part)
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +382,6 @@ def _stft_2d(
 
     n_freqs = (n_fft // 2) + 1
     out = np.empty((num_channels, n_freqs, n_stft_frames), dtype=np.complex128)
-    itemsize = padded.strides[0]
     for ch in range(num_channels):
         chan = np.ascontiguousarray(padded[:, ch], dtype=np.float64)
         stride0 = chan.strides[0]
@@ -410,7 +394,6 @@ def _stft_2d(
         windowed = frames * window[np.newaxis, :]
         spec = np.fft.rfft(windowed, n=n_fft, axis=-1)
         out[ch] = spec.T
-    del itemsize
     return out
 
 
@@ -991,7 +974,7 @@ class DryVocalPipeline:
                 "Specify either dereverb_model_path or dereverb_fn, not both."
             )
 
-        # Enforce Track-B compliance on all provided checkpoint/model metadata.
+        # Enforce Track-B compliance on all provided checkpoint/model metadata and full paths.
         if karaoke_checkpoint is not None:
             validate_track_b_model(karaoke_checkpoint)
         if dereverb_checkpoint is not None:
@@ -1001,9 +984,19 @@ class DryVocalPipeline:
         if dereverb_model_id is not None:
             validate_track_b_model(dereverb_model_id)
         if karaoke_model_path is not None:
-            validate_track_b_model(Path(karaoke_model_path).name)
+            validate_track_b_model_path(karaoke_model_path)
+            if verify_sha256 and karaoke_checkpoint is None:
+                raise ContractValidationError(
+                    "verify_sha256=True requires karaoke_checkpoint when "
+                    "karaoke_model_path is provided."
+                )
         if dereverb_model_path is not None:
-            validate_track_b_model(Path(dereverb_model_path).name)
+            validate_track_b_model_path(dereverb_model_path)
+            if verify_sha256 and dereverb_checkpoint is None:
+                raise ContractValidationError(
+                    "verify_sha256=True requires dereverb_checkpoint when "
+                    "dereverb_model_path is provided."
+                )
 
         self._karaoke_fn = karaoke_fn
         self._dereverb_fn = dereverb_fn
@@ -1550,5 +1543,6 @@ __all__ = [
     "extract_dry_lead_vocal",
     "subtract_vocal_phase_exact",
     "validate_track_b_model",
+    "validate_track_b_model_path",
     "verify_vocal_subtraction_null",
 ]

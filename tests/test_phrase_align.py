@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -51,7 +54,6 @@ from mashup_studio.phrase_align import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
     from numpy.typing import NDArray
 
@@ -542,12 +544,27 @@ def test_allin1_adapter_passes_staged_demix_dir_without_demucs(tmp_path: Path) -
         keep_byproducts: bool = False,
         model: str = "harmonix-all",
     ) -> SimpleNamespace:
-        # Verify all 4 Track-B stems are already materialized inside demix_dir!
-        track_dir = demix_dir / "track_stems"
+        # Verify the passed track audio path exists on disk, lives outside track_dir,
+        # and its stem matches the pre-staged Track-B demix_dir subdirectory.
+        assert paths.is_file()
+        assert paths.stat().st_size > 0
+        track_dir = demix_dir / paths.stem
+        assert paths.parent != track_dir
+        assert track_dir.is_dir()
         existing = {p.name for p in track_dir.iterdir() if p.is_file()}
         assert existing == {"bass.wav", "drums.wav", "other.wav", "vocals.wav"}
         for wav_name in existing:
             assert (track_dir / wav_name).stat().st_size > 0
+        mix_data, mix_sr = soundfile.read(str(paths), dtype="float32", always_2d=True)
+        assert mix_sr == beat_grid.sample_rate_hz
+        assert mix_data.shape == (beat_grid.total_frames, 2)
+        expected_mix = (
+            stems[StemKind.BASS]
+            + stems[StemKind.DRUMS]
+            + stems[StemKind.OTHER]
+            + stems[StemKind.VOCALS]
+        )
+        np.testing.assert_allclose(mix_data, expected_mix, atol=1e-4)
         observed_calls.append(
             {
                 "paths": paths,
@@ -754,8 +771,23 @@ def test_callable_predictor_backend_and_track_b_model_blocking(tmp_path: Path) -
     assert [p.label for p in phrases] == [PhraseLabel.INTRO, PhraseLabel.CHORUS, PhraseLabel.OUTRO]
     assert [(p.start_bar, p.end_bar) for p in phrases] == [(0, 8), (8, 16), (16, 24)]
 
-    # Track B strictly rejects non-commercial models in AllInOnePhraseSegmenter.
-    for blocked in ("htdemucs_ft", "madmom_phrase", "becruily_seg", "sucial_seg", "deformer_seg"):
+    # Track B strictly rejects non-commercial models (including separator & version variants)
+    # and blocked parent-directory paths in AllInOnePhraseSegmenter.
+    for blocked in (
+        "htdemucs_ft",
+        "HT__DEMUCS",
+        "htdemucsv4",
+        "madmom_phrase",
+        "mad__mom",
+        "madmomv2",
+        "becruily_seg",
+        "becruilyv1",
+        "sucial_seg",
+        "sucialv1",
+        "deformer_seg",
+        "de__former",
+        "deformerv1",
+    ):
         bad_ckpt = ModelCheckpointRef(
             model_id=blocked,
             filename=f"{blocked}.onnx",
@@ -765,6 +797,99 @@ def test_callable_predictor_backend_and_track_b_model_blocking(tmp_path: Path) -
         )
         with pytest.raises(LicenseComplianceError):
             AllInOnePhraseSegmenter(checkpoint=bad_ckpt)
+
+    with pytest.raises(LicenseComplianceError):
+        AllInOnePhraseSegmenter(model_path=Path("/models/htdemucs/phrase.onnx"))
+    with pytest.raises(LicenseComplianceError):
+        AllInOnePhraseSegmenter(model_path=tmp_path / "de__former" / "phrase.onnx")
+
+    # verify_sha256=True with model_path and checkpoint=None must raise ContractValidationError.
+    valid_onnx = tmp_path / "valid_phrase.onnx"
+    valid_onnx.write_bytes(_build_real_allin1_phrase_onnx_bytes())
+    with pytest.raises(ContractValidationError, match="verify_sha256=True requires checkpoint"):
+        AllInOnePhraseSegmenter(
+            backend=PhraseBackend.ONNX,
+            model_path=valid_onnx,
+            verify_sha256=True,
+            prefer_gpu=False,
+        )
+
+
+def test_allin1_adapter_concurrent_shared_demix_root_no_overwrite(tmp_path: Path) -> None:
+    """Concurrent calls sharing allin1_demix_root stage unique track dirs without colliding."""
+    sr = 48_000
+    grid = _build_steady_beat_grid(num_bars=4, bpm=120.0, sample_rate_hz=sr)
+    n_frames = grid.total_frames
+    shared_root = tmp_path / "shared_allin1_demix"
+
+    # Build 3 distinct tracks with unique vocal DC-offset / amplitude signatures.
+    track_configs: list[tuple[dict[StemKind, Path], float]] = []
+    for idx, amp in enumerate((0.20, 0.50, 0.80)):
+        stems = {
+            StemKind.BASS: np.full((n_frames, 2), 0.05 * (idx + 1), dtype=np.float32),
+            StemKind.DRUMS: np.full((n_frames, 2), 0.02 * (idx + 1), dtype=np.float32),
+            StemKind.OTHER: np.full((n_frames, 2), 0.03 * (idx + 1), dtype=np.float32),
+            StemKind.VOCALS: np.full((n_frames, 2), amp, dtype=np.float32),
+        }
+        paths = _write_stems_as_memmaps(stems, tmp_path / f"track_{idx}")
+        track_configs.append((paths, amp))
+
+    barrier = threading.Barrier(len(track_configs), timeout=10.0)
+    seen_lock = threading.Lock()
+    seen_stems: list[str] = []
+
+    def concurrent_analyze(
+        paths: Path,
+        *,
+        demix_dir: Path,
+        keep_byproducts: bool = False,
+        model: str = "harmonix-all",
+    ) -> SimpleNamespace:
+        del keep_byproducts, model
+        # Force all workers to overlap inside analyze() after staging finishes.
+        barrier.wait()
+        assert paths.is_file()
+        track_dir = demix_dir / paths.stem
+        assert paths.parent != track_dir
+        assert {p.name for p in track_dir.iterdir() if p.is_file()} == {
+            "bass.wav",
+            "drums.wav",
+            "other.wav",
+            "vocals.wav",
+        }
+        voc_data, _ = soundfile.read(str(track_dir / "vocals.wav"), dtype="float32", always_2d=True)
+        mix_data, _ = soundfile.read(str(paths), dtype="float32", always_2d=True)
+        voc_amp = float(np.mean(voc_data))
+        mix_amp = float(np.mean(mix_data))
+        with seen_lock:
+            seen_stems.append(paths.stem)
+        # Encode observed amplitude into segment confidence to confirm zero cross-talk.
+        assert mix_amp > voc_amp
+        return SimpleNamespace(
+            segments=[
+                SimpleNamespace(label="intro", start=0.0, end=4.0, confidence=voc_amp),
+                SimpleNamespace(label="chorus", start=4.0, end=8.0, confidence=voc_amp),
+            ]
+        )
+
+    segmenter = AllInOnePhraseSegmenter(
+        backend=PhraseBackend.ALLIN1,
+        allin1_demix_root=shared_root,
+        allin1_module=SimpleNamespace(analyze=concurrent_analyze),
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(track_configs)) as pool:
+        futures = [
+            (pool.submit(segmenter.segment_phrases, stem_paths, grid), expected_amp)
+            for stem_paths, expected_amp in track_configs
+        ]
+        results = [(fut.result(), expected_amp) for fut, expected_amp in futures]
+
+    assert len(set(seen_stems)) == len(track_configs)
+    for phrases, expected_amp in results:
+        _assert_phrase_and_track_invariants(phrases, grid)
+        assert phrases[0].confidence == pytest.approx(expected_amp, abs=1e-4)
+        assert phrases[1].confidence == pytest.approx(expected_amp, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------

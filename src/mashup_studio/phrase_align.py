@@ -18,6 +18,7 @@ Implements ``contracts.PhraseSegmenter`` under Licensing Track B (Permissive / L
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
 import inspect
 import math
@@ -25,6 +26,7 @@ import os
 import re
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -53,7 +55,7 @@ from mashup_studio.mir_rhythm import (
     resample_audio,
 )
 from mashup_studio.mixer import open_stem_memmap
-from mashup_studio.stem_post import validate_track_b_model
+from mashup_studio.stem_post import validate_track_b_model, validate_track_b_model_path
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -251,6 +253,7 @@ class StagedDemixLayout:
     sample_rate_hz: int
     total_frames: int
     stem_wav_paths: Mapping[StemKind, Path]
+    track_audio_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,13 +390,15 @@ def stage_allin1_demix_dir(
     sample_rate_hz: int,
     total_frames: int | None = None,
     subdir: str | None = None,
+    materialize_mix: bool = False,
 ) -> StagedDemixLayout:
     """Stage 4 pre-separated Track-B stems into ``allin1``'s ``demix_dir`` layout.
 
     Materializes ``bass.wav``, ``drums.wav``, ``other.wav``, and ``vocals.wav`` inside
     ``demix_dir / [subdir /] track_name`` from either ``.wav``/``.flac`` files or cached
     ``.f32`` memmaps so ``allin1`` consumes cached stems directly without ever running
-    redundant Demucs inference.
+    redundant Demucs inference. When ``materialize_mix=True``, also writes a real mix
+    WAV (the sum of the 4 stems) outside ``track_dir`` whose stem matches ``track_name``.
     """
     if not isinstance(demix_dir, Path) or not str(demix_dir).strip():
         raise ContractValidationError("demix_dir must be a non-empty Path.")
@@ -448,9 +453,11 @@ def stage_allin1_demix_dir(
     if resolved_frames <= 0:
         raise AudioProcessingError("Staged stems must contain at least one sample frame.")
 
+    aligned_stems: dict[StemKind, NDArray[np.float32]] = {}
     staged_paths: dict[StemKind, Path] = {}
     for stem in REQUIRED_PHRASE_STEMS:
         aligned = _align_stem_length(loaded[stem], resolved_frames)
+        aligned_stems[stem] = aligned
         dst = track_dir / ALLIN1_STEM_FILENAMES[stem]
         tmp = track_dir / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp.wav"
         try:
@@ -463,6 +470,31 @@ def stage_allin1_demix_dir(
             ) from err
         staged_paths[stem] = dst
 
+    track_audio_path: Path | None = None
+    if materialize_mix:
+        max_channels = max(int(arr.shape[1]) for arr in aligned_stems.values())
+        mix_acc = np.zeros((resolved_frames, max_channels), dtype=np.float64)
+        for aligned in aligned_stems.values():
+            if aligned.shape[1] == max_channels:
+                mix_acc += aligned.astype(np.float64, copy=False)
+            else:
+                mix_acc += np.repeat(aligned.astype(np.float64, copy=False), max_channels, axis=1)
+        mix_f32 = np.ascontiguousarray(mix_acc, dtype=np.float32)
+
+        mix_inputs_dir = demix_dir / "_mix_inputs"
+        mix_inputs_dir.mkdir(parents=True, exist_ok=True)
+        mix_dst = mix_inputs_dir / f"{track_name}.wav"
+        mix_tmp = mix_inputs_dir / f".{mix_dst.name}.{os.getpid()}.{threading.get_ident()}.tmp.wav"
+        try:
+            soundfile.write(str(mix_tmp), mix_f32, sample_rate_hz, format="WAV", subtype="FLOAT")
+            os.replace(mix_tmp, mix_dst)
+        except (soundfile.LibsndfileError, OSError, ValueError) as err:
+            mix_tmp.unlink(missing_ok=True)
+            raise AudioProcessingError(
+                f"Failed to materialize allin1 mix audio {mix_dst}: {err}"
+            ) from err
+        track_audio_path = mix_dst
+
     return StagedDemixLayout(
         demix_dir=demix_dir,
         track_dir=track_dir,
@@ -470,6 +502,7 @@ def stage_allin1_demix_dir(
         sample_rate_hz=sample_rate_hz,
         total_frames=resolved_frames,
         stem_wav_paths=MappingProxyType(staged_paths),
+        track_audio_path=track_audio_path,
     )
 
 
@@ -1420,7 +1453,11 @@ class AllInOnePhraseSegmenter:
         if checkpoint is not None:
             validate_track_b_model(checkpoint)
         if model_path is not None:
-            validate_track_b_model(Path(model_path).name)
+            validate_track_b_model_path(model_path)
+            if verify_sha256 and checkpoint is None:
+                raise ContractValidationError(
+                    "verify_sha256=True requires checkpoint when model_path is provided."
+                )
         if not class_labels:
             raise ContractValidationError("class_labels must be non-empty.")
         if (
@@ -1551,8 +1588,18 @@ class AllInOnePhraseSegmenter:
                 "Provided allin1 module does not expose a callable `analyze`."
             )
 
-        # Never run without pre-staged Track-B stems so Demucs is never triggered.
-        track_name = "track_stems"
+        # Generate a unique per-invocation track_name (content hash prefix + unique token)
+        # so concurrent callers sharing allin1_demix_root never overwrite each other's stems.
+        hasher = hashlib.sha256()
+        for stem in REQUIRED_PHRASE_STEMS:
+            resolved_stem = validated_paths[stem].resolve()
+            stat_info = resolved_stem.stat()
+            hasher.update(
+                f"{stem.value}:{resolved_stem}:{stat_info.st_size}:{stat_info.st_mtime_ns}\n".encode()
+            )
+        track_name = f"track_{hasher.hexdigest()[:12]}_{uuid.uuid4().hex[:12]}"
+
+        # Never run without pre-staged Track-B stems + real mix WAV so Demucs is never triggered.
         if self._allin1_demix_root is not None:
             staged = stage_allin1_demix_dir(
                 validated_paths,
@@ -1561,6 +1608,7 @@ class AllInOnePhraseSegmenter:
                 sample_rate_hz=beat_grid.sample_rate_hz,
                 total_frames=beat_grid.total_frames,
                 subdir=self._allin1_demix_subdir,
+                materialize_mix=True,
             )
             return self._invoke_allin1_on_staged(analyze_fn, staged, beat_grid)
 
@@ -1572,6 +1620,7 @@ class AllInOnePhraseSegmenter:
                 sample_rate_hz=beat_grid.sample_rate_hz,
                 total_frames=beat_grid.total_frames,
                 subdir=self._allin1_demix_subdir,
+                materialize_mix=True,
             )
             return self._invoke_allin1_on_staged(analyze_fn, staged, beat_grid)
 
@@ -1590,6 +1639,17 @@ class AllInOnePhraseSegmenter:
                     "(Demucs auto-demix is strictly prohibited under Licensing Track B)."
                 )
 
+        track_audio_path = staged.track_audio_path
+        if (
+            track_audio_path is None
+            or not track_audio_path.is_file()
+            or track_audio_path.stat().st_size == 0
+            or track_audio_path.stem != staged.track_name
+        ):
+            raise AudioProcessingError(
+                "Refusing to run allin1: materialized mix audio file is missing or mismatched."
+            )
+
         # Build kwargs compatible with allin1.analyze while strictly passing demix_dir
         # and forbidding Demucs downloads/execution.
         sig = inspect.signature(analyze_fn)
@@ -1607,13 +1667,11 @@ class AllInOnePhraseSegmenter:
         if "model" in params:
             kwargs["model"] = "harmonix-all"
 
-        # Provide a track path whose stem matches staged.track_name (no Demucs run needed).
-        virtual_track_path = staged.track_dir / f"{staged.track_name}.wav"
         try:
             if "paths" in params:
-                raw_result = analyze_fn(paths=virtual_track_path, **kwargs)
+                raw_result = analyze_fn(paths=track_audio_path, **kwargs)
             else:
-                raw_result = analyze_fn(virtual_track_path, **kwargs)
+                raw_result = analyze_fn(track_audio_path, **kwargs)
         except Exception as err:
             raise AudioProcessingError(f"allin1 phrase analysis failed: {err}") from err
 
