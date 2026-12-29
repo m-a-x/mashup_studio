@@ -161,7 +161,13 @@ def _onnx_node(
     return b"".join(parts)
 
 
-def _build_real_beat_this_onnx_bytes(*, single_output: bool = False) -> bytes:
+def _build_real_beat_this_onnx_bytes(
+    *,
+    single_output: bool = False,
+    keep_3d_outputs: bool = False,
+    reverse_output_order: bool = False,
+    output_names: tuple[str, str] = ("beat", "downbeat"),
+) -> bytes:
     """Build a valid ONNX (IR 8, opset 13) temporal onset Conv1d model for log-mel (1, T, 128).
 
     Channel 0 computes broadband temporal spectral flux (beat logits); channel 1 computes
@@ -210,13 +216,23 @@ def _build_real_beat_this_onnx_bytes(*, single_output: bool = False) -> bytes:
         )
         outputs = [_onnx_value_info("logits", [1, "time", 2])]
     else:
-        initializers.append(_onnx_tensor_i64("idx_beat", np.array(0, dtype=np.int64)))
-        initializers.append(_onnx_tensor_i64("idx_downbeat", np.array(1, dtype=np.int64)))
+        beat_name, db_name = output_names
+        if keep_3d_outputs:
+            idx_beat_arr = np.array([0], dtype=np.int64)
+            idx_db_arr = np.array([1], dtype=np.int64)
+            out_dims: list[int | str] = [1, 1, "time"]
+        else:
+            idx_beat_arr = np.array(0, dtype=np.int64)
+            idx_db_arr = np.array(1, dtype=np.int64)
+            out_dims = [1, "time"]
+
+        initializers.append(_onnx_tensor_i64("idx_beat", idx_beat_arr))
+        initializers.append(_onnx_tensor_i64("idx_downbeat", idx_db_arr))
         nodes.append(
             _onnx_node(
                 "Gather",
                 ["logits_nct", "idx_beat"],
-                ["beat"],
+                [beat_name],
                 "gather_beat",
                 [_onnx_attr_int("axis", 1)],
             )
@@ -225,15 +241,14 @@ def _build_real_beat_this_onnx_bytes(*, single_output: bool = False) -> bytes:
             _onnx_node(
                 "Gather",
                 ["logits_nct", "idx_downbeat"],
-                ["downbeat"],
+                [db_name],
                 "gather_downbeat",
                 [_onnx_attr_int("axis", 1)],
             )
         )
-        outputs = [
-            _onnx_value_info("beat", [1, "time"]),
-            _onnx_value_info("downbeat", [1, "time"]),
-        ]
+        beat_info = _onnx_value_info(beat_name, out_dims)
+        db_info = _onnx_value_info(db_name, out_dims)
+        outputs = [db_info, beat_info] if reverse_output_order else [beat_info, db_info]
 
     graph_parts = [_pb_field_bytes(1, node) for node in nodes]
     graph_parts.append(_pb_field_str(2, "beat_this_onset_graph"))
@@ -1384,3 +1399,98 @@ def test_models_dir_auto_discovery_and_extreme_raw_tempo_folding(tmp_path: Path)
     assert len(folded_grid.beats) >= 16
     median_ibi = float(np.median(np.diff([b.time_seconds for b in folded_grid.beats])))
     assert median_ibi == pytest.approx(0.5, abs=0.02)
+
+
+def test_onnx_silent_provider_drop_enforces_no_cpu_fallback_and_reports_fallback(
+    tmp_path: Path,
+) -> None:
+    """When ORT silently drops unavailable hardware EPs to CPU, enforce allow_cpu_fallback."""
+    valid_path = tmp_path / "silent_drop.onnx"
+    valid_path.write_bytes(_build_real_beat_this_onnx_bytes())
+
+    # Real ort.InferenceSession silently drops DmlExecutionProvider on Linux CPU-only builds:
+    # with allow_cpu_fallback=False this MUST raise AudioProcessingError (never bypass GPU gate)
+    with pytest.raises(AudioProcessingError, match="allow_cpu_fallback=False"):
+        create_onnx_inference_session(
+            valid_path,
+            preferred_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            allow_cpu_fallback=False,
+        )
+
+    # With allow_cpu_fallback=True it succeeds and accurately reports fell_back_to_cpu=True
+    handle = create_onnx_inference_session(
+        valid_path,
+        preferred_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+        allow_cpu_fallback=True,
+    )
+    assert handle.active_providers == ("CPUExecutionProvider",)
+    assert handle.fell_back_to_cpu is True
+    assert handle.fallback_reason is not None
+    assert "DmlExecutionProvider" in handle.fallback_reason
+
+
+def test_onnx_3d_single_frame_logits_do_not_collapse_to_0d(tmp_path: Path) -> None:
+    """A 1-frame audio clip producing 3D (1, 1, 1) ONNX logits must not collapse to 0D."""
+    onnx_path = tmp_path / "beat_this_3d.onnx"
+    onnx_path.write_bytes(_build_real_beat_this_onnx_bytes(keep_3d_outputs=True))
+
+    tracker = BeatThisTracker(
+        variant=BeatThisVariant.SMALL0,
+        backend=BeatThisBackend.ONNX,
+        model_path=onnx_path,
+        prefer_gpu=False,
+    )
+    # 100 samples at 48 kHz -> 46 samples at 22,050 Hz -> exactly 1 STFT frame (shape (1, 128))
+    tiny_audio = np.zeros((100, 2), dtype=np.float32)
+    tiny_audio[20, :] = 0.5
+    mel = extract_beat_this_log_mel(tiny_audio, 48_000)
+    assert mel.shape == (1, 128)
+
+    grid = tracker.analyze_beats(tiny_audio, 48_000, preset=BpmRangePreset.BPM_70_140)
+    _assert_beat_grid_invariants(grid)
+
+
+@pytest.mark.parametrize(
+    ("reverse_order", "output_names"),
+    [
+        (True, ("out_1", "downbeat_logits")),
+        (True, ("beat_logits", "out_0")),
+    ],
+)
+def test_onnx_asymmetric_output_names_never_duplicate_beat_and_downbeat(
+    tmp_path: Path,
+    reverse_order: bool,
+    output_names: tuple[str, str],
+) -> None:
+    """Asymmetric 2-output names (e.g. ['downbeat_logits', 'out_1']) map to distinct slots."""
+    onnx_path = tmp_path / f"asym_{output_names[0]}_{output_names[1]}.onnx"
+    onnx_path.write_bytes(
+        _build_real_beat_this_onnx_bytes(
+            reverse_output_order=reverse_order,
+            output_names=output_names,
+        )
+    )
+    tracker = BeatThisTracker(
+        variant=BeatThisVariant.SMALL0,
+        backend=BeatThisBackend.ONNX,
+        model_path=onnx_path,
+        prefer_gpu=False,
+    )
+
+    sr = 48_000
+    ibi = 60.0 / 124.0
+    beat_times = [0.30 + (i * ibi) for i in range(16)]
+    audio = _synthesize_beat_track(
+        beat_times,
+        {0, 4, 8, 12},
+        sample_rate_hz=sr,
+        duration_seconds=beat_times[-1] + 0.6,
+    )
+
+    grid = tracker.analyze_beats(audio, sr, preset=BpmRangePreset.BPM_70_140)
+    _assert_beat_grid_invariants(grid)
+    # If beat_idx and downbeat_idx collided, only the 4 downbeats would be detected (31 BPM)
+    assert len(grid.beats) == len(beat_times)
+    assert len(grid.downbeats) == 4
+    assert grid.nominal_bpm == pytest.approx(124.0, abs=1.0)
+    assert [i for i, b in enumerate(grid.beats) if b.is_downbeat] == [0, 4, 8, 12]
