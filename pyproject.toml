@@ -11,6 +11,7 @@ requires-python = ">=3.13,<3.14"
 license = { text = "MIT" }
 dependencies = [
     "numpy>=2.0",
+    "onnxruntime>=1.20",
     "platformdirs>=4.16",
     "scipy>=1.14",
     "soundfile>=0.14",
@@ -75,7 +76,7 @@ mypy_path = "src"
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
-module = ["soundfile", "soundfile.*", "scipy", "scipy.*"]
+module = ["soundfile", "soundfile.*", "scipy", "scipy.*", "onnxruntime", "onnxruntime.*"]
 ignore_missing_imports = true
 
 [tool.ty.environment]

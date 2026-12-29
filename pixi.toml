@@ -30,6 +30,7 @@ mypy = ">=1.13"
 pytest = ">=8.3"
 pytest-asyncio = ">=0.24"
 scikit-build-core = ">=1.2.1,<2"
+onnxruntime = { version = "*", build = "*_cpu" }
 
 [pypi-options]
 no-build-isolation = ["mashup-studio"]
