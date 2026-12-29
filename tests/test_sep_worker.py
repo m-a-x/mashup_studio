@@ -1,0 +1,1181 @@
+"""Comprehensive verification tests for sep_worker: cache, ONNX EPs, DSP, and subprocess pool."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import os
+import time
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+import onnxruntime as ort
+import pytest
+import soundfile
+
+from mashup_studio.contracts import (
+    AppDirectoryLayout,
+    AudioProcessingError,
+    CacheIntegrityError,
+    ContractValidationError,
+    LicenseComplianceError,
+    ModelCheckpointRef,
+    ModelLicenseTier,
+    StemCacheKey,
+    StemCacheStore,
+    StemKind,
+    StemSeparationParams,
+    StemSeparator,
+)
+from mashup_studio.mir_rhythm import compute_file_sha256
+from mashup_studio.model_manager import (
+    UVR_MANDATORY_CREDIT,
+    ModelCatalogEntry,
+    ModelManager,
+    ModelTask,
+)
+from mashup_studio.sep_worker import (
+    DiskStemCacheStore,
+    JobState,
+    ModelInputDomain,
+    OnnxStemEngine,
+    OverlapMode,
+    SeparationCancelledError,
+    SeparationEngineConfig,
+    SeparationWorkerPool,
+    SubprocessStemSeparator,
+    compute_sliding_window_starts,
+    create_separation_onnx_session,
+    numpy_istft,
+    numpy_stft,
+    raised_cosine_crossfade_weights,
+    select_separation_onnx_providers,
+    split_overlapping_chunks,
+    stitch_crossfaded_chunks,
+    validate_overlap,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Minimal Valid ONNX Protobuf Builders (Zero External Downloads)
+# ---------------------------------------------------------------------------
+
+
+def _pb_varint(value: int) -> bytes:
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            break
+    return bytes(out)
+
+
+def _pb_field_varint(field_number: int, value: int) -> bytes:
+    return _pb_varint((field_number << 3) | 0) + _pb_varint(value)
+
+
+def _pb_field_bytes(field_number: int, payload: bytes) -> bytes:
+    return _pb_varint((field_number << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def _pb_field_str(field_number: int, text: str) -> bytes:
+    return _pb_field_bytes(field_number, text.encode("utf-8"))
+
+
+def _onnx_dim(dim: int | str) -> bytes:
+    if isinstance(dim, int):
+        return _pb_field_varint(1, dim)
+    return _pb_field_str(2, dim)
+
+
+def _onnx_value_info(name: str, dims: Sequence[int | str], elem_type: int = 1) -> bytes:
+    shape_proto = b"".join(_pb_field_bytes(1, _onnx_dim(d)) for d in dims)
+    tensor_type = _pb_field_varint(1, elem_type) + _pb_field_bytes(2, shape_proto)
+    type_proto = _pb_field_bytes(1, tensor_type)
+    return _pb_field_str(1, name) + _pb_field_bytes(2, type_proto)
+
+
+def _onnx_tensor_f32(name: str, array: NDArray[np.float32]) -> bytes:
+    arr = np.ascontiguousarray(array, dtype="<f4")
+    parts = [_pb_field_varint(1, int(dim)) for dim in arr.shape]
+    parts.append(_pb_field_varint(2, 1))  # TensorProto.FLOAT = 1
+    parts.append(_pb_field_str(8, name))
+    parts.append(_pb_field_bytes(9, arr.tobytes()))
+    return b"".join(parts)
+
+
+def _onnx_attr_ints(name: str, values: Sequence[int]) -> bytes:
+    return (
+        _pb_field_str(1, name)
+        + b"".join(_pb_field_varint(8, v) for v in values)
+        + _pb_field_varint(20, 7)  # AttributeProto.INTS = 7
+    )
+
+
+def _onnx_node(
+    op_type: str,
+    inputs: Sequence[str],
+    outputs: Sequence[str],
+    name: str,
+    attributes: Sequence[bytes] = (),
+) -> bytes:
+    parts = [_pb_field_str(1, inp) for inp in inputs]
+    parts.extend(_pb_field_str(2, out) for out in outputs)
+    parts.append(_pb_field_str(3, name))
+    parts.append(_pb_field_str(4, op_type))
+    parts.extend(_pb_field_bytes(5, attr) for attr in attributes)
+    return b"".join(parts)
+
+
+def _wrap_onnx_model(graph_proto: bytes, opset: int = 13) -> bytes:
+    opset_import = _pb_field_str(1, "") + _pb_field_varint(2, opset)
+    return (
+        _pb_field_varint(1, 8)  # ir_version = 8
+        + _pb_field_bytes(7, graph_proto)
+        + _pb_field_bytes(8, opset_import)
+    )
+
+
+def _build_time_domain_mid_side_onnx(
+    *,
+    single_vocal_output: bool = False,
+) -> bytes:
+    """Build a valid ONNX time-domain model extracting center vocals and side instrumental.
+
+    Uses real 1x1 Conv1d weights:
+      vocals = 0.5 * (L + R) duplicated to stereo
+      instrumental = [0.5 * (L - R), 0.5 * (R - L)]
+    Exact sum: vocals + instrumental == mix.
+    """
+    w_vocals = np.array(
+        [[[0.5], [0.5]], [[0.5], [0.5]]],
+        dtype=np.float32,
+    )  # shape (2, 2, 1)
+    w_inst = np.array(
+        [[[0.5], [-0.5]], [[-0.5], [0.5]]],
+        dtype=np.float32,
+    )
+
+    initializers = [_onnx_tensor_f32("W_vocals", w_vocals)]
+    nodes = [_onnx_node("Conv", ["mix", "W_vocals"], ["vocals"], "conv_vocals")]
+    outputs = [_onnx_value_info("vocals", [1, 2, "frames"])]
+
+    if not single_vocal_output:
+        initializers.append(_onnx_tensor_f32("W_inst", w_inst))
+        nodes.append(_onnx_node("Conv", ["mix", "W_inst"], ["instrumental"], "conv_inst"))
+        outputs.append(_onnx_value_info("instrumental", [1, 2, "frames"]))
+
+    graph_parts = [_pb_field_bytes(1, node) for node in nodes]
+    graph_parts.append(_pb_field_str(2, "time_mid_side_separator"))
+    graph_parts.extend(_pb_field_bytes(5, init) for init in initializers)
+    graph_parts.append(_pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "frames"])))
+    graph_parts.extend(_pb_field_bytes(12, out) for out in outputs)
+    return _wrap_onnx_model(b"".join(graph_parts))
+
+
+def _build_time_domain_boundary_conv_onnx(kernel_size: int = 129) -> bytes:
+    """Build a zero-padded multi-tap Conv1d model whose window edges show zero-pad attenuation.
+
+    Higher overlap factors (4..8) heavily downweight segment edges via the Hann window and
+    therefore yield strictly better interior fidelity than draft overlap=2.
+    """
+    assert kernel_size % 2 == 1
+    pad = kernel_size // 2
+    # Uniform moving average normalized to unity gain on DC/low-frequency interior,
+    # while zero-padded boundaries drop toward 0.5x amplitude at sample 0 and N-1.
+    kernel = np.zeros((2, 2, kernel_size), dtype=np.float32)
+    taps = np.full(kernel_size, 1.0 / float(kernel_size), dtype=np.float32)
+    kernel[0, 0, :] = taps
+    kernel[1, 1, :] = taps
+
+    node = _onnx_node(
+        "Conv",
+        ["mix", "W_smooth"],
+        ["vocals"],
+        "conv_smooth",
+        [_onnx_attr_ints("pads", [pad, pad])],
+    )
+    graph_proto = (
+        _pb_field_bytes(1, node)
+        + _pb_field_str(2, "edge_sensitive_conv")
+        + _pb_field_bytes(5, _onnx_tensor_f32("W_smooth", kernel))
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "frames"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "frames"]))
+    )
+    return _wrap_onnx_model(graph_proto)
+
+
+def _build_stft_band_mask_onnx(
+    *,
+    n_fft: int = 512,
+    cutoff_bin: int = 12,
+    drop_nyquist: bool = False,
+) -> bytes:
+    """Build a valid ONNX STFT-domain model applying real frequency masks to (1, 4, F, T)."""
+    n_freqs = (n_fft // 2) if drop_nyquist else (n_fft // 2) + 1
+    vocal_mask = np.zeros((1, 4, n_freqs, 1), dtype=np.float32)
+    inst_mask = np.zeros((1, 4, n_freqs, 1), dtype=np.float32)
+    vocal_mask[:, :, cutoff_bin:, :] = 1.0
+    inst_mask[:, :, :cutoff_bin, :] = 1.0
+
+    nodes = [
+        _onnx_node("Mul", ["spec", "mask_vocals"], ["vocals"], "mul_vocals"),
+        _onnx_node("Mul", ["spec", "mask_inst"], ["instrumental"], "mul_inst"),
+    ]
+    initializers = [
+        _onnx_tensor_f32("mask_vocals", vocal_mask),
+        _onnx_tensor_f32("mask_inst", inst_mask),
+    ]
+    freq_dim: int | str = n_freqs if drop_nyquist else "freq"
+    graph_parts = [_pb_field_bytes(1, node) for node in nodes]
+    graph_parts.append(_pb_field_str(2, "stft_band_mask_separator"))
+    graph_parts.extend(_pb_field_bytes(5, init) for init in initializers)
+    graph_parts.append(_pb_field_bytes(11, _onnx_value_info("spec", [1, 4, freq_dim, "time"])))
+    graph_parts.append(_pb_field_bytes(12, _onnx_value_info("vocals", [1, 4, freq_dim, "time"])))
+    graph_parts.append(
+        _pb_field_bytes(12, _onnx_value_info("instrumental", [1, 4, freq_dim, "time"]))
+    )
+    return _wrap_onnx_model(b"".join(graph_parts))
+
+
+def _build_heavy_conv_onnx(*, hidden_channels: int = 32, kernel_size: int = 31) -> bytes:
+    """Build a genuine compute-intensive multi-layer Conv1d ONNX model for cancellation testing."""
+    pad = kernel_size // 2
+    rng = np.random.default_rng(123)
+    w1 = (rng.standard_normal((hidden_channels, 2, kernel_size)) * 0.02).astype(np.float32)
+    w2 = (rng.standard_normal((hidden_channels, hidden_channels, kernel_size)) * 0.01).astype(
+        np.float32
+    )
+    w3 = (rng.standard_normal((2, hidden_channels, kernel_size)) * 0.02).astype(np.float32)
+
+    nodes = [
+        _onnx_node("Conv", ["mix", "W1"], ["h1"], "conv1", [_onnx_attr_ints("pads", [pad, pad])]),
+        _onnx_node("Conv", ["h1", "W2"], ["h2"], "conv2", [_onnx_attr_ints("pads", [pad, pad])]),
+        _onnx_node("Conv", ["h2", "W2"], ["h3"], "conv3", [_onnx_attr_ints("pads", [pad, pad])]),
+        _onnx_node(
+            "Conv", ["h3", "W3"], ["vocals"], "conv4", [_onnx_attr_ints("pads", [pad, pad])]
+        ),
+    ]
+    initializers = [
+        _onnx_tensor_f32("W1", w1),
+        _onnx_tensor_f32("W2", w2),
+        _onnx_tensor_f32("W3", w3),
+    ]
+    graph_parts = [_pb_field_bytes(1, node) for node in nodes]
+    graph_parts.append(_pb_field_str(2, "heavy_conv_separator"))
+    graph_parts.extend(_pb_field_bytes(5, init) for init in initializers)
+    graph_parts.append(_pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "frames"])))
+    graph_parts.append(_pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "frames"])))
+    return _wrap_onnx_model(b"".join(graph_parts))
+
+
+def _build_invalid_graph_onnx() -> bytes:
+    """Valid ModelProto protobuf containing an unknown operator to trigger real InvalidGraph."""
+    bad_node = _onnx_node("NonExistentSeparationOp", ["mix"], ["vocals"], "bad_node")
+    graph_proto = (
+        _pb_field_bytes(1, bad_node)
+        + _pb_field_str(2, "invalid_sep_graph")
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "frames"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "frames"]))
+    )
+    return _wrap_onnx_model(graph_proto)
+
+
+def _register_and_install_onnx(
+    manager: ModelManager,
+    model_id: str,
+    filename: str,
+    onnx_bytes: bytes,
+    *,
+    output_stems: tuple[StemKind, ...] = (StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    tier: ModelLicenseTier = ModelLicenseTier.MIT,
+    attribution: str | None = "Test MIT Model",
+) -> tuple[ModelCheckpointRef, Path]:
+    digest = hashlib.sha256(onnx_bytes).hexdigest()
+    ref = ModelCheckpointRef(
+        model_id=model_id,
+        filename=filename,
+        sha256=digest,
+        code_license="MIT",
+        weights_tier=tier,
+        attribution=attribution,
+    )
+    entry = ModelCatalogEntry(
+        checkpoint=ref,
+        display_name=model_id,
+        family="test_onnx",
+        task=ModelTask.VOCAL_SEPARATION,
+        output_stems=output_stems,
+    )
+    manager.register_model(entry, overwrite=True)
+    installed = manager.download_model(
+        model_id,
+        downloader=lambda _e, dst: dst.write_bytes(onnx_bytes),
+        overwrite=True,
+    )
+    return ref, installed.path
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 1. DiskStemCacheStore & StemCacheStore Protocol Conformance
+# ---------------------------------------------------------------------------
+
+
+def test_disk_stem_cache_store_protocol_memmap_and_quota(tmp_path: Path) -> None:
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+        cache_quota_bytes=20_000,  # fits 2 stems of 1,000 stereo float32 frames (8,000 B each)
+    )
+    store = DiskStemCacheStore(layout=layout)
+    assert isinstance(store, StemCacheStore)
+    assert store.cache_dir == layout.cache_dir
+    assert store.cache_quota_bytes == 20_000
+
+    src_sha = hashlib.sha256(b"track-alpha").hexdigest()
+    model_sha = hashlib.sha256(b"model-v1").hexdigest()
+    params = StemSeparationParams(model_id="kuielab-mdx-net-vocals", model_sha256=model_sha)
+
+    key_vocals = StemCacheKey(source_audio_sha256=src_sha, stem_kind=StemKind.VOCALS, params=params)
+    key_drums = StemCacheKey(source_audio_sha256=src_sha, stem_kind=StemKind.DRUMS, params=params)
+    key_bass = StemCacheKey(source_audio_sha256=src_sha, stem_kind=StemKind.BASS, params=params)
+
+    expected_path = layout.cache_dir / key_vocals.relative_cache_path(".f32")
+    assert store.resolve_path(key_vocals) == expected_path
+    assert expected_path.parent.parent == layout.stems_cache_dir
+    assert store.contains(key_vocals) is False
+
+    rng = np.random.default_rng(7)
+    audio_v = rng.standard_normal((1_000, 2)).astype(np.float32)
+    audio_d = rng.standard_normal((1_000, 2)).astype(np.float32)
+    audio_b = rng.standard_normal((1_000, 2)).astype(np.float32)
+
+    p_v = store.put_stem(key_vocals, audio_v)
+    assert p_v == expected_path
+    assert store.contains(key_vocals) is True
+
+    mm_v = store.open_memmap(key_vocals)
+    assert isinstance(mm_v, np.memmap)
+    assert mm_v.dtype == np.float32
+    assert mm_v.shape == (1_000, 2)
+    assert mm_v.flags.writeable is False
+    np.testing.assert_array_equal(mm_v, audio_v)
+
+    # Set distinct older mtime on vocals so quota eviction is strictly deterministic
+    os.utime(p_v, (1_000_000_000, 1_000_000_000))
+    p_d = store.put_stem(key_drums, audio_d)
+    os.utime(p_d, (1_500_000_000, 1_500_000_000))
+    assert store.total_cache_bytes() == 16_000
+
+    # Writing third 8,000 B stem pushes total to 24,000 > 20,000 -> evicts oldest (vocals)
+    store.put_stem(key_bass, audio_b)
+    assert store.total_cache_bytes() <= 20_000
+    assert store.contains(key_vocals) is False
+    assert store.contains(key_drums) is True
+    assert store.contains(key_bass) is True
+
+    # Single stem exceeding entire quota raises AudioProcessingError and leaves no file
+    huge_audio = np.zeros((3_000, 2), dtype=np.float32)  # 24,000 B > 20,000 B quota
+    key_other = StemCacheKey(source_audio_sha256=src_sha, stem_kind=StemKind.OTHER, params=params)
+    with pytest.raises(AudioProcessingError, match="cache_quota_bytes"):
+        store.put_stem(key_other, huge_audio)
+    assert store.contains(key_other) is False
+
+
+# ---------------------------------------------------------------------------
+# 2. Vendor-Neutral ONNX Provider Priority & Corrupt-Model Discrimination
+# ---------------------------------------------------------------------------
+
+
+def test_select_separation_onnx_providers_cross_platform() -> None:
+    # Windows: DirectML -> CUDA -> CPU
+    assert select_separation_onnx_providers(
+        prefer_gpu=True,
+        platform_name="win32",
+        available_providers=[
+            "CPUExecutionProvider",
+            "CUDAExecutionProvider",
+            "DmlExecutionProvider",
+        ],
+    ) == ("DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider")
+
+    assert select_separation_onnx_providers(
+        prefer_gpu=True,
+        platform_name="win32",
+        available_providers=["CPUExecutionProvider", "CUDAExecutionProvider"],
+    ) == ("CUDAExecutionProvider", "CPUExecutionProvider")
+
+    # macOS: CoreML -> CPU
+    assert select_separation_onnx_providers(
+        prefer_gpu=True,
+        platform_name="darwin",
+        available_providers=["CPUExecutionProvider", "CoreMLExecutionProvider"],
+    ) == ("CoreMLExecutionProvider", "CPUExecutionProvider")
+
+    # Linux: CUDA -> CPU
+    assert select_separation_onnx_providers(
+        prefer_gpu=True,
+        platform_name="linux",
+        available_providers=["CPUExecutionProvider", "CUDAExecutionProvider"],
+    ) == ("CUDAExecutionProvider", "CPUExecutionProvider")
+
+    assert select_separation_onnx_providers(
+        prefer_gpu=False,
+        platform_name="win32",
+        available_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+    ) == ("CPUExecutionProvider",)
+
+
+def test_corrupted_protobuf_and_invalid_graph_never_fallback_to_cpu(tmp_path: Path) -> None:
+    corrupt_proto = tmp_path / "truncated.onnx"
+    corrupt_proto.write_bytes(b"\x08\x08\x3a\xff\xff\x01corrupted-protobuf-bytes")
+
+    invalid_graph = tmp_path / "invalid_graph.onnx"
+    invalid_graph.write_bytes(_build_invalid_graph_onnx())
+
+    empty_file = tmp_path / "empty.onnx"
+    empty_file.write_bytes(b"")
+
+    with pytest.raises(CacheIntegrityError, match="empty"):
+        create_separation_onnx_session(empty_file)
+
+    proto_calls: list[list[str]] = []
+
+    def tracking_factory(
+        path: str,
+        *,
+        sess_options: ort.SessionOptions,
+        providers: list[str],
+    ) -> ort.InferenceSession:
+        proto_calls.append(list(providers))
+        return ort.InferenceSession(path, sess_options=sess_options, providers=providers)
+
+    # Real InvalidProtobuf raises CacheIntegrityError with ZERO CPU fallback retries
+    with pytest.raises(CacheIntegrityError, match="corrupted protobuf or invalid graph"):
+        create_separation_onnx_session(
+            corrupt_proto,
+            preferred_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            allow_cpu_fallback=True,
+            session_factory=tracking_factory,
+        )
+    assert len(proto_calls) == 1
+
+    # Real InvalidGraph raises CacheIntegrityError with ZERO CPU fallback retries
+    graph_calls: list[list[str]] = []
+
+    def tracking_graph_factory(
+        path: str,
+        *,
+        sess_options: ort.SessionOptions,
+        providers: list[str],
+    ) -> ort.InferenceSession:
+        graph_calls.append(list(providers))
+        return ort.InferenceSession(path, sess_options=sess_options, providers=providers)
+
+    with pytest.raises(CacheIntegrityError, match="corrupted protobuf or invalid graph"):
+        create_separation_onnx_session(
+            invalid_graph,
+            preferred_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            allow_cpu_fallback=True,
+            session_factory=tracking_graph_factory,
+        )
+    assert len(graph_calls) == 1
+
+    # SHA-256 mismatch raises CacheIntegrityError before loading ONNX session
+    valid_path = tmp_path / "valid.onnx"
+    valid_path.write_bytes(_build_time_domain_mid_side_onnx())
+    with pytest.raises(CacheIntegrityError, match="SHA-256 mismatch"):
+        create_separation_onnx_session(valid_path, expected_sha256="0" * 64)
+
+
+def test_directml_session_options_and_hardware_ep_cpu_fallback(tmp_path: Path) -> None:
+    valid_path = tmp_path / "mid_side.onnx"
+    valid_path.write_bytes(_build_time_domain_mid_side_onnx())
+
+    observed_options: list[tuple[list[str], bool, object]] = []
+
+    def dml_ep_fail_then_real_cpu(
+        path: str,
+        *,
+        sess_options: ort.SessionOptions,
+        providers: list[str],
+    ) -> ort.InferenceSession:
+        observed_options.append(
+            (list(providers), bool(sess_options.enable_mem_pattern), sess_options.execution_mode)
+        )
+        if "DmlExecutionProvider" in providers:
+            capi = importlib.import_module("onnxruntime.capi.onnxruntime_pybind11_state")
+            raise capi.EPFail("Simulated DirectML device init failure")
+        return ort.InferenceSession(path, sess_options=sess_options, providers=providers)
+
+    handle = create_separation_onnx_session(
+        valid_path,
+        platform_name="win32",
+        available_providers=[
+            "DmlExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+        allow_cpu_fallback=True,
+        session_factory=dml_ep_fail_then_real_cpu,
+    )
+    assert len(observed_options) == 2
+    # First attempt targeted DirectML with enable_mem_pattern=False and ORT_SEQUENTIAL
+    assert observed_options[0][0] == [
+        "DmlExecutionProvider",
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert observed_options[0][1] is False
+    assert observed_options[0][2] == ort.ExecutionMode.ORT_SEQUENTIAL
+
+    # Second attempt fell back cleanly to real CPUExecutionProvider
+    assert observed_options[1][0] == ["CPUExecutionProvider"]
+    assert handle.telemetry.fell_back_to_cpu is True
+    assert handle.telemetry.directml_configured is True
+    assert handle.telemetry.active_providers == ("CPUExecutionProvider",)
+    assert handle.telemetry.fallback_reason is not None
+    assert "EPFail" in handle.telemetry.fallback_reason
+
+    # Real ORT silent provider drop respects allow_cpu_fallback
+    with pytest.raises(AudioProcessingError, match="allow_cpu_fallback=False"):
+        create_separation_onnx_session(
+            valid_path,
+            preferred_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            allow_cpu_fallback=False,
+        )
+
+    silent_fallback = create_separation_onnx_session(
+        valid_path,
+        preferred_providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+        allow_cpu_fallback=True,
+    )
+    assert silent_fallback.telemetry.fell_back_to_cpu is True
+    assert silent_fallback.telemetry.active_providers == ("CPUExecutionProvider",)
+
+
+def test_hardware_ep_runtime_failure_falls_back_to_cpu(tmp_path: Path) -> None:
+    valid_path = tmp_path / "mid_side.onnx"
+    valid_path.write_bytes(_build_time_domain_mid_side_onnx())
+
+    class _FlakyGpuSessionWrapper:
+        def __init__(self, real_sess: ort.InferenceSession) -> None:
+            self._real = real_sess
+
+        def get_inputs(self) -> Sequence[object]:
+            return cast("Sequence[object]", self._real.get_inputs())
+
+        def get_outputs(self) -> Sequence[object]:
+            return cast("Sequence[object]", self._real.get_outputs())
+
+        def get_providers(self) -> Sequence[str]:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def run(
+            self,
+            output_names: Sequence[str] | None,
+            input_feed: Mapping[str, NDArray[np.float32]],
+        ) -> Sequence[object]:
+            _ = (output_names, input_feed)
+            raise RuntimeError("CUDA out of memory during kernel launch")
+
+    def runtime_failing_gpu_factory(
+        path: str,
+        *,
+        sess_options: ort.SessionOptions,
+        providers: list[str],
+    ) -> object:
+        real_sess = ort.InferenceSession(
+            path, sess_options=sess_options, providers=["CPUExecutionProvider"]
+        )
+        if "CUDAExecutionProvider" in providers:
+            return _FlakyGpuSessionWrapper(real_sess)
+        return real_sess
+
+    engine = OnnxStemEngine(
+        valid_path,
+        config=SeparationEngineConfig(
+            segment_frames=1_024,
+            chunk_frames=4_096,
+            crossfade_frames=256,
+            preferred_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+            allow_cpu_fallback=True,
+        ),
+        session_factory=runtime_failing_gpu_factory,
+    )
+    t = np.arange(2_048, dtype=np.float64) / 48_000.0
+    vocal = (0.5 * np.sin(2.0 * np.pi * 600.0 * t)).astype(np.float32)
+    mix = np.stack([vocal, vocal], axis=1)
+
+    output = engine.separate_array(mix, stems=[StemKind.VOCALS], overlap=OverlapMode.DRAFT)
+    assert output.telemetry.session_telemetry.fell_back_to_cpu is True
+    assert output.telemetry.session_telemetry.active_providers == ("CPUExecutionProvider",)
+    assert output.telemetry.session_telemetry.fallback_reason is not None
+    assert "Runtime EP failure" in output.telemetry.session_telemetry.fallback_reason
+    np.testing.assert_allclose(output.stems[StemKind.VOCALS], mix, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 3. Overlap vs. Speed Selector & Partition-of-Unity Reconstruction
+# ---------------------------------------------------------------------------
+
+
+def test_overlap_validation_pass_counts_and_reconstruction_fidelity(tmp_path: Path) -> None:
+    assert int(OverlapMode.DRAFT) == 2
+    assert int(OverlapMode.BALANCED) == 4
+    assert int(OverlapMode.HIGH) == 6
+    assert int(OverlapMode.ULTRA) == 8
+
+    for bad_ov in (0, 1, -2, 9, 16):
+        with pytest.raises(ContractValidationError, match="overlap"):
+            validate_overlap(bad_ov)
+    with pytest.raises(ContractValidationError, match="overlap"):
+        validate_overlap(True)
+
+    # Pass counts scale directly with overlap factor (hop = segment_frames // overlap)
+    hop2, starts2 = compute_sliding_window_starts(4_096, segment_frames=1_024, overlap=2)
+    hop4, starts4 = compute_sliding_window_starts(4_096, segment_frames=1_024, overlap=4)
+    hop8, starts8 = compute_sliding_window_starts(4_096, segment_frames=1_024, overlap=8)
+    assert (hop2, hop4, hop8) == (512, 256, 128)
+    assert len(starts2) == 7
+    assert len(starts4) == 13
+    assert len(starts8) == 25
+
+    # Exact partition-of-unity across every sample (including edges) with real ONNX mid/side model
+    mid_side_path = tmp_path / "mid_side.onnx"
+    mid_side_path.write_bytes(_build_time_domain_mid_side_onnx())
+
+    t = np.arange(5_000, dtype=np.float64) / 48_000.0
+    vocal_mono = (0.45 * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
+    inst_mono = (0.35 * np.cos(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    mix = np.stack([vocal_mono + inst_mono, vocal_mono - inst_mono], axis=1).astype(np.float32)
+    expected_vocal = np.stack([vocal_mono, vocal_mono], axis=1)
+    expected_inst = np.stack([inst_mono, -inst_mono], axis=1)
+
+    engine = OnnxStemEngine(
+        mid_side_path,
+        config=SeparationEngineConfig(
+            segment_frames=1_024,
+            chunk_frames=8_192,
+            crossfade_frames=256,
+            prefer_gpu=False,
+        ),
+    )
+
+    pass_counts: dict[OverlapMode, int] = {}
+    for mode in (OverlapMode.DRAFT, OverlapMode.BALANCED, OverlapMode.HIGH, OverlapMode.ULTRA):
+        out = engine.separate_array(
+            mix,
+            stems=[StemKind.VOCALS, StemKind.INSTRUMENTAL],
+            overlap=mode,
+        )
+        pass_counts[mode] = out.telemetry.forward_passes
+        assert out.telemetry.overlap == int(mode)
+        assert out.telemetry.hop_frames == 1_024 // int(mode)
+        np.testing.assert_allclose(out.stems[StemKind.VOCALS], expected_vocal, atol=1e-5)
+        np.testing.assert_allclose(out.stems[StemKind.INSTRUMENTAL], expected_inst, atol=1e-5)
+
+    assert (
+        pass_counts[OverlapMode.DRAFT]
+        < pass_counts[OverlapMode.BALANCED]
+        < pass_counts[OverlapMode.HIGH]
+        < pass_counts[OverlapMode.ULTRA]
+    )
+
+    # Higher overlap (4..8) strictly reduces segment-edge Conv1d artifacts vs draft overlap=2
+    edge_model_path = tmp_path / "edge_conv.onnx"
+    edge_model_path.write_bytes(_build_time_domain_boundary_conv_onnx(kernel_size=129))
+    edge_engine = OnnxStemEngine(
+        edge_model_path,
+        config=SeparationEngineConfig(
+            segment_frames=512,
+            chunk_frames=4_096,
+            crossfade_frames=256,
+            prefer_gpu=False,
+        ),
+    )
+    dc_signal = np.ones((2_048, 2), dtype=np.float32)
+    out_draft = edge_engine.separate_array(dc_signal, stems=[StemKind.VOCALS], overlap=2)
+    out_balanced = edge_engine.separate_array(dc_signal, stems=[StemKind.VOCALS], overlap=4)
+    out_ultra = edge_engine.separate_array(dc_signal, stems=[StemKind.VOCALS], overlap=8)
+
+    # Evaluate interior [512:1536] where true moving-average response of constant 1.0 is exactly 1.0
+    rmse_draft = float(np.sqrt(np.mean((out_draft.stems[StemKind.VOCALS][512:1536] - 1.0) ** 2)))
+    rmse_balanced = float(
+        np.sqrt(np.mean((out_balanced.stems[StemKind.VOCALS][512:1536] - 1.0) ** 2))
+    )
+    rmse_ultra = float(np.sqrt(np.mean((out_ultra.stems[StemKind.VOCALS][512:1536] - 1.0) ** 2)))
+    assert rmse_ultra < rmse_balanced < rmse_draft
+
+
+# ---------------------------------------------------------------------------
+# 4. Raised-Cosine Crossfaded Chunk Stitching
+# ---------------------------------------------------------------------------
+
+
+def test_stitch_crossfaded_chunks_unity_sum_and_boundary_continuity() -> None:
+    fade_in, fade_out = raised_cosine_crossfade_weights(512)
+    assert fade_in.shape == (512,)
+    assert fade_out.shape == (512,)
+    np.testing.assert_allclose(fade_in + fade_out, np.ones(512, dtype=np.float64), atol=1e-12)
+    assert fade_in[0] < 1e-4
+    assert fade_in[-1] > 1.0 - 1e-4
+
+    # Exact identity round-trip across arbitrary non-aligned lengths
+    t = np.arange(10_337, dtype=np.float64) / 48_000.0
+    stereo = np.stack(
+        [0.6 * np.sin(2.0 * np.pi * 330.0 * t), 0.4 * np.cos(2.0 * np.pi * 550.0 * t)],
+        axis=1,
+    ).astype(np.float32)
+    chunks = split_overlapping_chunks(stereo, chunk_frames=3_000, crossfade_frames=400)
+    assert len(chunks) == 4
+    stitched = stitch_crossfaded_chunks(
+        [c.audio for c in chunks],
+        crossfade_frames=400,
+        total_frames=stereo.shape[0],
+    )
+    assert stitched.shape == stereo.shape
+    assert stitched.dtype == np.float32
+    np.testing.assert_allclose(stitched, stereo, atol=1e-6)
+
+    # Boundary discontinuity comparison: crossfaded stitching vs uncrossfaded concatenation
+    chunk_a = np.full((2_000, 2), 0.10, dtype=np.float32)
+    chunk_b = np.full((2_000, 2), 0.35, dtype=np.float32)  # +0.25 step offset across chunks
+    crossfade = 400
+
+    # Uncrossfaded concatenation has a harsh 0.25 step click at the seam
+    naive_concat = np.concatenate([chunk_a, chunk_b[crossfade:]], axis=0)
+    naive_max_step = float(np.max(np.abs(np.diff(naive_concat[:, 0]))))
+    assert naive_max_step == pytest.approx(0.25, abs=1e-6)
+
+    # Raised-cosine crossfade eliminates the step discontinuity completely
+    smooth = stitch_crossfaded_chunks([chunk_a, chunk_b], crossfade_frames=crossfade)
+    assert smooth.shape == (3_600, 2)
+    smooth_max_step = float(np.max(np.abs(np.diff(smooth[:, 0]))))
+    assert smooth_max_step < 0.0012  # > 200x reduction vs 0.25 step jump
+    assert smooth[0, 0] == pytest.approx(0.10, abs=1e-6)
+    assert smooth[-1, 0] == pytest.approx(0.35, abs=1e-6)
+    # Transition across the overlap region is strictly monotonic
+    overlap_slice = smooth[1_600:2_000, 0]
+    assert np.all(np.diff(overlap_slice) >= -1e-7)
+
+
+# ---------------------------------------------------------------------------
+# 5. Pure-NumPy STFT / iSTFT Framing & Real STFT-Domain ONNX Inference
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("drop_nyquist", [False, True])
+def test_pure_numpy_stft_istft_and_stft_domain_onnx_separation(
+    tmp_path: Path,
+    drop_nyquist: bool,
+) -> None:
+    sr = 48_000
+    n_fft = 512
+    hop = 128
+    n_samples = 8_192
+    t = np.arange(n_samples, dtype=np.float64) / sr
+
+    # Low 280 Hz bass tone (bin ~3) + high 3,750 Hz vocal tone (bin ~40)
+    low_tone = (0.45 * np.sin(2.0 * np.pi * 280.0 * t)).astype(np.float32)
+    high_tone = (0.45 * np.sin(2.0 * np.pi * 3_750.0 * t)).astype(np.float32)
+    bass_stereo = np.stack([low_tone, low_tone], axis=1)
+    vocal_stereo = np.stack([high_tone, high_tone], axis=1)
+    mix = (bass_stereo + vocal_stereo).astype(np.float32)
+
+    # Pure-NumPy STFT -> iSTFT exact round-trip reconstruction
+    spec = numpy_stft(mix, n_fft=n_fft, hop_length=hop, center=True)
+    assert spec.dtype == np.complex64
+    assert spec.shape[0] == 2
+    assert spec.shape[1] == (n_fft // 2) + 1
+    recon = numpy_istft(spec, n_fft=n_fft, hop_length=hop, length=n_samples, center=True)
+    assert recon.shape == mix.shape
+    assert recon.dtype == np.float32
+    np.testing.assert_allclose(recon, mix, atol=1e-5)
+
+    # Real STFT-domain ONNX model separates bass (< bin 12) from vocals (>= bin 12)
+    stft_model_path = tmp_path / f"stft_mask_{'nyq_drop' if drop_nyquist else 'full'}.onnx"
+    stft_model_path.write_bytes(
+        _build_stft_band_mask_onnx(n_fft=n_fft, cutoff_bin=12, drop_nyquist=drop_nyquist)
+    )
+    engine = OnnxStemEngine(
+        stft_model_path,
+        config=SeparationEngineConfig(
+            segment_frames=2_048,
+            chunk_frames=4_096,
+            crossfade_frames=512,
+            input_domain=ModelInputDomain.AUTO,
+            n_fft=n_fft,
+            hop_length=hop,
+            prefer_gpu=False,
+        ),
+    )
+    assert engine.resolved_domain is ModelInputDomain.STFT
+
+    output = engine.separate_array(
+        mix,
+        stems=[StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        overlap=OverlapMode.BALANCED,
+    )
+    assert output.telemetry.chunk_count == 3
+    assert output.telemetry.input_domain is ModelInputDomain.STFT
+
+    # Interior frames show strong separation between high vocal sine and low bass sine
+    trim = 1_024
+    v_diff = output.stems[StemKind.VOCALS][trim:-trim] - vocal_stereo[trim:-trim]
+    i_diff = output.stems[StemKind.INSTRUMENTAL][trim:-trim] - bass_stereo[trim:-trim]
+    v_err = float(np.sqrt(np.mean(v_diff**2)))
+    i_err = float(np.sqrt(np.mean(i_diff**2)))
+    assert v_err < 0.015
+    assert i_err < 0.015
+
+
+# ---------------------------------------------------------------------------
+# 6. Spawned OS Subprocess End-to-End StemSeparator & Zero-Copy Memmap
+# ---------------------------------------------------------------------------
+
+
+def test_subprocess_stem_separator_end_to_end_and_zero_copy_memmap(tmp_path: Path) -> None:
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    # Install a real MIT_ATTRIBUTION UVR-style ONNX model (single-output vocals + phase subtraction)
+    onnx_bytes = _build_time_domain_mid_side_onnx(single_vocal_output=True)
+    ref, _model_path = _register_and_install_onnx(
+        model_mgr,
+        "uvr-test-mdx-vocals",
+        "UVR-Test-MDX-Vocals.onnx",
+        onnx_bytes,
+        output_stems=(StemKind.VOCALS,),
+        tier=ModelLicenseTier.MIT_ATTRIBUTION,
+        attribution=UVR_MANDATORY_CREDIT,
+    )
+
+    # Write real stereo WAV source track (center vocals + side instrumental)
+    sr = 48_000
+    n_frames = 12_000
+    t = np.arange(n_frames, dtype=np.float64) / sr
+    v_mono = (0.5 * np.sin(2.0 * np.pi * 700.0 * t)).astype(np.float32)
+    i_mono = (0.4 * np.cos(2.0 * np.pi * 180.0 * t)).astype(np.float32)
+    mix = np.stack([v_mono + i_mono, v_mono - i_mono], axis=1).astype(np.float32)
+
+    wav_path = tmp_path / "mashup_source.wav"
+    soundfile.write(str(wav_path), mix, sr, subtype="FLOAT")
+    source_sha = compute_file_sha256(wav_path)
+
+    params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=int(OverlapMode.BALANCED),
+        phase_exact_subtraction=True,
+    )
+
+    cfg = SeparationEngineConfig(
+        segment_frames=2_048,
+        chunk_frames=6_000,
+        crossfade_frames=512,
+        prefer_gpu=False,
+    )
+
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=cfg,
+        max_workers=2,
+    ) as separator:
+        assert isinstance(separator, StemSeparator)
+
+        job = separator.submit_separation(
+            wav_path,
+            source_sha,
+            params,
+            [StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        )
+        job_result = job.result(timeout=30.0)
+        assert job.state is JobState.SUCCEEDED
+        # Executed in a genuine separate OS subprocess (distinct PID)
+        assert job_result.worker_pid != os.getpid()
+        assert job_result.telemetry.chunk_count >= 2
+        assert job_result.telemetry.overlap == 4
+
+        # Verify stems via zero-copy numpy.memmap directly from DiskStemCacheStore
+        v_key = job_result.stem_keys[StemKind.VOCALS]
+        i_key = job_result.stem_keys[StemKind.INSTRUMENTAL]
+        assert cache_store.contains(v_key)
+        assert cache_store.contains(i_key)
+
+        v_mm = cache_store.open_memmap(v_key)
+        i_mm = cache_store.open_memmap(i_key)
+        assert isinstance(v_mm, np.memmap)
+        assert isinstance(i_mm, np.memmap)
+        assert v_mm.shape == (n_frames, 2)
+        assert i_mm.shape == (n_frames, 2)
+        np.testing.assert_allclose(v_mm, np.stack([v_mono, v_mono], axis=1), atol=1e-5)
+        np.testing.assert_allclose(i_mm, np.stack([i_mono, -i_mono], axis=1), atol=1e-5)
+        # Vocal + phase-subtracted instrumental reconstructs original mix cleanly
+        np.testing.assert_allclose(v_mm + i_mm, mix, atol=1e-5)
+
+        # Calling Protocol method `separate(...)` hits disk cache immediately
+        cached_keys = separator.separate(
+            wav_path,
+            source_sha,
+            params,
+            [StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        )
+        assert cached_keys == {StemKind.VOCALS: v_key, StemKind.INSTRUMENTAL: i_key}
+
+    assert separator.pool.is_closed is True
+
+
+def test_subprocess_corrupt_model_and_blocked_model_propagate_domain_errors(tmp_path: Path) -> None:
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    # Write a real InvalidGraph ONNX file whose SHA-256 matches its registered ref
+    bad_graph_bytes = _build_invalid_graph_onnx()
+    bad_ref, _ = _register_and_install_onnx(
+        model_mgr,
+        "broken-graph-test",
+        "broken_graph_test.onnx",
+        bad_graph_bytes,
+    )
+
+    wav_path = tmp_path / "short.wav"
+    soundfile.write(str(wav_path), np.zeros((2_048, 2), dtype=np.float32), 48_000, subtype="FLOAT")
+    src_sha = compute_file_sha256(wav_path)
+
+    bad_params = StemSeparationParams(
+        model_id=bad_ref.model_id,
+        model_sha256=bad_ref.sha256,
+        sample_rate_hz=48_000,
+        overlap=2,
+    )
+    blocked_params = StemSeparationParams(
+        model_id="htdemucs_ft",
+        model_sha256=hashlib.sha256(b"blocked").hexdigest(),
+        sample_rate_hz=48_000,
+        overlap=2,
+    )
+
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=SeparationEngineConfig(
+            segment_frames=1_024, chunk_frames=4_096, crossfade_frames=256, prefer_gpu=False
+        ),
+        max_workers=1,
+    ) as separator:
+        # InvalidGraph inside spawned child raises CacheIntegrityError across IPC (no CPU fallback)
+        with pytest.raises(CacheIntegrityError, match="corrupted protobuf or invalid graph"):
+            separator.separate(wav_path, src_sha, bad_params, [StemKind.VOCALS])
+
+        # Non-commercial HTDemucs raises LicenseComplianceError
+        with pytest.raises(LicenseComplianceError):
+            separator.separate(wav_path, src_sha, blocked_params, [StemKind.VOCALS])
+
+        # Source audio SHA-256 mismatch raises CacheIntegrityError across IPC
+        valid_ref, _ = _register_and_install_onnx(
+            model_mgr,
+            "valid-src-sha-check",
+            "valid_src_sha_check.onnx",
+            _build_time_domain_mid_side_onnx(),
+        )
+        valid_params = StemSeparationParams(
+            model_id=valid_ref.model_id,
+            model_sha256=valid_ref.sha256,
+            sample_rate_hz=48_000,
+            overlap=2,
+        )
+        wrong_src_sha = "f" * 64
+        with pytest.raises(CacheIntegrityError, match="Source audio SHA-256 mismatch"):
+            separator.separate(wav_path, wrong_src_sha, valid_params, [StemKind.VOCALS])
+
+
+# ---------------------------------------------------------------------------
+# 7. Real Mid-Flight OS Subprocess Cancellation & Pool Recovery
+# ---------------------------------------------------------------------------
+
+
+def test_real_mid_flight_subprocess_cancellation_and_pool_recovery(tmp_path: Path) -> None:
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    heavy_ref, heavy_path = _register_and_install_onnx(
+        model_mgr,
+        "heavy-cancel-test",
+        "heavy_cancel_test.onnx",
+        _build_heavy_conv_onnx(hidden_channels=48, kernel_size=31),
+        output_stems=(StemKind.VOCALS,),
+    )
+    fast_ref, fast_path = _register_and_install_onnx(
+        model_mgr,
+        "fast-recovery-test",
+        "fast_recovery_test.onnx",
+        _build_time_domain_mid_side_onnx(),
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+
+    # 8-second stereo WAV: segment_frames=2048 & overlap=8 runs heavy Conv1d for seconds
+    sr = 48_000
+    long_frames = sr * 8
+    rng = np.random.default_rng(99)
+    long_mix = (0.25 * rng.standard_normal((long_frames, 2))).astype(np.float32)
+    long_wav = tmp_path / "long_mix.wav"
+    soundfile.write(str(long_wav), long_mix, sr, subtype="FLOAT")
+    long_sha = compute_file_sha256(long_wav)
+
+    short_t = np.arange(4_096, dtype=np.float64) / sr
+    v_sig = (0.5 * np.sin(2.0 * np.pi * 500.0 * short_t)).astype(np.float32)
+    short_mix = np.stack([v_sig, v_sig], axis=1)
+    short_wav = tmp_path / "short_mix.wav"
+    soundfile.write(str(short_wav), short_mix, sr, subtype="FLOAT")
+    short_sha = compute_file_sha256(short_wav)
+
+    heavy_params = StemSeparationParams(
+        model_id=heavy_ref.model_id,
+        model_sha256=heavy_ref.sha256,
+        sample_rate_hz=sr,
+        overlap=int(OverlapMode.ULTRA),
+    )
+    fast_params = StemSeparationParams(
+        model_id=fast_ref.model_id,
+        model_sha256=fast_ref.sha256,
+        sample_rate_hz=sr,
+        overlap=int(OverlapMode.DRAFT),
+    )
+
+    with SeparationWorkerPool(max_workers=1) as pool:
+        # 1. Start heavy real ONNX job + enqueue a second job behind it
+        running_job = pool.submit(
+            source_path=long_wav,
+            source_audio_sha256=long_sha,
+            params=heavy_params,
+            stems=[StemKind.VOCALS],
+            model_path=heavy_path,
+            model_checkpoint=heavy_ref,
+            cache_dir=cache_store.cache_dir,
+            config=SeparationEngineConfig(
+                segment_frames=2_048,
+                chunk_frames=sr * 4,
+                crossfade_frames=512,
+                prefer_gpu=False,
+            ),
+        )
+        queued_job = pool.submit(
+            source_path=short_wav,
+            source_audio_sha256=short_sha,
+            params=fast_params,
+            stems=[StemKind.VOCALS],
+            model_path=fast_path,
+            model_checkpoint=fast_ref,
+            cache_dir=cache_store.cache_dir,
+            config=SeparationEngineConfig(
+                segment_frames=1_024,
+                chunk_frames=4_096,
+                crossfade_frames=256,
+                prefer_gpu=False,
+            ),
+        )
+
+        # Cancel queued job before it ever spawns a process
+        state_before_cancel = queued_job.state
+        assert state_before_cancel is JobState.QUEUED
+        assert queued_job.cancel() is True
+        state_after_cancel = queued_job.state
+        assert state_after_cancel is JobState.CANCELLED
+        assert queued_job.worker_pid is None
+        with pytest.raises(SeparationCancelledError):
+            queued_job.result()
+
+        # Wait for the real spawned child process of running_job to report live execution
+        assert running_job.wait_until_running(timeout=20.0) is True
+        child_pid = running_job.worker_pid
+        assert child_pid is not None
+        assert child_pid != os.getpid()
+        assert _is_pid_alive(child_pid) is True
+
+        # Cancel mid-flight!
+        assert running_job.cancel(grace_seconds=1.0) is True
+        assert running_job.state is JobState.CANCELLED
+        with pytest.raises(SeparationCancelledError):
+            running_job.result()
+
+        # Verify child OS PID is completely dead and reaped (zero zombies)
+        deadline = time.monotonic() + 2.0
+        while _is_pid_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _is_pid_alive(child_pid) is False
+
+        # Zero leftover temp files and pool slot cleanly freed
+        leftover_tmps = (
+            list(cache_store.stems_dir.rglob("*.tmp")) if cache_store.stems_dir.exists() else []
+        )
+        assert leftover_tmps == []
+        assert pool.active_count == 0
+        assert pool.queued_count == 0
+
+        # 2. Pool remains completely healthy for subsequent jobs
+        recovery_job = pool.submit(
+            source_path=short_wav,
+            source_audio_sha256=short_sha,
+            params=fast_params,
+            stems=[StemKind.VOCALS, StemKind.INSTRUMENTAL],
+            model_path=fast_path,
+            model_checkpoint=fast_ref,
+            cache_dir=cache_store.cache_dir,
+            config=SeparationEngineConfig(
+                segment_frames=1_024,
+                chunk_frames=4_096,
+                crossfade_frames=256,
+                prefer_gpu=False,
+            ),
+        )
+        res = recovery_job.result(timeout=30.0)
+        assert recovery_job.state is JobState.SUCCEEDED
+        assert res.worker_pid != os.getpid()
+        assert res.worker_pid != child_pid
+
+        recovered_vocals = cache_store.open_memmap(res.stem_keys[StemKind.VOCALS])
+        np.testing.assert_allclose(recovered_vocals, short_mix, atol=1e-5)
+
+        # Ensure cast import is clean if needed
+        _ = cast("StemCacheStore", cache_store)

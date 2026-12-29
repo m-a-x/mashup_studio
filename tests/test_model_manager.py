@@ -1,0 +1,497 @@
+"""Verification tests for Track-B SHA-256 ModelManager, licensing tiers, and credits."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mashup_studio.contracts import (
+    AppDirectoryLayout,
+    CacheIntegrityError,
+    ContractValidationError,
+    DirectoryProvider,
+    LicenseComplianceError,
+    ModelCheckpointRef,
+    ModelLicenseTier,
+    StemKind,
+)
+from mashup_studio.model_manager import (
+    BEAT_THIS_TRAINING_DATA_NOTE,
+    BUILTIN_MODEL_CATALOG,
+    EXCLUDED_MODEL_AUDIT_CATALOG,
+    GPL_EXTERNAL_DATA_NOTICE,
+    UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+    UVR_MANDATORY_CREDIT,
+    ModelCatalogEntry,
+    ModelManager,
+    ModelTask,
+    compute_streaming_sha256,
+    validate_model_identifier,
+    validate_track_b_model,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+class _FixedDirectoryProvider:
+    """Deterministic DirectoryProvider backed by pytest tmp_path."""
+
+    def __init__(self, root: Path, *, cache_quota_bytes: int | None = None) -> None:
+        self._layout = AppDirectoryLayout(
+            data_dir=root / "data",
+            cache_dir=root / "cache",
+            config_dir=root / "config",
+            cache_quota_bytes=cache_quota_bytes,
+        )
+
+    def resolve(self) -> AppDirectoryLayout:
+        return self._layout
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 1. Portable Directory Integration & Catalog Tier Classification
+# ---------------------------------------------------------------------------
+
+
+def test_model_manager_uses_directory_provider_models_dir(tmp_path: Path) -> None:
+    provider = _FixedDirectoryProvider(tmp_path)
+    assert isinstance(provider, DirectoryProvider)
+
+    manager = ModelManager(directory_provider=provider)
+    layout = provider.resolve()
+    assert manager.models_dir == layout.models_dir
+    assert manager.models_dir == tmp_path / "data" / "models"
+
+    # Default PlatformDirectoryProvider construction works cleanly
+    default_manager = ModelManager()
+    assert default_manager.layout is not None
+    assert default_manager.models_dir == default_manager.layout.models_dir
+
+
+def test_builtin_catalog_matches_spec_licensing_matrix(tmp_path: Path) -> None:
+    default_mgr = ModelManager(models_dir=tmp_path / "models")
+    default_ids = {entry.model_id for entry in default_mgr.list_models()}
+
+    # MIT tier checkpoints present by default
+    assert "kim-mel-band-roformer-vocals" in default_ids
+    assert "kuielab-mdx-net-vocals" in default_ids
+    assert "cpjku-beat-this-small0" in default_ids
+    assert "cpjku-beat-this-final0" in default_ids
+
+    # beat_this entries carry copyright training-data note per docs/SPEC.md
+    small0 = default_mgr.get_entry("cpjku-beat-this-small0")
+    final0 = default_mgr.get_entry("cpjku-beat-this-final0")
+    assert small0.weights_tier is ModelLicenseTier.MIT
+    assert final0.weights_tier is ModelLicenseTier.MIT
+    assert small0.compliance_note == BEAT_THIS_TRAINING_DATA_NOTE
+    assert final0.compliance_note == BEAT_THIS_TRAINING_DATA_NOTE
+
+    # MIT_ATTRIBUTION UVR checkpoints (Inst_HQ_1..5, KARA_2, DeEcho-DeReverb) present by default
+    for idx in range(1, 6):
+        inst_id = f"uvr-mdx-net-inst-hq-{idx}"
+        assert inst_id in default_ids
+        entry = default_mgr.get_entry(inst_id)
+        assert entry.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+        assert entry.attribution == UVR_MANDATORY_CREDIT
+        assert entry.filename == f"UVR-MDX-NET-Inst_HQ_{idx}.onnx"
+
+    kara2 = default_mgr.get_entry("uvr-mdxnet-kara-2")
+    assert kara2.filename == "UVR_MDXNET_KARA_2.onnx"
+    assert kara2.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+    assert kara2.attribution == UVR_MANDATORY_CREDIT
+
+    dereverb = default_mgr.get_entry("uvr-deecho-dereverb")
+    assert dereverb.filename == "UVR-DeEcho-DeReverb.pth"
+    assert dereverb.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+    assert dereverb.attribution == UVR_MANDATORY_CREDIT
+
+    # GPL_EXTERNAL_DATA and UNSTATED_VERIFY are excluded from default strict catalog
+    assert "anvuew-dereverb-mel-band-roformer" not in default_ids
+    assert "zfturbo-msst-scnet" not in default_ids
+    assert "zfturbo-msst-sc-former" not in default_ids
+    assert "zfturbo-msst-bs-roformer" not in default_ids
+
+    with pytest.raises(LicenseComplianceError, match="allow_gpl_external_data"):
+        default_mgr.get_entry("anvuew-dereverb-mel-band-roformer")
+    with pytest.raises(LicenseComplianceError, match="allow_unstated_verify"):
+        default_mgr.get_entry("zfturbo-msst-scnet")
+    with pytest.raises(LicenseComplianceError, match="allow_unstated_verify"):
+        default_mgr.get_entry("zfturbo-msst-sc-former")
+    with pytest.raises(LicenseComplianceError, match="allow_unstated_verify"):
+        default_mgr.get_entry("zfturbo-msst-bs-roformer")
+
+    # Never lists NON_COMMERCIAL_EXCLUDED models
+    with pytest.raises(LicenseComplianceError, match="NON_COMMERCIAL_EXCLUDED"):
+        default_mgr.list_models(tiers=[ModelLicenseTier.NON_COMMERCIAL_EXCLUDED])
+    assert all(
+        e.weights_tier is not ModelLicenseTier.NON_COMMERCIAL_EXCLUDED
+        for e in BUILTIN_MODEL_CATALOG
+    )
+
+
+def test_opt_in_gpl_external_data_and_unstated_verify_tiers(tmp_path: Path) -> None:
+    gpl_mgr = ModelManager(
+        models_dir=tmp_path / "models_gpl",
+        allow_gpl_external_data=True,
+    )
+    anvuew = gpl_mgr.get_entry("anvuew-dereverb-mel-band-roformer")
+    assert anvuew.weights_tier is ModelLicenseTier.GPL_EXTERNAL_DATA
+    assert anvuew.license_notice == GPL_EXTERNAL_DATA_NOTICE
+    assert "anvuew-dereverb-mel-band-roformer" in {
+        e.model_id for e in gpl_mgr.list_models(tiers=[ModelLicenseTier.GPL_EXTERNAL_DATA])
+    }
+
+    # Installing an opted-in GPL_EXTERNAL_DATA model writes a GPL-3.0 external-data notice sidecar
+    payload = b"simulated-anvuew-dereverb-external-weights"
+    custom_anvuew = ModelCatalogEntry(
+        checkpoint=ModelCheckpointRef(
+            model_id="anvuew-dereverb-custom",
+            filename="anvuew_dereverb_test.onnx",
+            sha256=_sha256_bytes(payload),
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.GPL_EXTERNAL_DATA,
+            attribution="anvuew (GPL-3.0 external weights)",
+        ),
+        display_name="anvuew Dereverb Test",
+        family="mel_band_roformer",
+        task=ModelTask.DEREVERB,
+        output_stems=(StemKind.LEAD_VOCALS,),
+        license_notice=GPL_EXTERNAL_DATA_NOTICE,
+    )
+    gpl_mgr.register_model(custom_anvuew)
+    installed = gpl_mgr.download_model(
+        "anvuew-dereverb-custom",
+        downloader=lambda _e, dst: dst.write_bytes(payload),
+    )
+    sidecar = installed.path.with_name(f"{installed.path.name}.GPL-3.0-NOTICE.txt")
+    assert sidecar.is_file()
+    assert "GPL-3.0" in sidecar.read_text(encoding="utf-8")
+
+    # UNSTATED_VERIFY opt-in exposes ZFTurbo MSST SCNet, SC-Former, BS-RoFormer with notice
+    unstated_mgr = ModelManager(
+        models_dir=tmp_path / "models_unstated",
+        allow_unstated_verify=True,
+    )
+    unstated_ids = {
+        e.model_id for e in unstated_mgr.list_models(tiers=[ModelLicenseTier.UNSTATED_VERIFY])
+    }
+    assert unstated_ids == {
+        "zfturbo-msst-scnet",
+        "zfturbo-msst-sc-former",
+        "zfturbo-msst-bs-roformer",
+    }
+    for mid in unstated_ids:
+        entry = unstated_mgr.get_entry(mid)
+        assert entry.license_notice == UNSTATED_COMMERCIAL_VERIFY_NOTICE
+    notice = unstated_mgr.format_credits_notice(list(unstated_ids))
+    assert "Commercial Verification Required" in notice
+
+
+# ---------------------------------------------------------------------------
+# 2. Hard Blocking of Non-Commercial & Research-Only Models
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("blocked_id", "blocked_filename"),
+    [
+        ("htdemucs", "htdemucs.th"),
+        ("HTDemucs", "HTDemucs.onnx"),
+        ("htdemucs_ft", "htdemucs_ft.onnx"),
+        ("htdemucs_6s", "htdemucs_6s.th"),
+        ("madmom", "madmom_downbeats.pkl"),
+        ("madmom-dbn-v2", "beats.onnx"),
+        ("becruily", "becruily_roformer.ckpt"),
+        ("becruily-roformer", "vocals.onnx"),
+        ("Sucial", "Sucial_Dereverb.ckpt"),
+        ("sucial-dereverb", "dereverb.onnx"),
+        ("DeFormer", "DeFormer.ckpt"),
+        ("deformer-v1", "model.onnx"),
+        ("innocent-looking-id", "htdemucs_ft_wrapped.onnx"),
+        ("innocent-looking-id", "becruily_roformer_v2.onnx"),
+        ("innocent-looking-id", "Sucial_dereverb_v1.onnx"),
+        ("innocent-looking-id", "DeFormer_weights.onnx"),
+        ("innocent-looking-id", "madmom_rnn.onnx"),
+    ],
+)
+def test_non_commercial_models_are_hard_blocked_across_all_operations(
+    tmp_path: Path,
+    blocked_id: str,
+    blocked_filename: str,
+) -> None:
+    # Even with all opt-in flags enabled, non-commercial models remain permanently blocked
+    mgr = ModelManager(
+        models_dir=tmp_path / "models",
+        allow_gpl_external_data=True,
+        allow_unstated_verify=True,
+    )
+    payload = b"non-commercial-weights-bytes"
+    src_file = tmp_path / "source.bin"
+    src_file.write_bytes(payload)
+
+    # Forging weights_tier=MIT still fails hard Track B validation
+    forged_ref = ModelCheckpointRef(
+        model_id=blocked_id,
+        filename=blocked_filename,
+        sha256=_sha256_bytes(payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    with pytest.raises(LicenseComplianceError):
+        validate_track_b_model(
+            forged_ref,
+            allow_gpl_external_data=True,
+            allow_unstated_verify=True,
+        )
+    with pytest.raises(LicenseComplianceError):
+        mgr.register_model(forged_ref)
+
+    if blocked_id != "innocent-looking-id":
+        with pytest.raises(LicenseComplianceError):
+            validate_model_identifier(blocked_id)
+        with pytest.raises(LicenseComplianceError):
+            mgr.get_entry(blocked_id)
+        with pytest.raises(LicenseComplianceError):
+            mgr.download_model(blocked_id, downloader=lambda _e, dst: dst.write_bytes(payload))
+        with pytest.raises(LicenseComplianceError):
+            mgr.install_from_file(blocked_id, src_file)
+        with pytest.raises(LicenseComplianceError):
+            mgr.verify_installed(blocked_id)
+        with pytest.raises(LicenseComplianceError):
+            mgr.activate_model(blocked_id)
+
+
+def test_excluded_audit_catalog_covers_all_spec_blocked_families() -> None:
+    excluded_ids = {entry.model_id for entry in ModelManager.audit_excluded_models()}
+    assert excluded_ids == {
+        "htdemucs",
+        "htdemucs_ft",
+        "htdemucs_6s",
+        "becruily-roformer",
+        "sucial-dereverb",
+        "deformer",
+        "madmom",
+    }
+    assert len(EXCLUDED_MODEL_AUDIT_CATALOG) == 7
+    for entry in EXCLUDED_MODEL_AUDIT_CATALOG:
+        assert entry.weights_tier is ModelLicenseTier.NON_COMMERCIAL_EXCLUDED
+        with pytest.raises(LicenseComplianceError):
+            validate_track_b_model(
+                entry.checkpoint,
+                allow_gpl_external_data=True,
+                allow_unstated_verify=True,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 3. Mandatory Visible Attribution & Credit Notices
+# ---------------------------------------------------------------------------
+
+
+def test_required_credits_and_format_credits_notice_include_uvr_credit(tmp_path: Path) -> None:
+    mgr = ModelManager(models_dir=tmp_path / "models")
+
+    credits = mgr.required_credits()
+    assert UVR_MANDATORY_CREDIT in credits
+    assert credits.count(UVR_MANDATORY_CREDIT) == 1  # deduplicated
+
+    notice = mgr.format_credits_notice()
+    assert UVR_MANDATORY_CREDIT in notice
+    assert "MANDATORY CREDIT" in notice
+    assert "copyrighted songs" in notice  # beat_this training-data note
+
+    # Specific UVR model selection always shows mandatory UVR credit
+    uvr_only = mgr.required_credits(["uvr-mdx-net-inst-hq-3", "uvr-mdxnet-kara-2"])
+    assert uvr_only == (UVR_MANDATORY_CREDIT,)
+    uvr_notice = mgr.format_credits_notice(["uvr-mdx-net-inst-hq-3"])
+    assert UVR_MANDATORY_CREDIT in uvr_notice
+
+    # installed_only=True returns empty before installation and shows UVR after installing one
+    assert mgr.required_credits(installed_only=True) == ()
+    assert "No active neural model checkpoints" in mgr.format_credits_notice(installed_only=True)
+
+    uvr_bytes = b"real-uvr-checkpoint-payload-for-credit-test"
+    custom_uvr = ModelCheckpointRef(
+        model_id="uvr-test-inst-hq",
+        filename="UVR-Test-Inst_HQ.onnx",
+        sha256=_sha256_bytes(uvr_bytes),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+        attribution=UVR_MANDATORY_CREDIT,
+    )
+    mgr.register_model(custom_uvr)
+    mgr.download_model("uvr-test-inst-hq", downloader=lambda _e, dst: dst.write_bytes(uvr_bytes))
+    assert mgr.required_credits(installed_only=True) == (UVR_MANDATORY_CREDIT,)
+    assert UVR_MANDATORY_CREDIT in mgr.format_credits_notice(installed_only=True)
+
+
+# ---------------------------------------------------------------------------
+# 4. Atomic Download/Install, SHA-256 Verification, Corrupt Cleanup & Quarantine
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_download_sha256_verification_and_cache_hit(tmp_path: Path) -> None:
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    payload = b"valid-mit-onnx-weights-" * 2048
+    expected_sha = _sha256_bytes(payload)
+
+    ref = ModelCheckpointRef(
+        model_id="kuielab-test-vocals",
+        filename="kuielab_test_vocals.onnx",
+        sha256=expected_sha,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+        attribution="kuielab (MIT)",
+    )
+    mgr.register_model(ref)
+
+    download_calls = 0
+
+    def fake_downloader(_entry: ModelCatalogEntry, tmp_dest: Path) -> None:
+        nonlocal download_calls
+        download_calls += 1
+        tmp_dest.write_bytes(payload)
+
+    installed = mgr.download_model("kuielab-test-vocals", downloader=fake_downloader)
+    assert download_calls == 1
+    assert installed.verified is True
+    assert installed.sha256 == expected_sha
+    assert installed.size_bytes == len(payload)
+    assert installed.path == mgr.models_dir / "kuielab_test_vocals.onnx"
+    assert installed.path.read_bytes() == payload
+    assert list(mgr.models_dir.glob("*.tmp")) == []
+
+    # Second call with overwrite=False reuses verified checkpoint without calling downloader
+    reused = mgr.download_model("kuielab-test-vocals", downloader=fake_downloader)
+    assert download_calls == 1
+    assert reused.path == installed.path
+
+    # verify_installed() and activate_model() succeed on intact checkpoint
+    assert mgr.verify_installed("kuielab-test-vocals") == installed.path
+    activated = mgr.activate_model("kuielab-test-vocals")
+    assert activated.sha256 == expected_sha
+    assert activated.verified is True
+
+
+def test_sha256_mismatch_rejects_cleans_up_and_quarantines_corrupt_files(tmp_path: Path) -> None:
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    good_payload = b"expected-good-checkpoint-bytes"
+    bad_payload = b"corrupted-tampered-checkpoint-bytes"
+    ref = ModelCheckpointRef(
+        model_id="mit-verify-test",
+        filename="mit_verify_test.onnx",
+        sha256=_sha256_bytes(good_payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref)
+
+    # 1. Corrupt download -> raises CacheIntegrityError, removes temp file, nothing installed
+    with pytest.raises(CacheIntegrityError, match="SHA-256 mismatch"):
+        mgr.download_model(
+            "mit-verify-test",
+            downloader=lambda _e, dst: dst.write_bytes(bad_payload),
+        )
+    assert not mgr.is_installed("mit-verify-test")
+    assert list(mgr.models_dir.glob("*.tmp")) == []
+
+    # 2. Empty download -> raises CacheIntegrityError and cleans up temp file
+    with pytest.raises(CacheIntegrityError, match="missing or empty"):
+        mgr.download_model(
+            "mit-verify-test",
+            downloader=lambda _e, dst: dst.write_bytes(b""),
+        )
+    assert not mgr.is_installed("mit-verify-test")
+    assert list(mgr.models_dir.glob("*.tmp")) == []
+
+    # 3. Corrupt download with quarantine_corrupted=True -> moves bad artifact into .quarantine
+    with pytest.raises(CacheIntegrityError, match="Quarantined"):
+        mgr.download_model(
+            "mit-verify-test",
+            downloader=lambda _e, dst: dst.write_bytes(bad_payload),
+            quarantine_corrupted=True,
+        )
+    quarantined = list(mgr.quarantine_dir.glob("mit_verify_test.onnx.*.corrupt"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == bad_payload
+    assert not mgr.is_installed("mit-verify-test")
+
+    # 4. Install valid checkpoint from local file, then verify overwrite failure preserves good file
+    src_good = tmp_path / "good_source.onnx"
+    src_good.write_bytes(good_payload)
+    installed = mgr.install_from_file("mit-verify-test", src_good)
+    assert installed.path.read_bytes() == good_payload
+
+    with pytest.raises(CacheIntegrityError, match="SHA-256 mismatch"):
+        mgr.download_model(
+            "mit-verify-test",
+            downloader=lambda _e, dst: dst.write_bytes(bad_payload),
+            overwrite=True,
+        )
+    # Original good checkpoint remains completely intact after failed atomic overwrite
+    assert installed.path.read_bytes() == good_payload
+    assert mgr.verify_installed("mit-verify-test") == installed.path
+
+    # 5. Tamper with installed file on disk -> verify_installed detects and removes it
+    installed.path.write_bytes(bad_payload)
+    audit_before = mgr.verify_all_installed(remove_corrupted=False)
+    assert audit_before["mit-verify-test"].verified is False
+    assert audit_before["mit-verify-test"].actual_sha256 == _sha256_bytes(bad_payload)
+
+    with pytest.raises(CacheIntegrityError, match="SHA-256 mismatch"):
+        mgr.verify_installed("mit-verify-test", remove_corrupted=True)
+    assert not installed.path.exists()
+
+    # 6. Self-healing re-download replaces an existing corrupted on-disk file automatically
+    installed.path.write_bytes(bad_payload)
+    healed = mgr.download_model(
+        "mit-verify-test",
+        downloader=lambda _e, dst: dst.write_bytes(good_payload),
+        overwrite=False,
+    )
+    assert healed.path.read_bytes() == good_payload
+    assert compute_streaming_sha256(healed.path) == _sha256_bytes(good_payload)
+
+
+def test_unsafe_checkpoint_filename_is_rejected(tmp_path: Path) -> None:
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    for bad_name in ("../escape.onnx", "subdir/model.onnx", r"sub\model.onnx", ".."):
+        ref = ModelCheckpointRef(
+            model_id="unsafe-path-model",
+            filename=bad_name,
+            sha256=_sha256_bytes(b"data"),
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        with pytest.raises(ContractValidationError, match="safe basename"):
+            mgr.register_model(ref)
+
+
+def test_aborted_download_cleans_up_partial_temp_files(tmp_path: Path) -> None:
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    payload = b"complete-checkpoint-bytes"
+    ref = ModelCheckpointRef(
+        model_id="mit-abort-test",
+        filename="mit_abort_test.onnx",
+        sha256=_sha256_bytes(payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref)
+
+    def failing_downloader(_entry: ModelCatalogEntry, tmp_dest: Path) -> None:
+        tmp_dest.write_bytes(b"partial-truncated-bytes")
+        raise OSError("Simulated network reset mid-stream")
+
+    with pytest.raises(OSError, match="Simulated network reset"):
+        mgr.download_model("mit-abort-test", downloader=failing_downloader)
+
+    assert not mgr.is_installed("mit-abort-test")
+    assert list(mgr.models_dir.glob("*.tmp")) == []
