@@ -151,22 +151,26 @@ def _wrap_onnx_model(graph_proto: bytes, opset: int = 13) -> bytes:
 def _build_time_domain_mid_side_onnx(
     *,
     single_vocal_output: bool = False,
+    inst_gain: float = 1.0,
 ) -> bytes:
     """Build a valid ONNX time-domain model extracting center vocals and side instrumental.
 
     Uses real 1x1 Conv1d weights:
       vocals = 0.5 * (L + R) duplicated to stereo
-      instrumental = [0.5 * (L - R), 0.5 * (R - L)]
-    Exact sum: vocals + instrumental == mix.
+      instrumental = inst_gain * [0.5 * (L - R), 0.5 * (R - L)]
+    When ``inst_gain == 1.0``, exact sum: vocals + instrumental == mix.
     """
     w_vocals = np.array(
         [[[0.5], [0.5]], [[0.5], [0.5]]],
         dtype=np.float32,
     )  # shape (2, 2, 1)
-    w_inst = np.array(
-        [[[0.5], [-0.5]], [[-0.5], [0.5]]],
-        dtype=np.float32,
-    )
+    w_inst = (
+        np.array(
+            [[[0.5], [-0.5]], [[-0.5], [0.5]]],
+            dtype=np.float32,
+        )
+        * float(inst_gain)
+    ).astype(np.float32)
 
     initializers = [_onnx_tensor_f32("W_vocals", w_vocals)]
     nodes = [_onnx_node("Conv", ["mix", "W_vocals"], ["vocals"], "conv_vocals")]
@@ -731,6 +735,58 @@ def test_overlap_validation_pass_counts_and_reconstruction_fidelity(tmp_path: Pa
     assert rmse_ultra < rmse_balanced < rmse_draft
 
 
+def test_phase_exact_subtraction_overrides_softened_two_stem_direct_instrumental(
+    tmp_path: Path,
+) -> None:
+    """Two-stem ONNX model with softened direct instrumental obeys phase_exact_subtraction flag."""
+    softened_model = tmp_path / "softened_two_stem.onnx"
+    softened_model.write_bytes(_build_time_domain_mid_side_onnx(inst_gain=0.5))
+
+    t = np.arange(4_096, dtype=np.float64) / 48_000.0
+    v_mono = (0.45 * np.sin(2.0 * np.pi * 800.0 * t)).astype(np.float32)
+    i_mono = (0.40 * np.cos(2.0 * np.pi * 200.0 * t)).astype(np.float32)
+    mix = np.stack([v_mono + i_mono, v_mono - i_mono], axis=1).astype(np.float32)
+    expected_full_inst = np.stack([i_mono, -i_mono], axis=1)
+
+    engine = OnnxStemEngine(
+        softened_model,
+        config=SeparationEngineConfig(
+            segment_frames=1_024,
+            chunk_frames=4_096,
+            crossfade_frames=256,
+            prefer_gpu=False,
+        ),
+    )
+
+    # With phase_exact_subtraction=True, polarity-inverted subtraction overrides softened direct out
+    out_exact = engine.separate_array(
+        mix,
+        stems=[StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        overlap=OverlapMode.BALANCED,
+        phase_exact_subtraction=True,
+    )
+    exact_sum = out_exact.stems[StemKind.VOCALS] + out_exact.stems[StemKind.INSTRUMENTAL]
+    exact_null_err = float(np.max(np.abs(exact_sum - mix)))
+    assert exact_null_err < 1e-5
+    np.testing.assert_allclose(
+        out_exact.stems[StemKind.INSTRUMENTAL], expected_full_inst, atol=1e-5
+    )
+
+    # With phase_exact_subtraction=False, direct neural instrumental (0.5x softened) is preserved
+    out_direct = engine.separate_array(
+        mix,
+        stems=[StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        overlap=OverlapMode.BALANCED,
+        phase_exact_subtraction=False,
+    )
+    direct_sum = out_direct.stems[StemKind.VOCALS] + out_direct.stems[StemKind.INSTRUMENTAL]
+    direct_null_err = float(np.max(np.abs(direct_sum - mix)))
+    assert direct_null_err == pytest.approx(0.20, abs=1e-4)
+    np.testing.assert_allclose(
+        out_direct.stems[StemKind.INSTRUMENTAL], 0.5 * expected_full_inst, atol=1e-5
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. Raised-Cosine Crossfaded Chunk Stitching
 # ---------------------------------------------------------------------------
@@ -1177,5 +1233,70 @@ def test_real_mid_flight_subprocess_cancellation_and_pool_recovery(tmp_path: Pat
         recovered_vocals = cache_store.open_memmap(res.stem_keys[StemKind.VOCALS])
         np.testing.assert_allclose(recovered_vocals, short_mix, atol=1e-5)
 
+        # 3. Rapid immediate submit() -> cancel() completes cleanly without leaked SIGTERM handlers
+        for _ in range(3):
+            rapid_job = pool.submit(
+                source_path=short_wav,
+                source_audio_sha256=short_sha,
+                params=fast_params,
+                stems=[StemKind.VOCALS],
+                model_path=fast_path,
+                model_checkpoint=fast_ref,
+                cache_dir=cache_store.cache_dir,
+                config=SeparationEngineConfig(
+                    segment_frames=1_024,
+                    chunk_frames=4_096,
+                    crossfade_frames=256,
+                    prefer_gpu=False,
+                ),
+            )
+            rapid_job.cancel(grace_seconds=0.5)
+            assert rapid_job.is_done is True
+            assert rapid_job.state in (JobState.CANCELLED, JobState.SUCCEEDED)
+        assert pool.active_count == 0
+
         # Ensure cast import is clean if needed
         _ = cast("StemCacheStore", cache_store)
+
+
+def test_child_entrypoint_restores_previous_sigterm_handler(tmp_path: Path) -> None:
+    """_separation_child_entrypoint must restore prior SIGTERM handler in finally."""
+    import multiprocessing
+    import signal
+
+    from mashup_studio.sep_worker import _separation_child_entrypoint, _WorkerTaskPayload
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    parent_conn, child_conn = multiprocessing.Pipe(duplex=False)
+    try:
+        bad_payload = _WorkerTaskPayload(
+            job_id="sigterm-restore-check",
+            source_path=str(tmp_path / "nonexistent.wav"),
+            source_audio_sha256="0" * 64,
+            params=StemSeparationParams(
+                model_id="kuielab-test",
+                model_sha256="1" * 64,
+                sample_rate_hz=48_000,
+                overlap=2,
+            ),
+            stems=(StemKind.VOCALS,),
+            model_path=str(tmp_path / "missing.onnx"),
+            model_checkpoint=ModelCheckpointRef(
+                model_id="kuielab-test",
+                filename="missing.onnx",
+                sha256="1" * 64,
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+            ),
+            cache_dir=str(tmp_path / "cache"),
+            cache_quota_bytes=None,
+            config=SeparationEngineConfig(
+                segment_frames=1_024, chunk_frames=4_096, crossfade_frames=256, prefer_gpu=False
+            ),
+            allow_gpl_external_data=False,
+            allow_unstated_verify=False,
+        )
+        _separation_child_entrypoint(bad_payload, child_conn)
+        assert signal.getsignal(signal.SIGTERM) == prev_handler
+    finally:
+        parent_conn.close()

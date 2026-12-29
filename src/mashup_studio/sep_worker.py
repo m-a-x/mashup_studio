@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from multiprocessing.connection import Connection
     from multiprocessing.context import SpawnProcess
+    from types import FrameType
     from typing import Self
 
     from numpy.typing import NDArray
@@ -1586,15 +1587,16 @@ class OnnxStemEngine:
         requested_stems: tuple[StemKind, ...],
         phase_exact_subtraction: bool,
     ) -> dict[StemKind, NDArray[np.float32]]:
-        # Derive complementary stem by polarity-inverted subtraction when requested
+        # Enforce phase-exact polarity-inverted vocal subtraction whenever instrumental
+        # is requested with phase_exact_subtraction=True (per docs/SPEC.md), even when
+        # a 2-stem model also emits a direct neural instrumental output.
         if (
             phase_exact_subtraction
             and StemKind.INSTRUMENTAL in requested_stems
-            and StemKind.INSTRUMENTAL not in produced
             and StemKind.VOCALS in produced
         ):
             produced[StemKind.INSTRUMENTAL] = np.ascontiguousarray(
-                mix_segment - produced[StemKind.VOCALS], dtype=np.float32
+                mix_segment + (-produced[StemKind.VOCALS]), dtype=np.float32
             )
         if (
             phase_exact_subtraction
@@ -1603,7 +1605,7 @@ class OnnxStemEngine:
             and StemKind.INSTRUMENTAL in produced
         ):
             produced[StemKind.VOCALS] = np.ascontiguousarray(
-                mix_segment - produced[StemKind.INSTRUMENTAL], dtype=np.float32
+                mix_segment + (-produced[StemKind.INSTRUMENTAL]), dtype=np.float32
             )
 
         missing = [s for s in requested_stems if s not in produced]
@@ -1766,8 +1768,11 @@ def _separation_child_entrypoint(
     def _on_sigterm(_signum: int, _frame: object) -> None:
         raise _SubprocessCancelledSignal("Separation subprocess received SIGTERM.")
 
+    prev_sigterm: Callable[[int, FrameType | None], object] | int | signal.Handlers | None = None
+    sigterm_installed = False
     with contextlib.suppress(ValueError, OSError):
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_installed = True
 
     try:
         conn.send(("started", pid))
@@ -1857,6 +1862,12 @@ def _separation_child_entrypoint(
         with contextlib.suppress(BrokenPipeError, EOFError, OSError):
             conn.send(("error", type(err).__name__, str(err)))
     finally:
+        if sigterm_installed:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(
+                    signal.SIGTERM,
+                    signal.SIG_DFL if prev_sigterm is None else prev_sigterm,
+                )
         with contextlib.suppress(OSError):
             conn.close()
 

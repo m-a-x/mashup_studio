@@ -222,6 +222,13 @@ def _validate_safe_filename(filename: str) -> str:
     return filename
 
 
+_EXCLUDED_SEPARATOR_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    ("htdemucs", re.compile(r"(?<![a-z0-9])ht[-_.\s]+demucs(?![a-z])")),
+    ("madmom", re.compile(r"(?<![a-z0-9])mad[-_.\s]+mom(?![a-z])")),
+    ("deformer", re.compile(r"(?<![a-z0-9])de[-_.\s]+former(?![a-z])")),
+)
+
+
 def _matches_excluded_noncommercial_family(identifier: str) -> str | None:
     normalized = identifier.strip().lower()
     if not normalized:
@@ -229,6 +236,9 @@ def _matches_excluded_noncommercial_family(identifier: str) -> str | None:
     tokens = set(re.split(r"[^a-z0-9]+", normalized))
     for family in TRACK_B_EXCLUDED_MODEL_FAMILIES:
         if family in tokens or family in normalized:
+            return family
+    for family, pattern in _EXCLUDED_SEPARATOR_PATTERNS:
+        if pattern.search(normalized) is not None:
             return family
     return None
 
