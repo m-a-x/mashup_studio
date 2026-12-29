@@ -242,6 +242,37 @@ def test_spectral_tuning_silence_and_input_validation() -> None:
         estimate_tuning(silence, 1_000)
 
 
+def test_pure_dc_and_dc_offset_silence_intro_regression() -> None:
+    sr = 48_000
+    detector = HpcpKeyDetector()
+
+    # Pure constant DC must be rejected as zero-AC silence (no spurious DC sidelobe peaks).
+    for dc_level in (0.5, -0.75, 1e6):
+        pure_dc = np.full(sr, dc_level, dtype=np.float32)
+        est = estimate_tuning(pure_dc, sr)
+        assert est.tuning_frequency_hz == pytest.approx(440.0)
+        assert est.detuning_cents == pytest.approx(0.0)
+        assert est.confidence == 0.0
+        assert est.peak_count == 0
+
+        analysis = detector.analyze_key(pure_dc, sr, profile=KeyProfile.EDMA)
+        assert analysis.confidence == 0.0
+        assert analysis.tuning_frequency_hz == pytest.approx(440.0)
+        assert analysis.detuning_cents == pytest.approx(0.0)
+
+    # Silent intro with strong DC offset followed by a DC-biased 432 Hz A-minor progression
+    # must skip the silent DC intro and accurately recover both key (8A) and 432 Hz tuning.
+    dc_intro = np.full(sr, 0.5, dtype=np.float32)
+    progression = _synth_progression(
+        9, MusicalMode.MINOR, sample_rate_hz=sr, a4_hz=432.0, chord_duration_seconds=0.5
+    )
+    biased_audio = np.concatenate([dc_intro, progression + np.float32(0.5)]).astype(np.float32)
+    analysis = detector.analyze_key(biased_audio, sr, profile=KeyProfile.EDMA)
+    assert analysis.camelot == CamelotKey(8, CamelotRing.A)
+    assert analysis.tuning_frequency_hz == pytest.approx(432.0, abs=0.4)
+    assert analysis.confidence > 0.6
+
+
 # ---------------------------------------------------------------------------
 # 2. Track-B MIT 36-Bin NumPy HPCP Key Detector Tests
 # ---------------------------------------------------------------------------
@@ -1067,3 +1098,37 @@ def test_storage_validation_transactions_and_corruption_guards(tmp_path: Path) -
 
     with pytest.raises(CacheIntegrityError, match="newer than supported"):
         TrackAnalysisStore(db_path=future_db)
+
+
+def test_storage_transaction_recovers_after_begin_immediate_lock_contention(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "lock_contention.sqlite3"
+    track = _make_sample_track(tag="post-lock-write", bpm=128.0, camelot_code="8A")
+
+    with TrackAnalysisStore(db_path=db_file, busy_timeout_ms=20) as store:
+        # Hold an exclusive WAL write lock from a second connection.
+        blocker = sqlite3.connect(str(db_file), isolation_level=None, timeout=0.02)
+        try:
+            blocker.execute("PRAGMA busy_timeout = 20;")
+            blocker.execute("BEGIN IMMEDIATE;")
+
+            # BEGIN IMMEDIATE fails with database locked; _in_transaction must remain False.
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                store.upsert_track(track)
+
+            blocker.execute("ROLLBACK;")
+
+            # After lock release, the next transaction must acquire a real BEGIN IMMEDIATE
+            # write lock (NOT degrade into a SAVEPOINT), blocking competing writers.
+            with store.transaction() as conn:
+                assert conn.in_transaction
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    blocker.execute("BEGIN IMMEDIATE;")
+                store.upsert_track(track)
+        finally:
+            if blocker.in_transaction:
+                blocker.execute("ROLLBACK;")
+            blocker.close()
+
+        assert store.get_track(track.audio_sha256) == track

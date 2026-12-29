@@ -401,13 +401,17 @@ def _extract_spectral_peaks_per_frame(
     if k_min > k_max:
         return []
 
-    # First pass: compute frame RMS to skip silent regions without biasing averages.
+    # First pass: compute DC-removed frame RMS to skip silent and pure-DC regions.
     sample_offsets = np.arange(frame_len, dtype=np.int64)
     frame_rms = np.empty(int(starts.shape[0]), dtype=np.float64)
     for idx, start in enumerate(starts):
         start_idx = int(start)
         seg = mono[start_idx : start_idx + frame_len]
-        frame_rms[idx] = math.sqrt(float(np.mean(seg * seg)))
+        frame_mean = float(np.mean(seg))
+        centered = seg - frame_mean
+        ac_rms = math.sqrt(float(np.mean(centered * centered)))
+        noise_floor = max(1e-8, 1e-11 * abs(frame_mean))
+        frame_rms[idx] = 0.0 if ac_rms <= noise_floor else ac_rms
 
     peak_rms = float(np.max(frame_rms))
     if peak_rms <= 1e-8:
@@ -422,7 +426,9 @@ def _extract_spectral_peaks_per_frame(
     for batch_offset in range(0, int(active_starts.shape[0]), batch_size):
         batch_starts = active_starts[batch_offset : batch_offset + batch_size]
         indices = batch_starts[:, None] + sample_offsets[None, :]
-        windowed = mono[indices] * window[None, :]
+        frames = mono[indices]
+        frames_zero_mean = frames - np.mean(frames, axis=1, keepdims=True)
+        windowed = frames_zero_mean * window[None, :]
         spectra = np.abs(np.fft.rfft(windowed, n=n_fft, axis=1))
 
         for row in spectra:

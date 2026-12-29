@@ -351,9 +351,16 @@ class TrackAnalysisStore:
         *,
         directory_provider: DirectoryProvider | None = None,
         db_path: Path | None = None,
+        busy_timeout_ms: int = 5_000,
     ) -> None:
         if directory_provider is not None and db_path is not None:
             raise ContractValidationError("Specify either directory_provider or db_path, not both.")
+        if isinstance(busy_timeout_ms, bool) or not isinstance(busy_timeout_ms, int):
+            raise ContractValidationError(
+                f"busy_timeout_ms must be an integer, got {type(busy_timeout_ms).__name__}."
+            )
+        if busy_timeout_ms < 0:
+            raise ContractValidationError(f"busy_timeout_ms must be >= 0, got {busy_timeout_ms}.")
 
         if db_path is not None:
             if not isinstance(db_path, Path) or not str(db_path).strip():
@@ -377,6 +384,7 @@ class TrackAnalysisStore:
 
         resolved_path.parent.mkdir(parents=True, exist_ok=True)
         self._db_path = resolved_path
+        self._busy_timeout_ms = busy_timeout_ms
         self._closed = False
         self._in_transaction = False
         self._savepoint_depth = 0
@@ -384,13 +392,13 @@ class TrackAnalysisStore:
         conn = sqlite3.connect(
             str(self._db_path),
             isolation_level=None,
-            timeout=5.0,
+            timeout=max(0.0, busy_timeout_ms / 1_000.0),
         )
         conn.row_factory = sqlite3.Row
         self._conn: sqlite3.Connection | None = conn
 
         try:
-            self._configure_pragmas(conn)
+            self._configure_pragmas(conn, busy_timeout_ms=busy_timeout_ms)
             self._initialize_schema()
         except Exception:
             self.close()
@@ -424,11 +432,11 @@ class TrackAnalysisStore:
         return self._conn
 
     @staticmethod
-    def _configure_pragmas(conn: sqlite3.Connection) -> None:
+    def _configure_pragmas(conn: sqlite3.Connection, *, busy_timeout_ms: int = 5_000) -> None:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms};")
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection]:
@@ -436,8 +444,8 @@ class TrackAnalysisStore:
         conn = self._require_connection()
         if self._in_transaction:
             savepoint = f"sp_{self._savepoint_depth}"
-            self._savepoint_depth += 1
             conn.execute(f"SAVEPOINT {savepoint};")
+            self._savepoint_depth += 1
             try:
                 yield conn
             except BaseException:
@@ -450,15 +458,17 @@ class TrackAnalysisStore:
                 self._savepoint_depth -= 1
             return
 
-        self._in_transaction = True
         conn.execute("BEGIN IMMEDIATE;")
+        self._in_transaction = True
         try:
             yield conn
         except BaseException:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         else:
-            conn.execute("COMMIT;")
+            if conn.in_transaction:
+                conn.execute("COMMIT;")
         finally:
             self._in_transaction = False
 
