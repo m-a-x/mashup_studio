@@ -1,0 +1,1244 @@
+"""Licensing Track B SHA-256 model catalog, verification, and download manager.
+
+Implements the AI Model-Weights Licensing Matrix from ``docs/SPEC.md``:
+
+- ``MIT``: Explicit MIT weights (Kim Mel-Band RoFormer, kuielab MDX-Net,
+  CPJKU/beat_this ``small0`` and ``final0`` with copyright training-data note).
+- ``MIT_ATTRIBUTION``: MIT weights carrying mandatory visible in-app credit
+  ``"UVR (Anjok07 & aufr33)"`` (UVR-Team MDX-Net ``Inst_HQ_1..5``,
+  ``UVR_MDXNET_KARA_2.onnx``, and VR-Arch ``UVR-DeEcho-DeReverb``).
+- ``GPL_EXTERNAL_DATA``: Opt-in only external-data mere-aggregation tier
+  (``anvuew Dereverb Mel-Band RoFormer``) accompanied by a GPL-3.0 notice.
+- ``UNSTATED_VERIFY``: Opt-in only MIT-inherited/unstated release assets
+  (ZFTurbo MSST ``SCNet``, ``SC-Former``, ``BS-RoFormer``) accompanied by a
+  commercial verification notice.
+- ``NON_COMMERCIAL_EXCLUDED``: Permanently hard-blocked under Track B
+  (Meta ``HTDemucs`` / ``htdemucs_ft`` / ``htdemucs_6s``, ``becruily`` RoFormer,
+  ``Sucial`` Dereverb, ``DeFormer``, and ``madmom``).
+
+All downloaded checkpoints are stored under ``AppDirectoryLayout.models_dir``
+using atomic temp-file writes, streaming SHA-256 digest verification, and
+automatic cleanup or quarantine of corrupted files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Final
+
+from mashup_studio.app import PlatformDirectoryProvider
+from mashup_studio.contracts import (
+    AppDirectoryLayout,
+    CacheIntegrityError,
+    ContractValidationError,
+    LicenseComplianceError,
+    ModelCheckpointRef,
+    ModelLicenseTier,
+    StemKind,
+    validate_sha256,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from mashup_studio.contracts import DirectoryProvider
+
+# ---------------------------------------------------------------------------
+# Licensing Track B Policy Constants
+# ---------------------------------------------------------------------------
+
+UVR_MANDATORY_CREDIT: Final[str] = "UVR (Anjok07 & aufr33)"
+
+BEAT_THIS_TRAINING_DATA_NOTE: Final[str] = (
+    "MIT weights (CPJKU/beat_this); authors note training audio included "
+    "copyrighted songs for user risk assessment."
+)
+
+GPL_EXTERNAL_DATA_NOTICE: Final[str] = (
+    "GPL-3.0 External Data Notice (Mere Aggregation): This checkpoint is "
+    "fetched strictly as a separate external data file under GNU GPL-3.0 and "
+    "is not bundled with or linked into Mashup Studio application code. "
+    "Full GPL-3.0 license terms apply to redistribution of these weights."
+)
+
+UNSTATED_COMMERCIAL_VERIFY_NOTICE: Final[str] = (
+    "Commercial Verification Required: Distributed as release assets on an MIT "
+    "repository without an explicit separate weights license file; obtain brief "
+    "written confirmation from the upstream author before commercial bundling."
+)
+
+TRACK_B_EXCLUDED_MODEL_FAMILIES: Final[tuple[str, ...]] = (
+    "htdemucs",
+    "madmom",
+    "becruily",
+    "sucial",
+    "deformer",
+)
+
+DEFAULT_ALLOWED_TIERS: Final[frozenset[ModelLicenseTier]] = frozenset(
+    {
+        ModelLicenseTier.MIT,
+        ModelLicenseTier.MIT_ATTRIBUTION,
+    }
+)
+
+_SAFE_FILENAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
+_HASH_CHUNK_BYTES: Final[int] = 1_048_576
+
+
+class ModelTask(StrEnum):
+    """Functional audio task served by a managed neural checkpoint."""
+
+    VOCAL_SEPARATION = "vocal_separation"
+    INSTRUMENTAL_SEPARATION = "instrumental_separation"
+    KARAOKE_LEAD_BACKING = "karaoke_lead_backing"
+    DEREVERB = "dereverb"
+    MULTI_STEM_4 = "multi_stem_4"
+    MULTI_STEM_6 = "multi_stem_6"
+    BEAT_TRACKING = "beat_tracking"
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCatalogEntry:
+    """Immutable catalog descriptor pairing a checkpoint ref with Track B policy metadata."""
+
+    checkpoint: ModelCheckpointRef
+    display_name: str
+    family: str
+    task: ModelTask
+    output_stems: tuple[StemKind, ...] = ()
+    download_url: str | None = None
+    compliance_note: str = ""
+    license_notice: str | None = None
+    approx_size_mb: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.checkpoint, ModelCheckpointRef):
+            raise ContractValidationError("checkpoint must be a ModelCheckpointRef.")
+        if not isinstance(self.display_name, str) or not self.display_name.strip():
+            raise ContractValidationError("display_name must be a non-empty string.")
+        if not isinstance(self.family, str) or not self.family.strip():
+            raise ContractValidationError("family must be a non-empty string.")
+        if not isinstance(self.task, ModelTask):
+            raise ContractValidationError(f"task must be a ModelTask, got {self.task!r}.")
+        _validate_safe_filename(self.checkpoint.filename)
+        if self.approx_size_mb is not None and (
+            isinstance(self.approx_size_mb, bool) or self.approx_size_mb <= 0.0
+        ):
+            raise ContractValidationError(
+                f"approx_size_mb must be positive when provided, got {self.approx_size_mb!r}."
+            )
+
+    @property
+    def model_id(self) -> str:
+        return self.checkpoint.model_id
+
+    @property
+    def filename(self) -> str:
+        return self.checkpoint.filename
+
+    @property
+    def sha256(self) -> str:
+        return self.checkpoint.sha256
+
+    @property
+    def weights_tier(self) -> ModelLicenseTier:
+        return self.checkpoint.weights_tier
+
+    @property
+    def attribution(self) -> str | None:
+        return self.checkpoint.attribution
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledModel:
+    """Verified on-disk model checkpoint ready for inference activation."""
+
+    entry: ModelCatalogEntry
+    path: Path
+    sha256: str
+    size_bytes: int
+    required_credit: str | None
+    verified: bool = True
+
+    @property
+    def model_id(self) -> str:
+        return self.entry.model_id
+
+    @property
+    def checkpoint(self) -> ModelCheckpointRef:
+        return self.entry.checkpoint
+
+
+@dataclass(frozen=True, slots=True)
+class ModelVerificationResult:
+    """Integrity audit outcome for an individual checkpoint in ``models_dir``."""
+
+    model_id: str
+    path: Path
+    installed: bool
+    verified: bool
+    expected_sha256: str
+    actual_sha256: str | None = None
+    error: str | None = None
+    quarantined_path: Path | None = None
+
+
+type ModelDownloader = Callable[[ModelCatalogEntry, Path], object]
+
+
+# ---------------------------------------------------------------------------
+# Validation & Streaming Digest Helpers
+# ---------------------------------------------------------------------------
+
+
+def _placeholder_sha256(tag: str) -> str:
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
+def _validate_safe_filename(filename: str) -> str:
+    if (
+        not isinstance(filename, str)
+        or not filename.strip()
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or Path(filename).name != filename
+        or _SAFE_FILENAME_RE.fullmatch(filename) is None
+    ):
+        raise ContractValidationError(
+            f"Checkpoint filename {filename!r} must be a safe basename without path separators."
+        )
+    return filename
+
+
+def _matches_excluded_noncommercial_family(identifier: str) -> str | None:
+    normalized = identifier.strip().lower()
+    if not normalized:
+        return None
+    tokens = set(re.split(r"[^a-z0-9]+", normalized))
+    for family in TRACK_B_EXCLUDED_MODEL_FAMILIES:
+        if family in tokens or family in normalized:
+            return family
+    return None
+
+
+def validate_model_identifier(model_id: str, filename: str = "") -> None:
+    """Reject identifiers belonging to Track-B excluded non-commercial model families."""
+    for label, value in (("model_id", model_id), ("filename", filename)):
+        if not value:
+            continue
+        matched = _matches_excluded_noncommercial_family(value)
+        if matched is not None:
+            raise LicenseComplianceError(
+                f"Model {label}={value!r} matches non-commercial/research-only family "
+                f"{matched!r} and is permanently blocked under Licensing Track B."
+            )
+
+
+def validate_track_b_model(
+    checkpoint: ModelCheckpointRef,
+    *,
+    allow_gpl_external_data: bool = False,
+    allow_unstated_verify: bool = False,
+) -> None:
+    """Enforce Licensing Track B compliance and opt-in tier gates for a checkpoint."""
+    if not isinstance(checkpoint, ModelCheckpointRef):
+        raise ContractValidationError(
+            f"checkpoint must be a ModelCheckpointRef, got {type(checkpoint).__name__}."
+        )
+    # 1. Enforce frozen contract non-commercial blocklist first.
+    checkpoint.assert_track_b_allowed()
+
+    # 2. Enforce full SPEC non-commercial/research-only blocklist on ID and filename.
+    validate_model_identifier(checkpoint.model_id, checkpoint.filename)
+
+    # 3. Enforce opt-in tier gates.
+    tier = checkpoint.weights_tier
+    if tier is ModelLicenseTier.NON_COMMERCIAL_EXCLUDED:
+        raise LicenseComplianceError(
+            f"Model checkpoint {checkpoint.model_id!r} ({tier.value}) is excluded under Track B."
+        )
+    if tier is ModelLicenseTier.GPL_EXTERNAL_DATA and not allow_gpl_external_data:
+        raise LicenseComplianceError(
+            f"Model checkpoint {checkpoint.model_id!r} is in tier {tier.value!r} (GPL-3.0 "
+            "external data mere-aggregation) and is excluded unless explicitly opted in "
+            "(allow_gpl_external_data=True)."
+        )
+    if tier is ModelLicenseTier.UNSTATED_VERIFY and not allow_unstated_verify:
+        raise LicenseComplianceError(
+            f"Model checkpoint {checkpoint.model_id!r} is in tier {tier.value!r} "
+            "(MIT-inherited/unstated weights) and is excluded unless explicitly opted in "
+            "(allow_unstated_verify=True)."
+        )
+
+
+def compute_streaming_sha256(path: Path | str, *, chunk_bytes: int = _HASH_CHUNK_BYTES) -> str:
+    """Compute a file's SHA-256 hex digest using bounded streaming reads."""
+    if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes <= 0:
+        raise ContractValidationError(f"chunk_bytes must be a positive int, got {chunk_bytes!r}.")
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise CacheIntegrityError(f"Checkpoint file does not exist: {file_path}")
+    hasher = hashlib.sha256()
+    try:
+        with file_path.open("rb") as fh:
+            while True:
+                block = fh.read(chunk_bytes)
+                if not block:
+                    break
+                hasher.update(block)
+    except OSError as err:
+        raise CacheIntegrityError(f"Failed to read checkpoint file {file_path}: {err}") from err
+    return validate_sha256(hasher.hexdigest(), field_name="sha256")
+
+
+# ---------------------------------------------------------------------------
+# Built-In Track B Model Catalog (Aligned with docs/SPEC.md Licensing Matrix)
+# ---------------------------------------------------------------------------
+
+
+def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
+    entries: list[ModelCatalogEntry] = [
+        # --- Tier: MIT (Explicit MIT Weights) ---
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="kim-mel-band-roformer-vocals",
+                filename="Kim_MelBandRoformer.ckpt",
+                sha256=_placeholder_sha256("kim/mel_band_roformer:vocals:v1"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+                attribution="KimberlyJensen (MIT)",
+            ),
+            display_name="Kim Mel-Band RoFormer (Vocals)",
+            family="mel_band_roformer",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            compliance_note=(
+                "Explicit MIT (Hugging Face card). Cleared for open-source and commercial "
+                "applications with MIT notice."
+            ),
+            approx_size_mb=913.0,
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="kuielab-mdx-net-vocals",
+                filename="kuielab_a_vocals.onnx",
+                sha256=_placeholder_sha256("kuielab/mdx_net:vocals:v1"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+                attribution="kuielab MDX-Net (MIT)",
+            ),
+            display_name="kuielab MDX-Net (Vocals)",
+            family="mdx_net",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            compliance_note=(
+                "Explicit MIT weights. Cleared for open-source and commercial apps with MIT notice."
+            ),
+            approx_size_mb=29.8,
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="cpjku-beat-this-small0",
+                filename="beat_this_small0.onnx",
+                sha256=_placeholder_sha256("cpjku/beat_this:small0:onnx:v1"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+                attribution="CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
+            ),
+            display_name="CPJKU/beat_this small0 (ONNX)",
+            family="beat_this",
+            task=ModelTask.BEAT_TRACKING,
+            output_stems=(),
+            compliance_note=BEAT_THIS_TRAINING_DATA_NOTE,
+            license_notice=BEAT_THIS_TRAINING_DATA_NOTE,
+            approx_size_mb=8.1,
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="cpjku-beat-this-final0",
+                filename="beat_this_final0.ckpt",
+                sha256=_placeholder_sha256("cpjku/beat_this:final0:ckpt:v1"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+                attribution="CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
+            ),
+            display_name="CPJKU/beat_this final0 (GPU)",
+            family="beat_this",
+            task=ModelTask.BEAT_TRACKING,
+            output_stems=(),
+            compliance_note=BEAT_THIS_TRAINING_DATA_NOTE,
+            license_notice=BEAT_THIS_TRAINING_DATA_NOTE,
+            approx_size_mb=78.0,
+        ),
+    ]
+
+    # --- Tier: MIT_ATTRIBUTION (UVR-Team MDX-Net Inst_HQ_1..5, KARA_2, DeEcho-DeReverb) ---
+    for idx in range(1, 6):
+        entries.append(
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id=f"uvr-mdx-net-inst-hq-{idx}",
+                    filename=f"UVR-MDX-NET-Inst_HQ_{idx}.onnx",
+                    sha256=_placeholder_sha256(f"uvr/mdx_net:Inst_HQ_{idx}:onnx:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+                    attribution=UVR_MANDATORY_CREDIT,
+                ),
+                display_name=f"UVR-MDX-NET-Inst_HQ_{idx}",
+                family="mdx_net",
+                task=ModelTask.INSTRUMENTAL_SEPARATION,
+                output_stems=(StemKind.INSTRUMENTAL, StemKind.VOCALS),
+                compliance_note=(
+                    f"MIT + Mandatory Credit: must display visible in-app credit to "
+                    f'"{UVR_MANDATORY_CREDIT}".'
+                ),
+                license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
+                approx_size_mb=58.5,
+            )
+        )
+
+    entries.extend(
+        [
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id="uvr-mdxnet-kara-2",
+                    filename="UVR_MDXNET_KARA_2.onnx",
+                    sha256=_placeholder_sha256("uvr/mdx_net:KARA_2:onnx:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+                    attribution=UVR_MANDATORY_CREDIT,
+                ),
+                display_name="UVR MDX-Net Karaoke 2 (Lead/Backing Vocals)",
+                family="mdx_net",
+                task=ModelTask.KARAOKE_LEAD_BACKING,
+                output_stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+                compliance_note=(
+                    f"MIT + Mandatory Credit: must display visible in-app credit to "
+                    f'"{UVR_MANDATORY_CREDIT}".'
+                ),
+                license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
+                approx_size_mb=54.4,
+            ),
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id="uvr-deecho-dereverb",
+                    filename="UVR-DeEcho-DeReverb.pth",
+                    sha256=_placeholder_sha256("uvr/vr_arch:DeEcho-DeReverb:pth:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+                    attribution=UVR_MANDATORY_CREDIT,
+                ),
+                display_name="UVR VR-Arch DeEcho-DeReverb",
+                family="vr_arch",
+                task=ModelTask.DEREVERB,
+                output_stems=(StemKind.LEAD_VOCALS,),
+                compliance_note=(
+                    f"MIT + Mandatory Credit: must display visible in-app credit to "
+                    f'"{UVR_MANDATORY_CREDIT}".'
+                ),
+                license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
+                approx_size_mb=62.2,
+            ),
+            # --- Tier: GPL_EXTERNAL_DATA (Opt-in Mere Aggregation Only) ---
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id="anvuew-dereverb-mel-band-roformer",
+                    filename="dereverb_mel_band_roformer_anvuew.ckpt",
+                    sha256=_placeholder_sha256("anvuew/dereverb_mel_band_roformer:gpl3:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.GPL_EXTERNAL_DATA,
+                    attribution="anvuew (GPL-3.0 external weights)",
+                ),
+                display_name="anvuew Dereverb Mel-Band RoFormer",
+                family="mel_band_roformer",
+                task=ModelTask.DEREVERB,
+                output_stems=(StemKind.LEAD_VOCALS,),
+                compliance_note=(
+                    "Opt-in only: fetch strictly as a separate external data file "
+                    "(mere aggregation) accompanied by GPL-3.0 license text."
+                ),
+                license_notice=GPL_EXTERNAL_DATA_NOTICE,
+                approx_size_mb=913.0,
+            ),
+            # --- Tier: UNSTATED_VERIFY (Opt-in with Commercial Verification Notice) ---
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id="zfturbo-msst-scnet",
+                    filename="scnet_xl_ihf_4stems.ckpt",
+                    sha256=_placeholder_sha256("zfturbo/msst:scnet:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.UNSTATED_VERIFY,
+                    attribution="ZFTurbo / MSST (MIT-inherited/unstated weights)",
+                ),
+                display_name="ZFTurbo MSST SCNet (4-Stem)",
+                family="scnet",
+                task=ModelTask.MULTI_STEM_4,
+                output_stems=(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+                compliance_note=UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+                license_notice=UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+                approx_size_mb=164.0,
+            ),
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id="zfturbo-msst-sc-former",
+                    filename="scformer_fp16_4stems.ckpt",
+                    sha256=_placeholder_sha256("zfturbo/msst:sc_former:fp16:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.UNSTATED_VERIFY,
+                    attribution="ZFTurbo / MSST (MIT-inherited/unstated weights)",
+                ),
+                display_name="ZFTurbo MSST SC-Former FP16 (4-Stem)",
+                family="sc_former",
+                task=ModelTask.MULTI_STEM_4,
+                output_stems=(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+                compliance_note=UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+                license_notice=UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+                approx_size_mb=38.4,
+            ),
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id="zfturbo-msst-bs-roformer",
+                    filename="bs_roformer_viperx_1297.ckpt",
+                    sha256=_placeholder_sha256("zfturbo/msst:bs_roformer:v1"),
+                    code_license="MIT",
+                    weights_tier=ModelLicenseTier.UNSTATED_VERIFY,
+                    attribution="ZFTurbo / MSST (MIT-inherited/unstated weights)",
+                ),
+                display_name="ZFTurbo MSST BS-RoFormer (Vocals)",
+                family="bs_roformer",
+                task=ModelTask.VOCAL_SEPARATION,
+                output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+                compliance_note=UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+                license_notice=UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+                approx_size_mb=639.0,
+            ),
+        ]
+    )
+    return tuple(entries)
+
+
+def _build_excluded_audit_catalog() -> tuple[ModelCatalogEntry, ...]:
+    """Read-only audit records for permanently blocked non-commercial models."""
+    return (
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="htdemucs",
+                filename="htdemucs.th",
+                sha256=_placeholder_sha256("meta/htdemucs:excluded"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="Meta Research (Research-Only, Excluded)",
+            ),
+            display_name="Meta HTDemucs",
+            family="htdemucs",
+            task=ModelTask.MULTI_STEM_4,
+            output_stems=(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+            compliance_note="Research-only weights (not MIT); hard-blocked under Track B.",
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="htdemucs_ft",
+                filename="htdemucs_ft.th",
+                sha256=_placeholder_sha256("meta/htdemucs_ft:excluded"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="Meta Research (Research-Only, Excluded)",
+            ),
+            display_name="Meta HTDemucs Fine-Tuned",
+            family="htdemucs",
+            task=ModelTask.MULTI_STEM_4,
+            output_stems=(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+            compliance_note="Research-only weights (not MIT); hard-blocked under Track B.",
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="htdemucs_6s",
+                filename="htdemucs_6s.th",
+                sha256=_placeholder_sha256("meta/htdemucs_6s:excluded"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="Meta Research (Research-Only, Excluded)",
+            ),
+            display_name="Meta HTDemucs 6-Stem",
+            family="htdemucs",
+            task=ModelTask.MULTI_STEM_6,
+            output_stems=(
+                StemKind.VOCALS,
+                StemKind.DRUMS,
+                StemKind.BASS,
+                StemKind.OTHER,
+                StemKind.GUITAR,
+                StemKind.KEYS,
+            ),
+            compliance_note="Research-only weights (not MIT); hard-blocked under Track B.",
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="becruily-roformer",
+                filename="becruily_mel_band_roformer.ckpt",
+                sha256=_placeholder_sha256("becruily/roformer:excluded"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="becruily (CC-BY-NC, Excluded)",
+            ),
+            display_name="becruily Mel-Band RoFormer",
+            family="becruily",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            compliance_note="Non-commercial (CC-BY-NC); hard-blocked under Track B.",
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="sucial-dereverb",
+                filename="sucial_dereverb.ckpt",
+                sha256=_placeholder_sha256("sucial/dereverb:excluded"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="Sucial (CC-BY-NC, Excluded)",
+            ),
+            display_name="Sucial Dereverb",
+            family="sucial",
+            task=ModelTask.DEREVERB,
+            output_stems=(StemKind.LEAD_VOCALS,),
+            compliance_note="Non-commercial (CC-BY-NC); hard-blocked under Track B.",
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="deformer",
+                filename="deformer.ckpt",
+                sha256=_placeholder_sha256("deformer/weights:excluded"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="DeFormer (CC-BY-NC, Excluded)",
+            ),
+            display_name="DeFormer",
+            family="deformer",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            compliance_note="Non-commercial (CC-BY-NC); hard-blocked under Track B.",
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="madmom",
+                filename="madmom_downbeats.pkl",
+                sha256=_placeholder_sha256("cpjku/madmom:excluded"),
+                code_license="BSD-2-Clause",
+                weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                attribution="madmom (CC BY-NC-SA 4.0, Excluded)",
+            ),
+            display_name="madmom DBN Beat Tracker",
+            family="madmom",
+            task=ModelTask.BEAT_TRACKING,
+            output_stems=(),
+            compliance_note="Non-commercial (CC BY-NC-SA 4.0); hard-blocked under Track B.",
+        ),
+    )
+
+
+BUILTIN_MODEL_CATALOG: Final[tuple[ModelCatalogEntry, ...]] = _build_builtin_catalog()
+EXCLUDED_MODEL_AUDIT_CATALOG: Final[tuple[ModelCatalogEntry, ...]] = _build_excluded_audit_catalog()
+
+
+# ---------------------------------------------------------------------------
+# Track B SHA-256 Model Manager
+# ---------------------------------------------------------------------------
+
+
+class ModelManager:
+    """Track-B compliant SHA-256 model catalog, installer, and credit manager."""
+
+    def __init__(
+        self,
+        *,
+        directory_provider: DirectoryProvider | None = None,
+        layout: AppDirectoryLayout | None = None,
+        models_dir: Path | None = None,
+        allow_gpl_external_data: bool = False,
+        allow_unstated_verify: bool = False,
+        include_builtin_catalog: bool = True,
+    ) -> None:
+        if models_dir is not None:
+            if not isinstance(models_dir, Path) or not str(models_dir).strip():
+                raise ContractValidationError("models_dir must be a non-empty Path.")
+            self._layout: AppDirectoryLayout | None = layout
+            self._models_dir = models_dir
+        elif layout is not None:
+            if not isinstance(layout, AppDirectoryLayout):
+                raise ContractValidationError("layout must be an AppDirectoryLayout.")
+            self._layout = layout
+            self._models_dir = layout.models_dir
+        else:
+            provider: DirectoryProvider = (
+                PlatformDirectoryProvider() if directory_provider is None else directory_provider
+            )
+            resolved = provider.resolve()
+            self._layout = resolved
+            self._models_dir = resolved.models_dir
+
+        self._allow_gpl_external_data = bool(allow_gpl_external_data)
+        self._allow_unstated_verify = bool(allow_unstated_verify)
+        self._catalog: dict[str, ModelCatalogEntry] = {}
+
+        if include_builtin_catalog:
+            for entry in BUILTIN_MODEL_CATALOG:
+                self._catalog[entry.model_id] = entry
+
+    @property
+    def models_dir(self) -> Path:
+        return self._models_dir
+
+    @property
+    def quarantine_dir(self) -> Path:
+        return self._models_dir / ".quarantine"
+
+    @property
+    def layout(self) -> AppDirectoryLayout | None:
+        return self._layout
+
+    @property
+    def allow_gpl_external_data(self) -> bool:
+        return self._allow_gpl_external_data
+
+    @property
+    def allow_unstated_verify(self) -> bool:
+        return self._allow_unstated_verify
+
+    @property
+    def allowed_tiers(self) -> frozenset[ModelLicenseTier]:
+        tiers = set(DEFAULT_ALLOWED_TIERS)
+        if self._allow_gpl_external_data:
+            tiers.add(ModelLicenseTier.GPL_EXTERNAL_DATA)
+        if self._allow_unstated_verify:
+            tiers.add(ModelLicenseTier.UNSTATED_VERIFY)
+        return frozenset(tiers)
+
+    def _assert_entry_permitted(self, entry: ModelCatalogEntry) -> None:
+        validate_track_b_model(
+            entry.checkpoint,
+            allow_gpl_external_data=self._allow_gpl_external_data,
+            allow_unstated_verify=self._allow_unstated_verify,
+        )
+        validate_model_identifier(entry.family, entry.display_name)
+
+    def register_model(
+        self,
+        entry_or_ref: ModelCatalogEntry | ModelCheckpointRef,
+        *,
+        display_name: str | None = None,
+        family: str = "custom_onnx",
+        task: ModelTask = ModelTask.VOCAL_SEPARATION,
+        output_stems: Sequence[StemKind] = (StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        download_url: str | None = None,
+        compliance_note: str = "",
+        license_notice: str | None = None,
+        overwrite: bool = False,
+    ) -> ModelCatalogEntry:
+        """Validate Track B compliance and register a model checkpoint in the catalog."""
+        if isinstance(entry_or_ref, ModelCatalogEntry):
+            entry = entry_or_ref
+        elif isinstance(entry_or_ref, ModelCheckpointRef):
+            entry = ModelCatalogEntry(
+                checkpoint=entry_or_ref,
+                display_name=display_name or entry_or_ref.model_id,
+                family=family,
+                task=task,
+                output_stems=tuple(output_stems),
+                download_url=download_url,
+                compliance_note=compliance_note,
+                license_notice=license_notice,
+            )
+        else:
+            raise ContractValidationError(
+                "entry_or_ref must be a ModelCatalogEntry or ModelCheckpointRef."
+            )
+
+        self._assert_entry_permitted(entry)
+        if not overwrite and entry.model_id in self._catalog:
+            raise ContractValidationError(f"Model {entry.model_id!r} is already registered.")
+        self._catalog[entry.model_id] = entry
+        return entry
+
+    def get_entry(self, model_id: str) -> ModelCatalogEntry:
+        """Retrieve a Track-B permitted catalog entry, rejecting blocked or non-opted-in models."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ContractValidationError("model_id must be a non-empty string.")
+        validate_model_identifier(model_id)
+        entry = self._catalog.get(model_id)
+        if entry is None:
+            raise KeyError(f"Unknown model_id {model_id!r}.")
+        self._assert_entry_permitted(entry)
+        return entry
+
+    def list_models(
+        self,
+        *,
+        tiers: Sequence[ModelLicenseTier] | None = None,
+        task: ModelTask | None = None,
+        include_unavailable_opt_in: bool = False,
+    ) -> tuple[ModelCatalogEntry, ...]:
+        """List catalog entries filtered by Track B policy, optional tiers, and task.
+
+        Never returns ``NON_COMMERCIAL_EXCLUDED`` checkpoints.
+        """
+        permitted = self.allowed_tiers
+        requested_tiers: frozenset[ModelLicenseTier] | None = (
+            frozenset(tiers) if tiers is not None else None
+        )
+        if (
+            requested_tiers is not None
+            and ModelLicenseTier.NON_COMMERCIAL_EXCLUDED in requested_tiers
+        ):
+            raise LicenseComplianceError(
+                "Cannot list NON_COMMERCIAL_EXCLUDED models as selectable Track B checkpoints; "
+                "use audit_excluded_models() for read-only compliance inspection."
+            )
+
+        results: list[ModelCatalogEntry] = []
+        for entry in self._catalog.values():
+            tier = entry.weights_tier
+            if tier is ModelLicenseTier.NON_COMMERCIAL_EXCLUDED:
+                continue
+            if not include_unavailable_opt_in and tier not in permitted:
+                continue
+            if requested_tiers is not None and tier not in requested_tiers:
+                continue
+            if task is not None and entry.task is not task:
+                continue
+            results.append(entry)
+        return tuple(results)
+
+    @staticmethod
+    def audit_excluded_models() -> tuple[ModelCatalogEntry, ...]:
+        """Return read-only audit records of all Track-B permanently excluded models."""
+        return EXCLUDED_MODEL_AUDIT_CATALOG
+
+    def checkpoint_path(self, model_id: str) -> Path:
+        """Return the safe destination path inside ``models_dir`` for a permitted model."""
+        entry = self.get_entry(model_id)
+        _validate_safe_filename(entry.filename)
+        dest = self._models_dir / entry.filename
+        if dest.parent != self._models_dir:
+            raise ContractValidationError(
+                f"Resolved checkpoint path {dest} escapes models_dir {self._models_dir}."
+            )
+        return dest
+
+    def is_installed(self, model_id: str) -> bool:
+        """Return True if a permitted model checkpoint file exists on disk."""
+        path = self.checkpoint_path(model_id)
+        return path.is_file() and path.stat().st_size > 0
+
+    def _quarantine_or_unlink(
+        self,
+        corrupt_path: Path,
+        *,
+        filename: str,
+        actual_sha256: str | None,
+        quarantine: bool,
+    ) -> Path | None:
+        if not corrupt_path.exists():
+            return None
+        if quarantine:
+            self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+            tag = actual_sha256[:12] if actual_sha256 else "empty"
+            q_name = f"{filename}.{tag}.{uuid.uuid4().hex[:8]}.corrupt"
+            q_path = self.quarantine_dir / q_name
+            os.replace(corrupt_path, q_path)
+            return q_path
+        corrupt_path.unlink(missing_ok=True)
+        return None
+
+    def _write_gpl_external_data_notice(self, entry: ModelCatalogEntry, model_path: Path) -> None:
+        if entry.weights_tier is not ModelLicenseTier.GPL_EXTERNAL_DATA:
+            return
+        notice_path = model_path.with_name(f"{model_path.name}.GPL-3.0-NOTICE.txt")
+        tmp_notice = model_path.with_name(
+            f".{notice_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        notice_text = (
+            f"Model: {entry.display_name} ({entry.model_id})\n"
+            f"Filename: {entry.filename}\n"
+            f"SHA-256: {entry.sha256}\n\n"
+            f"{entry.license_notice or GPL_EXTERNAL_DATA_NOTICE}\n"
+        )
+        try:
+            tmp_notice.write_text(notice_text, encoding="utf-8")
+            os.replace(tmp_notice, notice_path)
+        finally:
+            tmp_notice.unlink(missing_ok=True)
+
+    def _default_url_download(self, entry: ModelCatalogEntry, tmp_dest: Path) -> None:
+        url = entry.download_url
+        if not url:
+            raise CacheIntegrityError(
+                f"No download_url configured for model {entry.model_id!r}; pass source_path or "
+                "a custom downloader callable."
+            )
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in {"https", "http", "file"}:
+            raise ContractValidationError(
+                f"Unsupported download URL scheme {parsed.scheme!r} for model {entry.model_id!r}."
+            )
+        with urllib.request.urlopen(url, timeout=30.0) as response, tmp_dest.open("wb") as out_fh:
+            shutil.copyfileobj(response, out_fh, length=_HASH_CHUNK_BYTES)
+
+    def install_from_file(
+        self,
+        model_id: str,
+        source_path: Path | str,
+        *,
+        overwrite: bool = False,
+        quarantine_corrupted: bool = False,
+    ) -> InstalledModel:
+        """Atomically copy and SHA-256-verify a local checkpoint into ``models_dir``."""
+        src = Path(source_path)
+        if not src.is_file():
+            raise CacheIntegrityError(f"Source checkpoint file does not exist: {src}")
+
+        def _copy_local(_entry: ModelCatalogEntry, tmp_dest: Path) -> None:
+            with src.open("rb") as in_fh, tmp_dest.open("wb") as out_fh:
+                shutil.copyfileobj(in_fh, out_fh, length=_HASH_CHUNK_BYTES)
+
+        return self.download_model(
+            model_id,
+            downloader=_copy_local,
+            overwrite=overwrite,
+            quarantine_corrupted=quarantine_corrupted,
+        )
+
+    def download_model(
+        self,
+        model_id: str,
+        *,
+        downloader: ModelDownloader | None = None,
+        source_path: Path | str | None = None,
+        overwrite: bool = False,
+        quarantine_corrupted: bool = False,
+    ) -> InstalledModel:
+        """Atomically download/install a Track-B checkpoint with streaming SHA-256 verification."""
+        if downloader is not None and source_path is not None:
+            raise ContractValidationError("Specify at most one of downloader or source_path.")
+        if source_path is not None:
+            return self.install_from_file(
+                model_id,
+                source_path,
+                overwrite=overwrite,
+                quarantine_corrupted=quarantine_corrupted,
+            )
+
+        entry = self.get_entry(model_id)
+        dest_path = self.checkpoint_path(model_id)
+        self._models_dir.mkdir(parents=True, exist_ok=True)
+
+        if not overwrite and dest_path.is_file():
+            if dest_path.stat().st_size > 0:
+                existing_digest = compute_streaming_sha256(dest_path)
+                if existing_digest == entry.sha256:
+                    self._write_gpl_external_data_notice(entry, dest_path)
+                    return InstalledModel(
+                        entry=entry,
+                        path=dest_path,
+                        sha256=existing_digest,
+                        size_bytes=dest_path.stat().st_size,
+                        required_credit=entry.attribution,
+                        verified=True,
+                    )
+                self._quarantine_or_unlink(
+                    dest_path,
+                    filename=entry.filename,
+                    actual_sha256=existing_digest,
+                    quarantine=quarantine_corrupted,
+                )
+            else:
+                self._quarantine_or_unlink(
+                    dest_path,
+                    filename=entry.filename,
+                    actual_sha256=None,
+                    quarantine=quarantine_corrupted,
+                )
+
+        tmp_path = self._models_dir / f".{entry.filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        fetch = self._default_url_download if downloader is None else downloader
+
+        try:
+            fetch(entry, tmp_path)
+            if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+                self._quarantine_or_unlink(
+                    tmp_path,
+                    filename=entry.filename,
+                    actual_sha256=None,
+                    quarantine=quarantine_corrupted,
+                )
+                raise CacheIntegrityError(
+                    f"Downloaded checkpoint for {entry.model_id!r} is missing or empty (0 bytes)."
+                )
+
+            actual_digest = compute_streaming_sha256(tmp_path)
+            if actual_digest != entry.sha256:
+                q_path = self._quarantine_or_unlink(
+                    tmp_path,
+                    filename=entry.filename,
+                    actual_sha256=actual_digest,
+                    quarantine=quarantine_corrupted,
+                )
+                detail = (
+                    f" Quarantined to {q_path}." if q_path is not None else " Temp file removed."
+                )
+                raise CacheIntegrityError(
+                    f"SHA-256 mismatch while installing {entry.model_id!r}: "
+                    f"expected {entry.sha256}, got {actual_digest}.{detail}"
+                )
+
+            os.replace(tmp_path, dest_path)
+            self._write_gpl_external_data_notice(entry, dest_path)
+            size_bytes = dest_path.stat().st_size
+            return InstalledModel(
+                entry=entry,
+                path=dest_path,
+                sha256=actual_digest,
+                size_bytes=size_bytes,
+                required_credit=entry.attribution,
+                verified=True,
+            )
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def verify_installed(
+        self,
+        model_id: str,
+        *,
+        remove_corrupted: bool = True,
+        quarantine_corrupted: bool = False,
+    ) -> Path:
+        """Verify an installed model checkpoint's streaming SHA-256 digest on disk."""
+        entry = self.get_entry(model_id)
+        dest_path = self.checkpoint_path(model_id)
+        if not dest_path.is_file():
+            raise CacheIntegrityError(
+                f"Model {entry.model_id!r} is not installed at expected path {dest_path}."
+            )
+        if dest_path.stat().st_size == 0:
+            if remove_corrupted or quarantine_corrupted:
+                self._quarantine_or_unlink(
+                    dest_path,
+                    filename=entry.filename,
+                    actual_sha256=None,
+                    quarantine=quarantine_corrupted,
+                )
+            raise CacheIntegrityError(
+                f"Installed checkpoint {dest_path} for {entry.model_id!r} is empty (0 bytes)."
+            )
+
+        actual_digest = compute_streaming_sha256(dest_path)
+        if actual_digest != entry.sha256:
+            q_path: Path | None = None
+            if remove_corrupted or quarantine_corrupted:
+                q_path = self._quarantine_or_unlink(
+                    dest_path,
+                    filename=entry.filename,
+                    actual_sha256=actual_digest,
+                    quarantine=quarantine_corrupted,
+                )
+            extra = (
+                f" Quarantined to {q_path}."
+                if q_path is not None
+                else (" Corrupted file removed." if remove_corrupted else "")
+            )
+            raise CacheIntegrityError(
+                f"SHA-256 mismatch for installed model {entry.model_id!r} ({dest_path}): "
+                f"expected {entry.sha256}, got {actual_digest}.{extra}"
+            )
+        return dest_path
+
+    def verify_all_installed(
+        self,
+        *,
+        remove_corrupted: bool = False,
+        quarantine_corrupted: bool = False,
+    ) -> dict[str, ModelVerificationResult]:
+        """Audit integrity of every permitted catalog model currently present in ``models_dir``."""
+        results: dict[str, ModelVerificationResult] = {}
+        for entry in self.list_models():
+            dest_path = self._models_dir / entry.filename
+            if not dest_path.is_file():
+                continue
+            if dest_path.stat().st_size == 0:
+                q_path = (
+                    self._quarantine_or_unlink(
+                        dest_path,
+                        filename=entry.filename,
+                        actual_sha256=None,
+                        quarantine=quarantine_corrupted,
+                    )
+                    if (remove_corrupted or quarantine_corrupted)
+                    else None
+                )
+                results[entry.model_id] = ModelVerificationResult(
+                    model_id=entry.model_id,
+                    path=dest_path,
+                    installed=True,
+                    verified=False,
+                    expected_sha256=entry.sha256,
+                    actual_sha256=None,
+                    error="Checkpoint file is empty (0 bytes).",
+                    quarantined_path=q_path,
+                )
+                continue
+
+            actual = compute_streaming_sha256(dest_path)
+            if actual == entry.sha256:
+                results[entry.model_id] = ModelVerificationResult(
+                    model_id=entry.model_id,
+                    path=dest_path,
+                    installed=True,
+                    verified=True,
+                    expected_sha256=entry.sha256,
+                    actual_sha256=actual,
+                )
+            else:
+                q_path = (
+                    self._quarantine_or_unlink(
+                        dest_path,
+                        filename=entry.filename,
+                        actual_sha256=actual,
+                        quarantine=quarantine_corrupted,
+                    )
+                    if (remove_corrupted or quarantine_corrupted)
+                    else None
+                )
+                results[entry.model_id] = ModelVerificationResult(
+                    model_id=entry.model_id,
+                    path=dest_path,
+                    installed=True,
+                    verified=False,
+                    expected_sha256=entry.sha256,
+                    actual_sha256=actual,
+                    error=f"SHA-256 mismatch: expected {entry.sha256}, got {actual}.",
+                    quarantined_path=q_path,
+                )
+        return results
+
+    def activate_model(
+        self,
+        model_id: str,
+        *,
+        remove_corrupted: bool = True,
+        quarantine_corrupted: bool = False,
+    ) -> InstalledModel:
+        """Enforce Track B compliance and SHA-256 integrity before activating a model."""
+        entry = self.get_entry(model_id)
+        verified_path = self.verify_installed(
+            model_id,
+            remove_corrupted=remove_corrupted,
+            quarantine_corrupted=quarantine_corrupted,
+        )
+        return InstalledModel(
+            entry=entry,
+            path=verified_path,
+            sha256=entry.sha256,
+            size_bytes=verified_path.stat().st_size,
+            required_credit=entry.attribution,
+            verified=True,
+        )
+
+    def _select_credit_entries(
+        self,
+        model_ids: Sequence[str] | None,
+        *,
+        installed_only: bool,
+    ) -> tuple[ModelCatalogEntry, ...]:
+        if model_ids is not None:
+            selected = [self.get_entry(mid) for mid in model_ids]
+        else:
+            selected = list(self.list_models())
+        if installed_only:
+            selected = [e for e in selected if (self._models_dir / e.filename).is_file()]
+        return tuple(selected)
+
+    def required_credits(
+        self,
+        model_ids: Sequence[str] | None = None,
+        *,
+        installed_only: bool = False,
+    ) -> tuple[str, ...]:
+        """Return deduplicated visible attribution credits required for selected models."""
+        entries = self._select_credit_entries(model_ids, installed_only=installed_only)
+        credits: list[str] = []
+        seen: set[str] = set()
+        for entry in entries:
+            credit = entry.attribution
+            if credit is None or not credit.strip():
+                continue
+            normalized = credit.strip()
+            if normalized not in seen:
+                seen.add(normalized)
+                credits.append(normalized)
+        return tuple(credits)
+
+    def format_credits_notice(
+        self,
+        model_ids: Sequence[str] | None = None,
+        *,
+        installed_only: bool = False,
+    ) -> str:
+        """Format visible in-app model attribution and licensing compliance notices."""
+        entries = self._select_credit_entries(model_ids, installed_only=installed_only)
+        if not entries:
+            return "No active neural model checkpoints requiring attribution."
+
+        lines: list[str] = ["Model Checkpoints Attribution & Licensing Notices (Track B):"]
+        seen_credits: set[str] = set()
+        for entry in entries:
+            if entry.attribution and entry.attribution not in seen_credits:
+                seen_credits.add(entry.attribution)
+                tier_tag = (
+                    "MANDATORY CREDIT"
+                    if entry.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+                    else entry.weights_tier.value.upper()
+                )
+                lines.append(f"- [{tier_tag}] {entry.attribution}")
+
+        seen_notices: set[str] = set()
+        for entry in entries:
+            notice = entry.license_notice
+            if notice and notice not in seen_notices:
+                if entry.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION:
+                    continue
+                seen_notices.add(notice)
+                lines.append(f"  Note ({entry.model_id}): {notice}")
+
+        return "\n".join(lines)
+
+
+__all__ = [
+    "BEAT_THIS_TRAINING_DATA_NOTE",
+    "BUILTIN_MODEL_CATALOG",
+    "DEFAULT_ALLOWED_TIERS",
+    "EXCLUDED_MODEL_AUDIT_CATALOG",
+    "GPL_EXTERNAL_DATA_NOTICE",
+    "TRACK_B_EXCLUDED_MODEL_FAMILIES",
+    "UNSTATED_COMMERCIAL_VERIFY_NOTICE",
+    "UVR_MANDATORY_CREDIT",
+    "InstalledModel",
+    "ModelCatalogEntry",
+    "ModelDownloader",
+    "ModelManager",
+    "ModelTask",
+    "ModelVerificationResult",
+    "compute_streaming_sha256",
+    "validate_model_identifier",
+    "validate_track_b_model",
+]
