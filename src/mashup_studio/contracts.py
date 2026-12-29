@@ -2244,16 +2244,422 @@ class StemSeparator(Protocol):
     ) -> Mapping[StemKind, StemCacheKey]: ...
 
 
+# ---------------------------------------------------------------------------
+# Phase 6 Mastering, Stem Container & Export Contracts
+# ---------------------------------------------------------------------------
+
+DEFAULT_EXPORT_TARGET_LUFS: Final[float] = -14.0
+DEFAULT_CLUB_DJ_TARGET_LUFS: Final[float] = -11.0
+DEFAULT_TRUE_PEAK_CEILING_DBTP: Final[float] = -1.0
+LUFS_GATE_FLOOR: Final[float] = -70.0
+
+
+def _require_peak_db(value: float, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractValidationError(
+            f"{field_name} must be a finite number or -inf, got {value!r}."
+        )
+    if value == -math.inf:
+        return
+    _require_range(value, field_name, high=24.0)
+
+
+def _require_non_empty_file_path(value: Path, field_name: str) -> None:
+    if (
+        not isinstance(value, Path)
+        or not str(value).strip()
+        or not value.name.strip()
+        or value.name in (".", "..")
+    ):
+        raise ContractValidationError(f"{field_name} must be a non-empty file Path.")
+
+
+class MasteringPreset(StrEnum):
+    """Target integrated loudness presets for offline export mastering."""
+
+    STREAMING_14_LUFS = "streaming_-14"
+    CLUB_DJ_11_LUFS = "club_-11"
+    LOUD_CLUB_9_LUFS = "club_-9"
+    CUSTOM = "custom"
+
+    @property
+    def target_lufs(self) -> float | None:
+        if self is MasteringPreset.STREAMING_14_LUFS:
+            return DEFAULT_EXPORT_TARGET_LUFS
+        if self is MasteringPreset.CLUB_DJ_11_LUFS:
+            return DEFAULT_CLUB_DJ_TARGET_LUFS
+        if self is MasteringPreset.LOUD_CLUB_9_LUFS:
+            return -9.0
+        return None
+
+
+class ExportAudioFormat(StrEnum):
+    """Supported offline master and stem export container formats."""
+
+    WAV_24 = "wav_24"
+    FLAC_24 = "flac_24"
+    MP3_320_CBR = "mp3_320_cbr"
+    STEM_MP4 = "stem_mp4"
+    STEM_M4A = "stem_m4a"
+
+
+class StemMuxCodec(StrEnum):
+    """Audio codec used inside Native Instruments 5-track .stem containers."""
+
+    ALAC = "alac"
+    AAC = "aac"
+
+
+class Id3Version(StrEnum):
+    """ID3v2 tag revision for exported MP3 files (CDJ/Rekordbox compatibility)."""
+
+    ID3V2_3 = "2.3"
+    ID3V2_4 = "2.4"
+
+
+class KeyTagNotation(StrEnum):
+    """Musical key string formatting convention for audio tags and DJ XML."""
+
+    CAMELOT = "camelot"
+    STANDARD = "standard"
+    OPEN_KEY = "open_key"
+
+
+@dataclass(frozen=True, slots=True)
+class LoudnessMeasurement:
+    """ITU-R BS.1770-4 loudness and peak telemetry for an audio buffer."""
+
+    integrated_lufs: float
+    loudness_range_lu: float
+    sample_peak_dbfs: float
+    true_peak_dbtp: float
+    is_below_gate_floor: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.is_below_gate_floor, bool):
+            raise ContractValidationError(
+                "is_below_gate_floor must be a bool, "
+                f"got {type(self.is_below_gate_floor).__name__}."
+            )
+        if (
+            not isinstance(self.integrated_lufs, bool)
+            and isinstance(self.integrated_lufs, (int, float))
+            and self.integrated_lufs == -math.inf
+        ):
+            if not self.is_below_gate_floor:
+                raise ContractValidationError(
+                    "integrated_lufs may be -inf only when is_below_gate_floor is True."
+                )
+        else:
+            _require_range(
+                self.integrated_lufs,
+                "integrated_lufs",
+                low=LUFS_GATE_FLOOR,
+                high=6.0,
+            )
+            if self.integrated_lufs <= LUFS_GATE_FLOOR and not self.is_below_gate_floor:
+                raise ContractValidationError(
+                    f"is_below_gate_floor must be True when integrated_lufs <= {LUFS_GATE_FLOOR}."
+                )
+        _require_range(self.loudness_range_lu, "loudness_range_lu", low=0.0)
+        _require_peak_db(self.sample_peak_dbfs, "sample_peak_dbfs")
+        _require_peak_db(self.true_peak_dbtp, "true_peak_dbtp")
+
+
+@dataclass(frozen=True, slots=True)
+class MasteringConfig:
+    """Configuration for two-pass loudness normalization and true-peak limiting."""
+
+    target_lufs: float = DEFAULT_EXPORT_TARGET_LUFS
+    true_peak_ceiling_dbtp: float = DEFAULT_TRUE_PEAK_CEILING_DBTP
+    lookahead_ms: float = 5.0
+    release_ms: float = 80.0
+    oversample_factor: int = 4
+    gate_floor_lufs: float = LUFS_GATE_FLOOR
+    preset: MasteringPreset = MasteringPreset.STREAMING_14_LUFS
+
+    def __post_init__(self) -> None:
+        _require_range(self.target_lufs, "target_lufs", low=-30.0, high=-3.0)
+        _require_range(
+            self.true_peak_ceiling_dbtp,
+            "true_peak_ceiling_dbtp",
+            low=-6.0,
+            high=0.0,
+        )
+        _require_range(self.lookahead_ms, "lookahead_ms", low=0.5, high=50.0)
+        _require_range(self.release_ms, "release_ms", low=5.0, high=2000.0)
+        _require_int(self.oversample_factor, "oversample_factor")
+        if self.oversample_factor not in (1, 2, 4, 8):
+            raise ContractValidationError(
+                f"oversample_factor must be one of (1, 2, 4, 8), got {self.oversample_factor}."
+            )
+        _require_range(self.gate_floor_lufs, "gate_floor_lufs", low=-90.0, high=-40.0)
+        if not isinstance(self.preset, MasteringPreset):
+            raise ContractValidationError(f"preset must be a MasteringPreset, got {self.preset!r}.")
+
+
+@dataclass(frozen=True, slots=True)
+class MasteringReport:
+    """Telemetry summary produced by two-pass offline loudness mastering."""
+
+    input_measurement: LoudnessMeasurement
+    output_measurement: LoudnessMeasurement
+    applied_linear_gain_db: float
+    max_limiter_reduction_db: float
+    gate_floor_bypassed: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.input_measurement, LoudnessMeasurement):
+            raise ContractValidationError(
+                "input_measurement must be a LoudnessMeasurement, "
+                f"got {type(self.input_measurement).__name__}."
+            )
+        if not isinstance(self.output_measurement, LoudnessMeasurement):
+            raise ContractValidationError(
+                "output_measurement must be a LoudnessMeasurement, "
+                f"got {type(self.output_measurement).__name__}."
+            )
+        _require_finite_float(self.applied_linear_gain_db, "applied_linear_gain_db")
+        _require_range(self.max_limiter_reduction_db, "max_limiter_reduction_db", low=0.0)
+        if not isinstance(self.gate_floor_bypassed, bool):
+            raise ContractValidationError(
+                "gate_floor_bypassed must be a bool, "
+                f"got {type(self.gate_floor_bypassed).__name__}."
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class StemTrackSpec:
+    """Native Instruments Traktor stem slot label and #RRGGBB UI color."""
+
+    name: str
+    color_hex: str
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.name, "name")
+        if not isinstance(self.color_hex, str) or not _COLOR_HEX_RE.fullmatch(self.color_hex):
+            raise ContractValidationError(
+                f"color_hex must be a #RRGGBB hex string, got {self.color_hex!r}."
+            )
+
+
+DEFAULT_NI_STEM_SPECS: Final[tuple[StemTrackSpec, ...]] = (
+    StemTrackSpec("Drums", "#fd4a4a"),
+    StemTrackSpec("Bass", "#ffff00"),
+    StemTrackSpec("Melody", "#00e8e8"),
+    StemTrackSpec("Vocals", "#ad65ff"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StemMuxRequest:
+    """Request parameters for muxing a 5-track Native Instruments .stem container."""
+
+    output_path: Path
+    sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ
+    codec: StemMuxCodec = StemMuxCodec.ALAC
+    aac_bitrate_kbps: int = 256
+    stem_specs: tuple[StemTrackSpec, ...] = DEFAULT_NI_STEM_SPECS
+    title: str = ""
+    artist: str = ""
+    bpm: float | None = None
+    key_text: str = ""
+
+    def __post_init__(self) -> None:
+        _require_non_empty_file_path(self.output_path, "output_path")
+        lower_name = self.output_path.name.lower()
+        if not lower_name.endswith((".stem.mp4", ".stem.m4a")) or len(lower_name) <= 9:
+            raise ContractValidationError(
+                "output_path filename must end with '.stem.mp4' or '.stem.m4a', "
+                f"got {self.output_path.name!r}."
+            )
+        _require_sample_rate(self.sample_rate_hz)
+        if not isinstance(self.codec, StemMuxCodec):
+            raise ContractValidationError(f"codec must be a StemMuxCodec, got {self.codec!r}.")
+        _require_int(self.aac_bitrate_kbps, "aac_bitrate_kbps")
+        if not (96 <= self.aac_bitrate_kbps <= 512):
+            raise ContractValidationError(
+                f"aac_bitrate_kbps must be in [96, 512], got {self.aac_bitrate_kbps}."
+            )
+        if not isinstance(self.stem_specs, tuple) or len(self.stem_specs) != 4:
+            raise ContractValidationError("stem_specs must contain exactly 4 StemTrackSpec items.")
+        for idx, spec in enumerate(self.stem_specs):
+            if not isinstance(spec, StemTrackSpec):
+                raise ContractValidationError(
+                    f"stem_specs[{idx}] must be a StemTrackSpec, got {type(spec).__name__}."
+                )
+        for text_field in ("title", "artist", "key_text"):
+            if not isinstance(getattr(self, text_field), str):
+                raise ContractValidationError(f"{text_field} must be a string.")
+        if self.bpm is not None:
+            _require_range(self.bpm, "bpm", low=MIN_BPM, high=MAX_BPM)
+
+
+@dataclass(frozen=True, slots=True)
+class ExportMetadata:
+    """Tagging metadata embedded in exported audio files and Rekordbox XML."""
+
+    title: str
+    artist: str = ""
+    album: str = ""
+    bpm: float | None = None
+    camelot_key: CamelotKey | None = None
+    key_notation: KeyTagNotation = KeyTagNotation.CAMELOT
+    comment: str = ""
+    id3_version: Id3Version = Id3Version.ID3V2_3
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.title, "title")
+        for text_field in ("artist", "album", "comment"):
+            if not isinstance(getattr(self, text_field), str):
+                raise ContractValidationError(f"{text_field} must be a string.")
+        if self.bpm is not None:
+            _require_range(self.bpm, "bpm", low=MIN_BPM, high=MAX_BPM)
+        if self.camelot_key is not None and not isinstance(self.camelot_key, CamelotKey):
+            raise ContractValidationError(
+                f"camelot_key must be a CamelotKey or None, got {self.camelot_key!r}."
+            )
+        if not isinstance(self.key_notation, KeyTagNotation):
+            raise ContractValidationError(
+                f"key_notation must be a KeyTagNotation, got {self.key_notation!r}."
+            )
+        if not isinstance(self.id3_version, Id3Version):
+            raise ContractValidationError(
+                f"id3_version must be an Id3Version, got {self.id3_version!r}."
+            )
+
+    def formatted_key(self) -> str | None:
+        """Format camelot_key per key_notation (<= 3 chars for ID3v2.3 TKEY compliance)."""
+        if self.camelot_key is None:
+            return None
+        if self.key_notation is KeyTagNotation.CAMELOT:
+            return self.camelot_key.code
+        if self.key_notation is KeyTagNotation.OPEN_KEY:
+            return self.camelot_key.open_key
+        suffix = "m" if self.camelot_key.mode is MusicalMode.MINOR else ""
+        return f"{self.camelot_key.canonical_tonic}{suffix}"
+
+
+@dataclass(frozen=True, slots=True)
+class ExportRequest:
+    """End-to-end offline export, mastering, tagging, and Rekordbox XML request."""
+
+    output_path: Path
+    audio_format: ExportAudioFormat
+    metadata: ExportMetadata
+    sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ
+    mastering: MasteringConfig | None = field(default_factory=MasteringConfig)
+    stem_codec: StemMuxCodec = StemMuxCodec.ALAC
+    aac_bitrate_kbps: int = 256
+    export_rekordbox_xml: bool = False
+    rekordbox_xml_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_file_path(self.output_path, "output_path")
+        if not isinstance(self.audio_format, ExportAudioFormat):
+            raise ContractValidationError(
+                f"audio_format must be an ExportAudioFormat, got {self.audio_format!r}."
+            )
+        if not isinstance(self.metadata, ExportMetadata):
+            raise ContractValidationError(
+                f"metadata must be an ExportMetadata, got {type(self.metadata).__name__}."
+            )
+        _require_sample_rate(self.sample_rate_hz)
+        if self.mastering is not None and not isinstance(self.mastering, MasteringConfig):
+            raise ContractValidationError(
+                f"mastering must be a MasteringConfig or None, got {type(self.mastering).__name__}."
+            )
+        if not isinstance(self.stem_codec, StemMuxCodec):
+            raise ContractValidationError(
+                f"stem_codec must be a StemMuxCodec, got {self.stem_codec!r}."
+            )
+        _require_int(self.aac_bitrate_kbps, "aac_bitrate_kbps")
+        if not (96 <= self.aac_bitrate_kbps <= 512):
+            raise ContractValidationError(
+                f"aac_bitrate_kbps must be in [96, 512], got {self.aac_bitrate_kbps}."
+            )
+        lower_name = self.output_path.name.lower()
+        if self.audio_format is ExportAudioFormat.STEM_MP4 and (
+            not lower_name.endswith(".stem.mp4") or len(lower_name) <= 9
+        ):
+            raise ContractValidationError(
+                "output_path must end with '.stem.mp4' when audio_format is STEM_MP4, "
+                f"got {self.output_path.name!r}."
+            )
+        if self.audio_format is ExportAudioFormat.STEM_M4A and (
+            not lower_name.endswith(".stem.m4a") or len(lower_name) <= 9
+        ):
+            raise ContractValidationError(
+                "output_path must end with '.stem.m4a' when audio_format is STEM_M4A, "
+                f"got {self.output_path.name!r}."
+            )
+        if not isinstance(self.export_rekordbox_xml, bool):
+            raise ContractValidationError(
+                "export_rekordbox_xml must be a bool, "
+                f"got {type(self.export_rekordbox_xml).__name__}."
+            )
+        if self.rekordbox_xml_path is not None:
+            _require_non_empty_file_path(self.rekordbox_xml_path, "rekordbox_xml_path")
+
+
+@runtime_checkable
+class LoudnessMasterer(Protocol):
+    """BS.1770-4 loudness metering, import gain matching, and two-pass mastering."""
+
+    def measure_loudness(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+    ) -> LoudnessMeasurement: ...
+
+    def match_import_gain(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+        *,
+        target_lufs: float = DEFAULT_MIXING_REFERENCE_LUFS,
+    ) -> tuple[NDArray[np.float32], float, LoudnessMeasurement]: ...
+
+    def master_two_pass(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+        *,
+        config: MasteringConfig | None = None,
+    ) -> tuple[NDArray[np.float32], MasteringReport]: ...
+
+
+@runtime_checkable
+class StemContainerMuxer(Protocol):
+    """Native Instruments Traktor 5-track .stem.mp4/.stem.m4a container muxer."""
+
+    def mux_stems(
+        self,
+        *,
+        master: NDArray[np.float32],
+        drums: NDArray[np.float32],
+        bass: NDArray[np.float32],
+        other: NDArray[np.float32],
+        vocals: NDArray[np.float32],
+        request: StemMuxRequest,
+    ) -> Path: ...
+
+
 __all__ = [
+    "DEFAULT_CLUB_DJ_TARGET_LUFS",
     "DEFAULT_CONCERT_PITCH_HZ",
+    "DEFAULT_EXPORT_TARGET_LUFS",
     "DEFAULT_ISOLATOR_HIGH_CROSSOVER_HZ",
     "DEFAULT_ISOLATOR_LOW_CROSSOVER_HZ",
     "DEFAULT_MIXING_REFERENCE_LUFS",
+    "DEFAULT_NI_STEM_SPECS",
     "DEFAULT_SAMPLE_RATE_HZ",
     "DEFAULT_TONALITY_LIMIT_HZ",
+    "DEFAULT_TRUE_PEAK_CEILING_DBTP",
     "DEFAULT_VOCAL_HPF_HZ",
     "EXCLUDED_COPYLEFT_PACKAGES",
     "EXCLUDED_NONCOMMERCIAL_MODELS",
+    "LUFS_GATE_FLOOR",
     "MAX_BPM",
     "MAX_GAIN_DB",
     "MAX_SEMITONE_INTERVAL",
@@ -2282,18 +2688,28 @@ __all__ = [
     "CueKind",
     "CueMarker",
     "DirectoryProvider",
+    "ExportAudioFormat",
+    "ExportMetadata",
+    "ExportRequest",
     "GainEnvelopePoint",
+    "Id3Version",
     "IsolatorEnvelopePoint",
     "IsolatorSettings",
     "KeyAnalysis",
     "KeyCandidate",
     "KeyDetector",
     "KeyProfile",
+    "KeyTagNotation",
     "LicenseComplianceError",
     "LicenseTrack",
+    "LoudnessMasterer",
+    "LoudnessMeasurement",
     "ManifestSerializationError",
     "MashupProjectManifest",
     "MashupStudioError",
+    "MasteringConfig",
+    "MasteringPreset",
+    "MasteringReport",
     "MipmapBuilder",
     "MipmapDType",
     "MipmapLevelHeader",
@@ -2310,9 +2726,13 @@ __all__ = [
     "StemCacheKey",
     "StemCacheStore",
     "StemClip",
+    "StemContainerMuxer",
     "StemKind",
+    "StemMuxCodec",
+    "StemMuxRequest",
     "StemSeparationParams",
     "StemSeparator",
+    "StemTrackSpec",
     "StretchCacheKey",
     "StretchQualityMode",
     "TempoAutomationPoint",

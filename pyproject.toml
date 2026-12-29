@@ -14,6 +14,8 @@ dependencies = [
     "numpy>=2.0",
     "onnxruntime>=1.20",
     "platformdirs>=4.16",
+    "pyloudnorm>=0.1.1",
+    "pyrekordbox>=0.4",
     "rendercanvas>=2.7",
     "scipy>=1.14",
     "soundfile>=0.14",
@@ -90,6 +92,10 @@ module = [
     "wgpu.*",
     "rendercanvas",
     "rendercanvas.*",
+    "pyloudnorm",
+    "pyloudnorm.*",
+    "pyrekordbox",
+    "pyrekordbox.*",
 ]
 ignore_missing_imports = true
 

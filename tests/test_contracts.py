@@ -6,9 +6,12 @@ import dataclasses
 import hashlib
 import json
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyloudnorm
+import pyrekordbox
 import pytest
 import scipy
 import soundfile
@@ -16,7 +19,13 @@ import soundfile
 from mashup_studio.app import PlatformDirectoryProvider
 from mashup_studio.app import main as app_main
 from mashup_studio.contracts import (
+    DEFAULT_CLUB_DJ_TARGET_LUFS,
     DEFAULT_CONCERT_PITCH_HZ,
+    DEFAULT_EXPORT_TARGET_LUFS,
+    DEFAULT_MIXING_REFERENCE_LUFS,
+    DEFAULT_NI_STEM_SPECS,
+    DEFAULT_TRUE_PEAK_CEILING_DBTP,
+    LUFS_GATE_FLOOR,
     MIPMAP_DEFAULT_BASE_BUCKET_FRAMES,
     MIPMAP_DEFAULT_LEVELS,
     MIPMAP_HEADER_MAGIC,
@@ -33,17 +42,27 @@ from mashup_studio.contracts import (
     CueKind,
     CueMarker,
     DirectoryProvider,
+    ExportAudioFormat,
+    ExportMetadata,
+    ExportRequest,
     GainEnvelopePoint,
+    Id3Version,
     IsolatorEnvelopePoint,
     IsolatorSettings,
     KeyAnalysis,
     KeyCandidate,
     KeyDetector,
     KeyProfile,
+    KeyTagNotation,
     LicenseComplianceError,
     LicenseTrack,
+    LoudnessMasterer,
+    LoudnessMeasurement,
     ManifestSerializationError,
     MashupProjectManifest,
+    MasteringConfig,
+    MasteringPreset,
+    MasteringReport,
     MipmapBuilder,
     MipmapDType,
     MipmapLevelHeader,
@@ -60,9 +79,13 @@ from mashup_studio.contracts import (
     StemCacheKey,
     StemCacheStore,
     StemClip,
+    StemContainerMuxer,
     StemKind,
+    StemMuxCodec,
+    StemMuxRequest,
     StemSeparationParams,
     StemSeparator,
+    StemTrackSpec,
     StretchCacheKey,
     StretchQualityMode,
     TempoAutomationPoint,
@@ -79,7 +102,6 @@ from mashup_studio.contracts import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
-    from pathlib import Path
 
     from numpy.typing import NDArray
 
@@ -359,6 +381,22 @@ def _make_sample_manifest() -> MashupProjectManifest:
         lambda _tmp_path: _make_sample_manifest().tracks[0],
         lambda _tmp_path: _make_sample_manifest().clips[0],
         lambda _tmp_path: _make_sample_manifest(),
+        lambda _tmp_path: LoudnessMeasurement(-14.0, 5.2, -1.2, -1.0),
+        lambda _tmp_path: MasteringConfig(),
+        lambda _tmp_path: MasteringReport(
+            input_measurement=LoudnessMeasurement(-18.0, 6.0, -3.0, -2.5),
+            output_measurement=LoudnessMeasurement(-14.0, 5.8, -1.1, -1.0),
+            applied_linear_gain_db=4.0,
+            max_limiter_reduction_db=0.8,
+        ),
+        lambda _tmp_path: StemTrackSpec("Drums", "#fd4a4a"),
+        lambda tmp_path: StemMuxRequest(output_path=tmp_path / "mix.stem.mp4"),
+        lambda _tmp_path: ExportMetadata(title="Club Edit"),
+        lambda tmp_path: ExportRequest(
+            output_path=tmp_path / "mix.wav",
+            audio_format=ExportAudioFormat.WAV_24,
+            metadata=ExportMetadata(title="Club Edit"),
+        ),
     ],
 )
 def test_all_contract_dataclasses_are_frozen_and_slotted(
@@ -1218,3 +1256,488 @@ def test_app_stub_and_core_runtime_libraries(
     assert loaded.shape == (4800,)
     assert np.allclose(loaded, tone, atol=1e-6)
     assert hasattr(scipy, "__version__")
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase 6 Mastering, Stem Container, Export Contracts & Runtime Dependencies
+# ---------------------------------------------------------------------------
+
+
+def test_phase6_constants_enums_and_default_ni_stem_specs() -> None:
+    assert DEFAULT_EXPORT_TARGET_LUFS == -14.0
+    assert DEFAULT_CLUB_DJ_TARGET_LUFS == -11.0
+    assert DEFAULT_TRUE_PEAK_CEILING_DBTP == -1.0
+    assert LUFS_GATE_FLOOR == -70.0
+
+    assert MasteringPreset.STREAMING_14_LUFS.value == "streaming_-14"
+    assert MasteringPreset.STREAMING_14_LUFS.target_lufs == -14.0
+    assert MasteringPreset.CLUB_DJ_11_LUFS.value == "club_-11"
+    assert MasteringPreset.CLUB_DJ_11_LUFS.target_lufs == -11.0
+    assert MasteringPreset.LOUD_CLUB_9_LUFS.value == "club_-9"
+    assert MasteringPreset.LOUD_CLUB_9_LUFS.target_lufs == -9.0
+    assert MasteringPreset.CUSTOM.value == "custom"
+    assert MasteringPreset.CUSTOM.target_lufs is None
+
+    assert ExportAudioFormat.WAV_24.value == "wav_24"
+    assert ExportAudioFormat.FLAC_24.value == "flac_24"
+    assert ExportAudioFormat.MP3_320_CBR.value == "mp3_320_cbr"
+    assert ExportAudioFormat.STEM_MP4.value == "stem_mp4"
+    assert ExportAudioFormat.STEM_M4A.value == "stem_m4a"
+
+    assert StemMuxCodec.ALAC.value == "alac"
+    assert StemMuxCodec.AAC.value == "aac"
+
+    assert Id3Version.ID3V2_3.value == "2.3"
+    assert Id3Version.ID3V2_4.value == "2.4"
+
+    assert KeyTagNotation.CAMELOT.value == "camelot"
+    assert KeyTagNotation.STANDARD.value == "standard"
+    assert KeyTagNotation.OPEN_KEY.value == "open_key"
+
+    assert [(spec.name, spec.color_hex) for spec in DEFAULT_NI_STEM_SPECS] == [
+        ("Drums", "#fd4a4a"),
+        ("Bass", "#ffff00"),
+        ("Melody", "#00e8e8"),
+        ("Vocals", "#ad65ff"),
+    ]
+
+
+def test_loudness_measurement_validation_and_gate_floor_edges() -> None:
+    normal = LoudnessMeasurement(
+        integrated_lufs=-14.2,
+        loudness_range_lu=5.4,
+        sample_peak_dbfs=-1.1,
+        true_peak_dbtp=-0.95,
+    )
+    assert normal.is_below_gate_floor is False
+
+    silence = LoudnessMeasurement(
+        integrated_lufs=-math.inf,
+        loudness_range_lu=0.0,
+        sample_peak_dbfs=-math.inf,
+        true_peak_dbtp=-math.inf,
+        is_below_gate_floor=True,
+    )
+    assert silence.integrated_lufs == -math.inf
+
+    at_gate_floor = LoudnessMeasurement(
+        integrated_lufs=-70.0,
+        loudness_range_lu=0.0,
+        sample_peak_dbfs=-68.0,
+        true_peak_dbtp=-67.5,
+        is_below_gate_floor=True,
+    )
+    assert at_gate_floor.integrated_lufs == LUFS_GATE_FLOOR
+
+    custom_gate_floor = LoudnessMeasurement(
+        integrated_lufs=-62.0,
+        loudness_range_lu=1.2,
+        sample_peak_dbfs=-42.0,
+        true_peak_dbtp=-41.8,
+        is_below_gate_floor=True,
+    )
+    assert custom_gate_floor.is_below_gate_floor is True
+
+    hot_signal = LoudnessMeasurement(
+        integrated_lufs=6.0,
+        loudness_range_lu=2.0,
+        sample_peak_dbfs=24.0,
+        true_peak_dbtp=24.0,
+    )
+    assert hot_signal.true_peak_dbtp == 24.0
+
+    # -inf integrated_lufs requires is_below_gate_floor=True
+    with pytest.raises(ContractValidationError, match="is_below_gate_floor"):
+        LoudnessMeasurement(-math.inf, 0.0, -math.inf, -math.inf, is_below_gate_floor=False)
+
+    # Finite integrated_lufs <= -70.0 requires is_below_gate_floor=True
+    with pytest.raises(ContractValidationError, match="is_below_gate_floor"):
+        LoudnessMeasurement(-70.0, 0.0, -68.0, -68.0, is_below_gate_floor=False)
+
+    # Out-of-range, NaN, or +inf integrated_lufs rejected
+    for bad_lufs, below in (
+        (-70.1, False),
+        (-70.1, True),
+        (6.1, False),
+        (math.inf, True),
+        (math.nan, True),
+    ):
+        with pytest.raises(ContractValidationError, match="integrated_lufs"):
+            LoudnessMeasurement(bad_lufs, 0.0, -1.0, -1.0, is_below_gate_floor=below)
+
+    # Invalid loudness_range_lu rejected
+    for bad_lra in (-0.1, math.nan, math.inf, -math.inf):
+        with pytest.raises(ContractValidationError, match="loudness_range_lu"):
+            LoudnessMeasurement(-14.0, bad_lra, -1.0, -1.0)
+
+    # Invalid sample_peak_dbfs / true_peak_dbtp rejected (NaN, +inf, > 24.0)
+    for bad_peak in (math.nan, math.inf, 24.1):
+        with pytest.raises(ContractValidationError, match="sample_peak_dbfs"):
+            LoudnessMeasurement(-14.0, 4.0, bad_peak, -1.0)
+        with pytest.raises(ContractValidationError, match="true_peak_dbtp"):
+            LoudnessMeasurement(-14.0, 4.0, -1.0, bad_peak)
+
+
+def test_mastering_config_and_report_validation() -> None:
+    cfg = MasteringConfig()
+    assert cfg.target_lufs == DEFAULT_EXPORT_TARGET_LUFS
+    assert cfg.true_peak_ceiling_dbtp == DEFAULT_TRUE_PEAK_CEILING_DBTP
+    assert cfg.lookahead_ms == 5.0
+    assert cfg.release_ms == 80.0
+    assert cfg.oversample_factor == 4
+    assert cfg.gate_floor_lufs == LUFS_GATE_FLOOR
+    assert cfg.preset is MasteringPreset.STREAMING_14_LUFS
+
+    for factor in (1, 2, 4, 8):
+        valid = MasteringConfig(
+            target_lufs=-3.0 if factor == 1 else -30.0,
+            true_peak_ceiling_dbtp=0.0 if factor == 1 else -6.0,
+            lookahead_ms=0.5 if factor == 1 else 50.0,
+            release_ms=5.0 if factor == 1 else 2000.0,
+            oversample_factor=factor,
+            gate_floor_lufs=-40.0 if factor == 1 else -90.0,
+            preset=MasteringPreset.CUSTOM,
+        )
+        assert valid.oversample_factor == factor
+
+    invalid_configs: tuple[tuple[Callable[[], MasteringConfig], str], ...] = (
+        (lambda: MasteringConfig(target_lufs=-30.1), "target_lufs"),
+        (lambda: MasteringConfig(target_lufs=-2.9), "target_lufs"),
+        (lambda: MasteringConfig(true_peak_ceiling_dbtp=-6.1), "true_peak_ceiling_dbtp"),
+        (lambda: MasteringConfig(true_peak_ceiling_dbtp=0.1), "true_peak_ceiling_dbtp"),
+        (lambda: MasteringConfig(lookahead_ms=0.4), "lookahead_ms"),
+        (lambda: MasteringConfig(lookahead_ms=50.1), "lookahead_ms"),
+        (lambda: MasteringConfig(release_ms=4.9), "release_ms"),
+        (lambda: MasteringConfig(release_ms=2000.1), "release_ms"),
+        (lambda: MasteringConfig(oversample_factor=3), "oversample_factor"),
+        (lambda: MasteringConfig(oversample_factor=16), "oversample_factor"),
+        (lambda: MasteringConfig(oversample_factor=True), "oversample_factor"),
+        (lambda: MasteringConfig(gate_floor_lufs=-90.1), "gate_floor_lufs"),
+        (lambda: MasteringConfig(gate_floor_lufs=-39.9), "gate_floor_lufs"),
+    )
+    for factory, match in invalid_configs:
+        with pytest.raises(ContractValidationError, match=match):
+            factory()
+
+    inp = LoudnessMeasurement(-18.5, 6.2, -2.5, -2.2)
+    out = LoudnessMeasurement(-14.0, 5.9, -1.1, -1.0)
+    report = MasteringReport(
+        input_measurement=inp,
+        output_measurement=out,
+        applied_linear_gain_db=4.5,
+        max_limiter_reduction_db=1.2,
+        gate_floor_bypassed=False,
+    )
+    assert report.applied_linear_gain_db == 4.5
+    assert report.max_limiter_reduction_db == 1.2
+
+    for bad_gain in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ContractValidationError, match="applied_linear_gain_db"):
+            MasteringReport(inp, out, bad_gain, 0.0)
+
+    for bad_gr in (-0.01, math.nan, math.inf):
+        with pytest.raises(ContractValidationError, match="max_limiter_reduction_db"):
+            MasteringReport(inp, out, 0.0, bad_gr)
+
+
+def test_stem_track_spec_and_stem_mux_request_validation(tmp_path: Path) -> None:
+    with pytest.raises(ContractValidationError, match="name"):
+        StemTrackSpec("   ", "#fd4a4a")
+    for bad_color in ("fd4a4a", "#FFF", "#GGGGGG", "#1234567"):
+        with pytest.raises(ContractValidationError, match="color_hex"):
+            StemTrackSpec("Drums", bad_color)
+
+    for filename in ("mashup.stem.mp4", "mashup.stem.m4a", "MASHUP.STEM.MP4", "Mix.Stem.M4A"):
+        req = StemMuxRequest(
+            output_path=tmp_path / filename,
+            sample_rate_hz=44_100,
+            codec=StemMuxCodec.AAC,
+            aac_bitrate_kbps=320,
+            title="Midnight Set",
+            artist="DJ Test",
+            bpm=128.0,
+            key_text="8A",
+        )
+        assert req.output_path.name == filename
+
+    for bad_path in (
+        tmp_path / "mashup.mp4",
+        tmp_path / "mashup.m4a",
+        tmp_path / "mashup.stem.wav",
+        tmp_path / ".stem.mp4",
+        Path(""),
+        Path("."),
+    ):
+        with pytest.raises(ContractValidationError, match="output_path"):
+            StemMuxRequest(output_path=bad_path)
+
+    with pytest.raises(ContractValidationError, match="sample_rate_hz"):
+        StemMuxRequest(output_path=tmp_path / "ok.stem.mp4", sample_rate_hz=96_000)
+
+    for bad_bitrate in (64, 95, 513, True):
+        with pytest.raises(ContractValidationError, match="aac_bitrate_kbps"):
+            StemMuxRequest(output_path=tmp_path / "ok.stem.mp4", aac_bitrate_kbps=bad_bitrate)
+
+    with pytest.raises(ContractValidationError, match="stem_specs"):
+        StemMuxRequest(
+            output_path=tmp_path / "ok.stem.mp4",
+            stem_specs=DEFAULT_NI_STEM_SPECS[:3],
+        )
+
+    with pytest.raises(ContractValidationError, match="stem_specs"):
+        StemMuxRequest(
+            output_path=tmp_path / "ok.stem.mp4",
+            stem_specs=(*DEFAULT_NI_STEM_SPECS, StemTrackSpec("Extra", "#112233")),
+        )
+
+    for bad_bpm in (19.9, 400.1, math.nan):
+        with pytest.raises(ContractValidationError, match="bpm"):
+            StemMuxRequest(output_path=tmp_path / "ok.stem.mp4", bpm=bad_bpm)
+
+
+def test_export_metadata_formatted_key_all_notations_and_validation() -> None:
+    no_key = ExportMetadata(title="Untitled Edit")
+    assert no_key.formatted_key() is None
+    assert no_key.key_notation is KeyTagNotation.CAMELOT
+    assert no_key.id3_version is Id3Version.ID3V2_3
+
+    spot_checks = (
+        ("8A", "8A", "1m", "Am"),
+        ("11A", "11A", "4m", "F#m"),
+        ("1A", "1A", "6m", "Abm"),
+        ("8B", "8B", "1d", "C"),
+        ("2B", "2B", "7d", "F#"),
+        ("12A", "12A", "5m", "Dbm"),
+    )
+    for code, exp_camelot, exp_open, exp_std in spot_checks:
+        ckey = CamelotKey.parse(code)
+        meta_cam = ExportMetadata(
+            title="Track", camelot_key=ckey, key_notation=KeyTagNotation.CAMELOT
+        )
+        meta_open = ExportMetadata(
+            title="Track", camelot_key=ckey, key_notation=KeyTagNotation.OPEN_KEY
+        )
+        meta_std = ExportMetadata(
+            title="Track", camelot_key=ckey, key_notation=KeyTagNotation.STANDARD
+        )
+        assert meta_cam.formatted_key() == exp_camelot
+        assert meta_open.formatted_key() == exp_open
+        assert meta_std.formatted_key() == exp_std
+
+    # Exhaustively verify all 24 Camelot keys satisfy ID3v2.3 TKEY <= 3-char budget
+    for number in range(1, 13):
+        for ring in (CamelotRing.A, CamelotRing.B):
+            ckey = CamelotKey(number, ring)
+            for notation in KeyTagNotation:
+                formatted = ExportMetadata(
+                    title="Key Check",
+                    camelot_key=ckey,
+                    key_notation=notation,
+                ).formatted_key()
+                assert formatted is not None
+                assert 1 <= len(formatted) <= 3
+
+    with pytest.raises(ContractValidationError, match="title"):
+        ExportMetadata(title="  ")
+
+    for bad_bpm in (10.0, 500.0, math.inf):
+        with pytest.raises(ContractValidationError, match="bpm"):
+            ExportMetadata(title="Track", bpm=bad_bpm)
+
+
+def test_export_request_validation(tmp_path: Path) -> None:
+    meta = ExportMetadata(
+        title="Festival Mashup",
+        artist="Mashup Studio",
+        bpm=128.0,
+        camelot_key=CamelotKey(8, CamelotRing.A),
+    )
+
+    wav_req = ExportRequest(
+        output_path=tmp_path / "master.wav",
+        audio_format=ExportAudioFormat.WAV_24,
+        metadata=meta,
+    )
+    assert wav_req.mastering == MasteringConfig()
+    assert wav_req.stem_codec is StemMuxCodec.ALAC
+    assert wav_req.export_rekordbox_xml is False
+    assert wav_req.rekordbox_xml_path is None
+
+    mp3_req = ExportRequest(
+        output_path=tmp_path / "club.mp3",
+        audio_format=ExportAudioFormat.MP3_320_CBR,
+        metadata=meta,
+        mastering=None,
+        export_rekordbox_xml=True,
+        rekordbox_xml_path=tmp_path / "rekordbox.xml",
+    )
+    assert mp3_req.mastering is None
+    assert mp3_req.rekordbox_xml_path == tmp_path / "rekordbox.xml"
+
+    stem_mp4_req = ExportRequest(
+        output_path=tmp_path / "CLUB.STEM.MP4",
+        audio_format=ExportAudioFormat.STEM_MP4,
+        metadata=meta,
+    )
+    assert stem_mp4_req.audio_format is ExportAudioFormat.STEM_MP4
+
+    stem_m4a_req = ExportRequest(
+        output_path=tmp_path / "club.stem.m4a",
+        audio_format=ExportAudioFormat.STEM_M4A,
+        metadata=meta,
+        stem_codec=StemMuxCodec.AAC,
+        aac_bitrate_kbps=256,
+    )
+    assert stem_m4a_req.audio_format is ExportAudioFormat.STEM_M4A
+
+    for bad_out in (Path(""), Path("."), Path("   ")):
+        with pytest.raises(ContractValidationError, match="output_path"):
+            ExportRequest(
+                output_path=bad_out,
+                audio_format=ExportAudioFormat.FLAC_24,
+                metadata=meta,
+            )
+
+    with pytest.raises(ContractValidationError, match=r"\.stem\.mp4"):
+        ExportRequest(
+            output_path=tmp_path / "wrong.mp4",
+            audio_format=ExportAudioFormat.STEM_MP4,
+            metadata=meta,
+        )
+
+    with pytest.raises(ContractValidationError, match=r"\.stem\.mp4"):
+        ExportRequest(
+            output_path=tmp_path / "wrong.stem.m4a",
+            audio_format=ExportAudioFormat.STEM_MP4,
+            metadata=meta,
+        )
+
+    with pytest.raises(ContractValidationError, match=r"\.stem\.m4a"):
+        ExportRequest(
+            output_path=tmp_path / "wrong.m4a",
+            audio_format=ExportAudioFormat.STEM_M4A,
+            metadata=meta,
+        )
+
+    with pytest.raises(ContractValidationError, match=r"\.stem\.m4a"):
+        ExportRequest(
+            output_path=tmp_path / "wrong.stem.mp4",
+            audio_format=ExportAudioFormat.STEM_M4A,
+            metadata=meta,
+        )
+
+    with pytest.raises(ContractValidationError, match="sample_rate_hz"):
+        ExportRequest(
+            output_path=tmp_path / "master.flac",
+            audio_format=ExportAudioFormat.FLAC_24,
+            metadata=meta,
+            sample_rate_hz=96_000,
+        )
+
+    with pytest.raises(ContractValidationError, match="aac_bitrate_kbps"):
+        ExportRequest(
+            output_path=tmp_path / "master.stem.m4a",
+            audio_format=ExportAudioFormat.STEM_M4A,
+            metadata=meta,
+            aac_bitrate_kbps=64,
+        )
+
+    for bad_xml in (Path(""), Path("."), Path("   ")):
+        with pytest.raises(ContractValidationError, match="rekordbox_xml_path"):
+            ExportRequest(
+                output_path=tmp_path / "master.wav",
+                audio_format=ExportAudioFormat.WAV_24,
+                metadata=meta,
+                export_rekordbox_xml=True,
+                rekordbox_xml_path=bad_xml,
+            )
+
+
+class _StubLoudnessMasterer:
+    def measure_loudness(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+    ) -> LoudnessMeasurement:
+        del audio, sample_rate_hz
+        return LoudnessMeasurement(-14.0, 4.5, -1.2, -1.0)
+
+    def match_import_gain(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+        *,
+        target_lufs: float = DEFAULT_MIXING_REFERENCE_LUFS,
+    ) -> tuple[NDArray[np.float32], float, LoudnessMeasurement]:
+        measurement = self.measure_loudness(audio, sample_rate_hz)
+        gain_db = target_lufs - measurement.integrated_lufs
+        return audio, gain_db, measurement
+
+    def master_two_pass(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+        *,
+        config: MasteringConfig | None = None,
+    ) -> tuple[NDArray[np.float32], MasteringReport]:
+        del config
+        inp = self.measure_loudness(audio, sample_rate_hz)
+        report = MasteringReport(
+            input_measurement=inp,
+            output_measurement=inp,
+            applied_linear_gain_db=0.0,
+            max_limiter_reduction_db=0.0,
+        )
+        return audio, report
+
+
+class _StubStemContainerMuxer:
+    def mux_stems(
+        self,
+        *,
+        master: NDArray[np.float32],
+        drums: NDArray[np.float32],
+        bass: NDArray[np.float32],
+        other: NDArray[np.float32],
+        vocals: NDArray[np.float32],
+        request: StemMuxRequest,
+    ) -> Path:
+        del master, drums, bass, other, vocals
+        return request.output_path
+
+
+def test_phase6_protocols_and_runtime_dependencies(tmp_path: Path) -> None:
+    masterer = _StubLoudnessMasterer()
+    muxer = _StubStemContainerMuxer()
+    assert isinstance(masterer, LoudnessMasterer)
+    assert isinstance(muxer, StemContainerMuxer)
+
+    audio = np.zeros((48_000, 2), dtype=np.float32)
+    matched, gain_db, meas = masterer.match_import_gain(audio, 48_000)
+    assert matched.shape == audio.shape
+    assert gain_db == pytest.approx(-2.0)
+    assert meas.integrated_lufs == -14.0
+
+    mastered, report = masterer.master_two_pass(audio, 48_000, config=MasteringConfig())
+    assert mastered.shape == audio.shape
+    assert report.max_limiter_reduction_db == 0.0
+
+    mux_req = StemMuxRequest(output_path=tmp_path / "out.stem.mp4")
+    mux_out = muxer.mux_stems(
+        master=audio,
+        drums=audio,
+        bass=audio,
+        other=audio,
+        vocals=audio,
+        request=mux_req,
+    )
+    assert mux_out == mux_req.output_path
+
+    # Verify Phase 6 Track-B dependencies (pyloudnorm + pyrekordbox) import & execute cleanly
+    t = np.arange(48_000, dtype=np.float64) / 48_000.0
+    sine = (0.25 * np.sin(2.0 * np.pi * 1_000.0 * t)).astype(np.float64)
+    stereo = np.column_stack([sine, sine])
+    meter = pyloudnorm.Meter(48_000)
+    lufs = float(meter.integrated_loudness(stereo))
+    assert -20.0 < lufs < -5.0
+    assert hasattr(pyrekordbox, "RekordboxXml")

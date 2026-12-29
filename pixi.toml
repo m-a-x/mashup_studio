@@ -34,12 +34,14 @@ onnxruntime = { version = "*", build = "*_cpu" }
 pyside6 = ">=6.11"
 wgpu-py = ">=0.30"
 rendercanvas = ">=2.7"
+pyloudnorm = ">=0.1.1"
 
 [pypi-options]
 no-build-isolation = ["mashup-studio"]
 
 [pypi-dependencies]
 mashup-studio = { path = ".", editable = true }
+pyrekordbox = ">=0.4"
 
 [tasks]
 app = "python -m mashup_studio"
