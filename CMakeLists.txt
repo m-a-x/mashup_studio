@@ -67,6 +67,22 @@ target_include_directories(
 )
 target_link_libraries(signalsmith-stretch INTERFACE signalsmith-linear)
 
+find_package(Threads REQUIRED)
+
+# PortAudio (conda-forge provides portaudioConfig.cmake on linux-64; fallback handles win-64 variants)
+find_package(portaudio CONFIG QUIET)
+if(NOT TARGET portaudio)
+    find_path(PORTAUDIO_INCLUDE_DIR NAMES portaudio.h REQUIRED)
+    find_library(PORTAUDIO_LIBRARY NAMES portaudio portaudio_x64 portaudio_x86 REQUIRED)
+    add_library(portaudio UNKNOWN IMPORTED)
+    set_target_properties(
+        portaudio
+        PROPERTIES
+            IMPORTED_LOCATION "${PORTAUDIO_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${PORTAUDIO_INCLUDE_DIR}"
+    )
+endif()
+
 nanobind_add_module(
     _dsp_stretch
     NOMINSIZE
@@ -77,6 +93,20 @@ target_compile_features(_dsp_stretch PRIVATE cxx_std_17)
 target_link_libraries(_dsp_stretch PRIVATE signalsmith-stretch)
 target_compile_definitions(_dsp_stretch PRIVATE _USE_MATH_DEFINES NOMINMAX)
 
+nanobind_add_module(
+    _rt_audio
+    NOMINSIZE
+    src/mashup_studio/_rt_audio.cpp
+)
+
+target_compile_features(_rt_audio PRIVATE cxx_std_17)
+target_link_libraries(_rt_audio PRIVATE portaudio Threads::Threads)
+target_compile_definitions(_rt_audio PRIVATE _USE_MATH_DEFINES NOMINMAX)
+
+if(UNIX AND NOT APPLE)
+    set_target_properties(_rt_audio PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+endif()
+
 if(MSVC)
     target_compile_options(_dsp_stretch PRIVATE /O2 /bigobj /W3)
     target_compile_definitions(
@@ -85,10 +115,19 @@ if(MSVC)
             MASHUP_STRETCH_OPT_FLAG="/O2"
             MASHUP_STRETCH_MSVC_OPTIMIZED=1
     )
+    target_compile_options(_rt_audio PRIVATE /O2 /bigobj /W3)
+    target_compile_definitions(
+        _rt_audio
+        PRIVATE
+            MASHUP_RT_AUDIO_OPT_FLAG="/O2"
+            MASHUP_RT_AUDIO_MSVC_OPTIMIZED=1
+    )
 else()
     # Explicitly force -O3 in ALL build profiles (Debug, Release, RelWithDebInfo, MinSizeRel, empty)
     target_compile_options(_dsp_stretch PRIVATE -O3 -Wall -Wextra)
     target_compile_definitions(_dsp_stretch PRIVATE MASHUP_STRETCH_OPT_FLAG="-O3")
+    target_compile_options(_rt_audio PRIVATE -O3 -Wall -Wextra)
+    target_compile_definitions(_rt_audio PRIVATE MASHUP_RT_AUDIO_OPT_FLAG="-O3")
 endif()
 
-install(TARGETS _dsp_stretch DESTINATION mashup_studio)
+install(TARGETS _dsp_stretch _rt_audio DESTINATION mashup_studio)
