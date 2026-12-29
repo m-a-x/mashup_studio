@@ -31,6 +31,9 @@ pytest = ">=8.3"
 pytest-asyncio = ">=0.24"
 scikit-build-core = ">=1.2.1,<2"
 onnxruntime = { version = "*", build = "*_cpu" }
+pyside6 = ">=6.11"
+wgpu-py = ">=0.30"
+rendercanvas = ">=2.7"
 
 [pypi-options]
 no-build-isolation = ["mashup-studio"]
