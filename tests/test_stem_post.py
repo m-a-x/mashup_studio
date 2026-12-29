@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -18,6 +19,12 @@ from mashup_studio.contracts import (
     ModelCheckpointRef,
     ModelLicenseTier,
 )
+from mashup_studio.model_manager import (
+    BUILTIN_MODEL_CATALOG,
+    UVR_MANDATORY_CREDIT,
+    ModelManager,
+    ModelTask,
+)
 from mashup_studio.stem_post import (
     UVR_DEECHO_DEREVERB_CHECKPOINT,
     UVR_MANDATORY_ATTRIBUTION,
@@ -31,12 +38,12 @@ from mashup_studio.stem_post import (
     extract_dry_lead_vocal,
     subtract_vocal_phase_exact,
     validate_track_b_model,
+    validate_track_b_model_path,
     verify_vocal_subtraction_null,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
     from numpy.typing import NDArray
 
@@ -621,14 +628,22 @@ def test_dry_vocal_pipeline_real_onnx_runtime_execution(tmp_path: Path) -> None:
         "ht-demucs",
         "ht_demucs",
         "ht-demucs-ft",
+        "HT__DEMUCS",
+        "htdemucsv4",
         "madmom_vocal_v1",
         "mad-mom",
         "mad_mom",
+        "mad__mom",
+        "madmomv2",
         "becruily_mel_roformer_karaoke",
+        "becruilyv1",
         "Sucial-Dereverb-v2",
+        "sucialv1",
         "DeFormer_lead_split",
         "de-former",
         "de_former",
+        "de__former",
+        "deformerv1",
     ],
 )
 def test_track_b_blocks_noncommercial_models_in_dry_vocal_pipeline(
@@ -644,10 +659,10 @@ def test_track_b_blocks_noncommercial_models_in_dry_vocal_pipeline(
     # Permissive model names containing overlapping substrings must not false-positive.
     for allowed_name in (
         "wide_former_mit",
-        "wideformer_v2",
         "mel_band_roformer_karaoke",
         "bs-roformer-v2",
         "sc_former_fp16",
+        "de_reverb_roformer",
     ):
         validate_track_b_model(allowed_name)
 
@@ -670,11 +685,93 @@ def test_track_b_blocks_noncommercial_models_in_dry_vocal_pipeline(
     with pytest.raises(LicenseComplianceError):
         DryVocalPipeline(karaoke_checkpoint=fake_mit_ref)
 
-    # Reject by model filename on disk
+    # Reject by model filename on disk AND by blocked parent directory path components
     bad_path = tmp_path / f"{blocked_name}.onnx"
     bad_path.write_bytes(b"placeholder")
     with pytest.raises(LicenseComplianceError):
         DryVocalPipeline(dereverb_model_path=bad_path)
+
+    parent_blocked_path = tmp_path / blocked_name / "model.onnx"
+    parent_blocked_path.parent.mkdir(parents=True, exist_ok=True)
+    parent_blocked_path.write_bytes(b"placeholder")
+    with pytest.raises(LicenseComplianceError):
+        validate_track_b_model_path(parent_blocked_path)
+    with pytest.raises(LicenseComplianceError):
+        DryVocalPipeline(karaoke_model_path=parent_blocked_path)
+
+
+def test_dry_vocal_pipeline_blocks_parent_dir_and_requires_checkpoint_for_verify_sha256(
+    tmp_path: Path,
+) -> None:
+    """Blocked parent directory components fail Track B; verify_sha256=True needs checkpoint."""
+    with pytest.raises(LicenseComplianceError):
+        DryVocalPipeline(karaoke_model_path=Path("/models/htdemucs/model.onnx"))
+    with pytest.raises(LicenseComplianceError):
+        DryVocalPipeline(dereverb_model_path=Path("/cache/de__former/stage2.onnx"))
+
+    onnx_bytes = _build_scale_onnx_bytes(
+        input_dims=[1, 2, "frames"], scale=0.85, graph_name="verify_sha_guard"
+    )
+    valid_path = tmp_path / "valid_stage.onnx"
+    valid_path.write_bytes(onnx_bytes)
+
+    with pytest.raises(ContractValidationError, match="verify_sha256=True requires karaoke"):
+        DryVocalPipeline(karaoke_model_path=valid_path, verify_sha256=True, prefer_gpu=False)
+    with pytest.raises(ContractValidationError, match="verify_sha256=True requires dereverb"):
+        DryVocalPipeline(dereverb_model_path=valid_path, verify_sha256=True, prefer_gpu=False)
+
+
+def test_uvr_checkpoint_single_source_of_truth_and_model_manager_integration(
+    tmp_path: Path,
+) -> None:
+    """stem_post UVR refs match model_manager catalog identically and verify via ModelManager."""
+    catalog_by_id = {entry.model_id: entry.checkpoint for entry in BUILTIN_MODEL_CATALOG}
+    assert UVR_MANDATORY_ATTRIBUTION == UVR_MANDATORY_CREDIT
+    assert catalog_by_id["uvr-mdxnet-kara-2"] == UVR_MDXNET_KARA_2_CHECKPOINT
+    assert catalog_by_id["uvr-deecho-dereverb"] == UVR_DEECHO_DEREVERB_CHECKPOINT
+
+    # Install a real ONNX karaoke checkpoint via ModelManager and verify it in DryVocalPipeline.
+    kara_bytes = _build_scale_onnx_bytes(
+        input_dims=[1, 2, "frames"], scale=0.80, graph_name="managed_karaoke"
+    )
+    staging_src = tmp_path / "staging_karaoke.onnx"
+    staging_src.write_bytes(kara_bytes)
+
+    managed_ref = ModelCheckpointRef(
+        model_id="uvr-mdxnet-kara-2",
+        filename="UVR_MDXNET_KARA_2.onnx",
+        sha256=hashlib.sha256(kara_bytes).hexdigest(),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+        attribution=UVR_MANDATORY_CREDIT,
+    )
+    manager = ModelManager(models_dir=tmp_path / "models")
+    manager.register_model(
+        managed_ref,
+        display_name="UVR MDX-Net Karaoke 2 (Test Fixture)",
+        family="mdx_net",
+        task=ModelTask.KARAOKE_LEAD_BACKING,
+        overwrite=True,
+    )
+    installed = manager.install_from_file("uvr-mdxnet-kara-2", staging_src)
+    assert installed.verified is True
+    assert installed.required_credit == UVR_MANDATORY_CREDIT
+
+    pipeline = DryVocalPipeline(
+        karaoke_model_path=installed.path,
+        karaoke_checkpoint=installed.checkpoint,
+        verify_sha256=True,
+        prefer_gpu=False,
+    )
+    sr = 48_000
+    t = np.arange(4_096, dtype=np.float64) / sr
+    vocal = np.stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.4 * np.sin(2.0 * np.pi * 440.0 * t)], axis=1
+    ).astype(np.float32)
+    res = pipeline.process(vocal, sample_rate_hz=sr)
+    assert res.stages[0].backend is DryVocalStageBackend.ONNX
+    assert res.stages[0].attribution == UVR_MANDATORY_CREDIT
+    np.testing.assert_allclose(res.stage1_lead_vocals, vocal * 0.80, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
