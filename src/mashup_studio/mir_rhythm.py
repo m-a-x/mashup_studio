@@ -1555,19 +1555,12 @@ def create_onnx_inference_session(
         )
 
     sess_options = _build_onnx_session_options(ort_mod, requested)
+    has_non_cpu = any(provider != "CPUExecutionProvider" for provider in requested)
 
     try:
         session = cast(
             "_OnnxInferenceSessionProtocol",
             factory(str(path_obj), sess_options=sess_options, providers=list(requested)),
-        )
-        active = tuple(session.get_providers())
-        return OnnxSessionHandle(
-            session=session,
-            requested_providers=requested,
-            active_providers=active,
-            fell_back_to_cpu=False,
-            fallback_reason=None,
         )
     except Exception as err:
         if _is_corrupted_onnx_model_error(err):
@@ -1576,7 +1569,6 @@ def create_onnx_inference_session(
                 f"({type(err).__name__}: {err}). Re-download or re-export the checkpoint."
             ) from err
 
-        has_non_cpu = any(provider != "CPUExecutionProvider" for provider in requested)
         if not (allow_cpu_fallback and has_non_cpu):
             raise AudioProcessingError(
                 f"Failed to initialize ONNX session for {path_obj} with providers "
@@ -1609,6 +1601,33 @@ def create_onnx_inference_session(
                 f"ONNX session failed on both hardware providers {requested} ({err}) "
                 f"and CPUExecutionProvider ({cpu_err})."
             ) from cpu_err
+
+    active = tuple(session.get_providers())
+    active_non_cpu = tuple(provider for provider in active if provider != "CPUExecutionProvider")
+    if has_non_cpu and not active_non_cpu:
+        if not allow_cpu_fallback:
+            raise AudioProcessingError(
+                f"Requested non-CPU ONNX execution providers {requested} for {path_obj}, "
+                f"but onnxruntime activated only {active} and allow_cpu_fallback=False."
+            )
+        return OnnxSessionHandle(
+            session=session,
+            requested_providers=requested,
+            active_providers=active,
+            fell_back_to_cpu=True,
+            fallback_reason=(
+                f"Requested non-CPU providers {requested} were unavailable; "
+                f"onnxruntime fell back to {active}."
+            ),
+        )
+
+    return OnnxSessionHandle(
+        session=session,
+        requested_providers=requested,
+        active_providers=active,
+        fell_back_to_cpu=False,
+        fallback_reason=None,
+    )
 
 
 def _run_onnx_beat_inference(
@@ -1652,8 +1671,11 @@ def _squeeze_1d_logits(array_obj: object, expected_frames: int, label: str) -> N
         arr = arr[0]
     elif arr.ndim == 2 and arr.shape[1] == 1:
         arr = arr[:, 0]
-    elif arr.ndim == 3 and arr.shape[0] == 1 and 1 in arr.shape[1:]:
-        arr = np.squeeze(arr)
+    elif arr.ndim == 3 and arr.shape[0] == 1:
+        if arr.shape[1] == 1:
+            arr = arr[0, 0, :]
+        elif arr.shape[2] == 1:
+            arr = arr[0, :, 0]
     if arr.ndim != 1 or arr.shape[0] != expected_frames:
         raise AudioProcessingError(
             f"Expected {label} logits of length {expected_frames}, got shape {arr.shape}."
@@ -1669,13 +1691,21 @@ def _parse_model_outputs(
 ) -> BeatActivations:
     if len(raw_outputs) >= 2:
         names = [meta.name.lower() for meta in output_metas] if output_metas else []
-        beat_idx = 0
-        downbeat_idx = 1
+        beat_idx: int | None = None
+        downbeat_idx: int | None = None
         for idx, name in enumerate(names):
             if "downbeat" in name:
-                downbeat_idx = idx
-            elif "beat" in name:
+                if downbeat_idx is None:
+                    downbeat_idx = idx
+            elif "beat" in name and beat_idx is None:
                 beat_idx = idx
+        if beat_idx is None and downbeat_idx is None:
+            beat_idx, downbeat_idx = 0, 1
+        elif beat_idx is None:
+            assert downbeat_idx is not None
+            beat_idx = next(i for i in range(len(raw_outputs)) if i != downbeat_idx)
+        elif downbeat_idx is None:
+            downbeat_idx = next(i for i in range(len(raw_outputs)) if i != beat_idx)
         beat_logits = _squeeze_1d_logits(raw_outputs[beat_idx], expected_frames, "beat")
         downbeat_logits = _squeeze_1d_logits(raw_outputs[downbeat_idx], expected_frames, "downbeat")
         return BeatActivations(
