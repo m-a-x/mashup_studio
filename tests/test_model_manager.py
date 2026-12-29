@@ -214,6 +214,16 @@ def test_opt_in_gpl_external_data_and_unstated_verify_tiers(tmp_path: Path) -> N
         ("sucial-dereverb", "dereverb.onnx"),
         ("DeFormer", "DeFormer.ckpt"),
         ("deformer-v1", "model.onnx"),
+        ("ht-demucs", "ht-demucs.onnx"),
+        ("ht_demucs", "ht_demucs_ft.onnx"),
+        ("meta-ht.demucs-6s", "weights.onnx"),
+        ("mad-mom", "mad-mom.onnx"),
+        ("mad_mom_dbn", "beats.onnx"),
+        ("de-former", "de-former.ckpt"),
+        ("de_former_v2", "vocals.onnx"),
+        ("innocent-looking-id", "ht-demucs_ft.onnx"),
+        ("innocent-looking-id", "mad_mom_rnn.onnx"),
+        ("innocent-looking-id", "de-former_v1.onnx"),
         ("innocent-looking-id", "htdemucs_ft_wrapped.onnx"),
         ("innocent-looking-id", "becruily_roformer_v2.onnx"),
         ("innocent-looking-id", "Sucial_dereverb_v1.onnx"),
@@ -472,6 +482,27 @@ def test_unsafe_checkpoint_filename_is_rejected(tmp_path: Path) -> None:
         )
         with pytest.raises(ContractValidationError, match="safe basename"):
             mgr.register_model(ref)
+
+
+def test_separator_regex_does_not_false_positive_on_permissive_names(tmp_path: Path) -> None:
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    safe_names = [
+        ("wide-former-vocals", "wide_former_vocals.onnx"),
+        ("sc-former-mit", "sc_former_mit.onnx"),
+        ("code-former-mit", "code_former.onnx"),
+        ("de-reverb-roformer", "de_reverb_roformer.onnx"),
+    ]
+    for model_id, filename in safe_names:
+        validate_model_identifier(model_id, filename)
+        ref = ModelCheckpointRef(
+            model_id=model_id,
+            filename=filename,
+            sha256=_sha256_bytes(model_id.encode("utf-8")),
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        registered = mgr.register_model(ref)
+        assert registered.model_id == model_id
 
 
 def test_aborted_download_cleans_up_partial_temp_files(tmp_path: Path) -> None:
