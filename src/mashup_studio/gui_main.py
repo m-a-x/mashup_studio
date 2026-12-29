@@ -457,7 +457,7 @@ class AtomicProjectManifestStore:
         """Load and validate a ``.mashup`` JSON manifest from disk."""
         try:
             payload = path.read_text(encoding="utf-8")
-        except OSError as err:
+        except (OSError, UnicodeDecodeError) as err:
             raise ManifestSerializationError(
                 f"Failed to read project manifest {path}: {err}"
             ) from err
@@ -3071,16 +3071,22 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
     def _on_lane_mode_changed(self, idx: int) -> None:
         if self._syncing or idx < 0:
             return
-        mode = self._lane_mode_combo.itemData(idx)
-        if isinstance(mode, LaneDisplayMode):
-            self.lane_mode_requested.emit(mode)
+        raw = self._lane_mode_combo.itemData(idx)
+        if isinstance(raw, LaneDisplayMode):
+            self.lane_mode_requested.emit(raw)
+        elif isinstance(raw, str):
+            with contextlib.suppress(ValueError):
+                self.lane_mode_requested.emit(LaneDisplayMode(raw))
 
     def _on_bpm_preset_changed(self, idx: int) -> None:
         if self._syncing or idx < 0:
             return
-        preset = self._bpm_preset_combo.itemData(idx)
-        if isinstance(preset, BpmRangePreset):
-            self.bpm_preset_requested.emit(preset)
+        raw = self._bpm_preset_combo.itemData(idx)
+        if isinstance(raw, BpmRangePreset):
+            self.bpm_preset_requested.emit(raw)
+        elif isinstance(raw, str):
+            with contextlib.suppress(ValueError):
+                self.bpm_preset_requested.emit(BpmRangePreset(raw))
 
 
 # ---------------------------------------------------------------------------

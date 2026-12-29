@@ -1,0 +1,2510 @@
+"""Phase 5 Step 4 end-to-end verification suite: mipmap DSP, WebGPU WGSL, and PySide6 GUI.
+
+Zero mocks and zero skipped tests: every test executes real 4th-order Bessel RGB mipmap
+generation, real ``numpy.memmap`` I/O and ``spawn`` subprocesses, real ``wgpu`` inline
+WGSL shader passes, real ``PySide6`` dockable widgets and SQLite-backed virtualized
+models, real ``ModelManager`` SHA-256 checks, real ``MashupMixer`` DSP state, and real
+``pixi run app`` OS subprocesses.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+import tomllib
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pytest
+import soundfile as sf
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from mashup_studio.app import PlatformDirectoryProvider
+from mashup_studio.contracts import (
+    DEFAULT_SAMPLE_RATE_HZ,
+    DEFAULT_VOCAL_HPF_HZ,
+    EXCLUDED_COPYLEFT_PACKAGES,
+    EXCLUDED_NONCOMMERCIAL_MODELS,
+    MIPMAP_SUMMARY_CHANNELS,
+    AppDirectoryLayout,
+    BeatGrid,
+    BeatMarker,
+    BpmRangePreset,
+    CacheIntegrityError,
+    CamelotKey,
+    ContractValidationError,
+    DirectoryProvider,
+    IsolatorSettings,
+    KeyAnalysis,
+    KeyCandidate,
+    KeyProfile,
+    LicenseComplianceError,
+    LicenseTrack,
+    MashupProjectManifest,
+    MipmapBuilder,
+    MipmapDType,
+    ModelCheckpointRef,
+    ModelLicenseTier,
+    PhraseLabel,
+    PhraseSegment,
+    ProjectManifestStore,
+    SourceTrackRef,
+    StemClip,
+    StemKind,
+    VocalShiftTier,
+    net_semitone_shift,
+    tuning_offset_cents,
+)
+from mashup_studio.gui_main import (
+    AtomicProjectManifestStore,
+    MashupMainWindow,
+    create_clip_for_track,
+)
+from mashup_studio.gui_models import (
+    TRACK_MIME_TYPE,
+    ModelCatalogRole,
+    ModelStatusKind,
+    TrackLibraryFilterProxyModel,
+    TrackLibraryTableModel,
+)
+from mashup_studio.mipmap import (
+    MIPMAP_CHANNEL_B,
+    MIPMAP_CHANNEL_G,
+    MIPMAP_CHANNEL_MAX,
+    MIPMAP_CHANNEL_MIN,
+    MIPMAP_CHANNEL_R,
+    MIPMAP_CHANNEL_RMS,
+    MIPMAP_PAYLOAD_ALIGNMENT,
+    BackgroundMipmapWorker,
+    BesselRgbMipmapBuilder,
+    MemoryMappedMipmap,
+    MipmapCancelledError,
+    MipmapJobState,
+    MipmapWorkerPool,
+    StreamingBesselRgbAccumulator,
+)
+from mashup_studio.mixer import MashupMixer, write_stem_memmap
+from mashup_studio.model_manager import (
+    UVR_MANDATORY_CREDIT,
+    ModelCatalogEntry,
+    ModelManager,
+    ModelTask,
+)
+from mashup_studio.storage import TrackAnalysisStore
+from mashup_studio.timeline_state import (
+    FOUR_STEM_ORDER,
+    LaneDisplayMode,
+    MagneticSnapConfig,
+    TimelineState,
+    TimelineViewport,
+)
+from mashup_studio.timeline_wgpu import (
+    OffscreenTimelineRenderer,
+    WaveformTimelineWidget,
+    create_wgpu_device,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    import wgpu
+    from numpy.typing import NDArray
+
+
+SR = DEFAULT_SAMPLE_RATE_HZ
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ---------------------------------------------------------------------------
+# Shared Real-Qt, Real-WebGPU, & Deterministic Synthetic Helpers (Zero Mocks)
+# ---------------------------------------------------------------------------
+
+
+class _TmpDirectoryProvider:
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    def resolve(self) -> AppDirectoryLayout:
+        return AppDirectoryLayout(
+            data_dir=self._root / "data",
+            cache_dir=self._root / "cache",
+            config_dir=self._root / "config",
+        )
+
+
+@pytest.fixture(scope="module")
+def qt_app() -> QtWidgets.QApplication:
+    existing = QtWidgets.QApplication.instance()
+    if isinstance(existing, QtWidgets.QApplication):
+        return existing
+    return QtWidgets.QApplication([])
+
+
+@pytest.fixture(scope="module")
+def wgpu_device() -> tuple[wgpu.GPUAdapter, wgpu.GPUDevice]:
+    return create_wgpu_device()
+
+
+@pytest.fixture(scope="module")
+def offscreen_renderer(
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+) -> Generator[OffscreenTimelineRenderer]:
+    _adapter, device = wgpu_device
+    with OffscreenTimelineRenderer(device=device, width=640, height=320) as renderer:
+        yield renderer
+
+
+def _sha(tag: str) -> str:
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
+def _sine_stereo(
+    freq_hz: float,
+    frames: int,
+    *,
+    amplitude: float = 0.8,
+    sr: int = SR,
+) -> NDArray[np.float32]:
+    t = np.arange(frames, dtype=np.float64) / float(sr)
+    wave = (amplitude * np.sin(2.0 * math.pi * freq_hz * t)).astype(np.float32)
+    return np.ascontiguousarray(np.column_stack([wave, wave]), dtype=np.float32)
+
+
+def _triband_stereo(
+    frames: int,
+    *,
+    amp_per_band: float = 0.30,
+    sr: int = SR,
+) -> NDArray[np.float32]:
+    """Equal-energy 120 Hz + 1.5 kHz + 8 kHz stereo signal lighting up R, G, and B."""
+    t = np.arange(frames, dtype=np.float64) / float(sr)
+    wave = (
+        amp_per_band * np.sin(2.0 * math.pi * 120.0 * t)
+        + amp_per_band * np.sin(2.0 * math.pi * 1_500.0 * t)
+        + amp_per_band * np.sin(2.0 * math.pi * 8_000.0 * t)
+    ).astype(np.float32)
+    return np.ascontiguousarray(np.column_stack([wave, wave]), dtype=np.float32)
+
+
+def _unpack_levels(
+    level_counts: tuple[int, ...],
+    payload: bytes,
+    dtype: MipmapDType,
+) -> list[NDArray[np.float32]]:
+    np_dtype = np.dtype("<f4") if dtype is MipmapDType.FLOAT32 else np.dtype("<f2")
+    flat = np.frombuffer(payload, dtype=np_dtype).reshape(-1, MIPMAP_SUMMARY_CHANNELS)
+    levels: list[NDArray[np.float32]] = []
+    pos = 0
+    for count in level_counts:
+        levels.append(flat[pos : pos + count].astype(np.float32))
+        pos += count
+    assert pos == flat.shape[0]
+    return levels
+
+
+def _make_beat_grid(
+    total_frames: int,
+    *,
+    bpm: float = 128.0,
+    beats_per_bar: int = 4,
+    sr: int = SR,
+    slip_offset_frames: int = 0,
+) -> BeatGrid:
+    beat_frames = (60.0 / bpm) * float(sr)
+    beats: list[BeatMarker] = []
+    idx = 0
+    while True:
+        frame = round(idx * beat_frames)
+        if frame >= total_frames:
+            break
+        beat_in_bar = (idx % beats_per_bar) + 1
+        beats.append(
+            BeatMarker(
+                time_seconds=frame / float(sr),
+                sample_frame=frame,
+                beat_in_bar=beat_in_bar,
+                bar_index=idx // beats_per_bar,
+                is_downbeat=(beat_in_bar == 1),
+                confidence=0.96,
+            )
+        )
+        idx += 1
+    return BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=bpm,
+        beats=tuple(beats),
+        beats_per_bar=beats_per_bar,
+        first_downbeat_frame=0,
+        slip_offset_frames=slip_offset_frames,
+        range_preset=BpmRangePreset.BPM_70_140,
+    )
+
+
+def _make_key(camelot_code: str, *, tuning_hz: float = 440.0) -> KeyAnalysis:
+    ckey = CamelotKey.parse(camelot_code)
+    return KeyAnalysis(
+        primary=KeyCandidate(ckey.canonical_tonic, ckey.mode, ckey, 0.92),
+        tuning_frequency_hz=tuning_hz,
+        detuning_cents=tuning_offset_cents(tuning_hz, 440.0),
+        confidence=0.92,
+        first_to_second_relative_strength=0.41,
+        profile=KeyProfile.EDMA,
+    )
+
+
+def _make_track(
+    track_id: str,
+    filename: str,
+    *,
+    bpm: float | None = 128.0,
+    camelot: str | None = "8A",
+    tuning_hz: float = 440.0,
+    duration_frames: int = SR * 16,
+    with_phrases: bool = False,
+) -> SourceTrackRef:
+    grid = _make_beat_grid(duration_frames, bpm=bpm) if bpm is not None else None
+    phrases: tuple[PhraseSegment, ...] = ()
+    if with_phrases and grid is not None and len(grid.downbeats) >= 5:
+        db4 = grid.downbeats[4].sample_frame
+        phrases = (
+            PhraseSegment(
+                label=PhraseLabel.INTRO,
+                start_seconds=0.0,
+                end_seconds=db4 / float(SR),
+                start_frame=0,
+                end_frame=db4,
+                start_bar=0,
+                end_bar=4,
+            ),
+            PhraseSegment(
+                label=PhraseLabel.CHORUS,
+                start_seconds=db4 / float(SR),
+                end_seconds=duration_frames / float(SR),
+                start_frame=db4,
+                end_frame=duration_frames,
+                start_bar=4,
+                end_bar=8,
+            ),
+        )
+    return SourceTrackRef(
+        track_id=track_id,
+        audio_sha256=_sha(f"{track_id}:{filename}"),
+        original_filename=filename,
+        duration_frames=duration_frames,
+        sample_rate_hz=SR,
+        channels=2,
+        integrated_lufs=-14.2,
+        loudness_range_lu=5.0,
+        beat_grid=grid,
+        phrases=phrases,
+        key_analysis=_make_key(camelot, tuning_hz=tuning_hz) if camelot is not None else None,
+    )
+
+
+def _lane_core_median_rgb(
+    rgba: NDArray[np.uint8],
+    *,
+    lane_x: float,
+    lane_y: float,
+    lane_w: float,
+    lane_h: float,
+    x_frac_range: tuple[float, float] = (0.18, 0.82),
+    y_core_half_frac: float = 0.14,
+) -> tuple[float, float, float]:
+    """Sample median (R, G, B) inside the inner RMS core band of a waveform lane."""
+    h, w, _ = rgba.shape
+    x0 = max(0, min(w - 1, round(lane_x + lane_w * x_frac_range[0])))
+    x1 = max(x0 + 1, min(w, round(lane_x + lane_w * x_frac_range[1])))
+    cy = lane_y + 0.5 * lane_h
+    dy = max(2.0, lane_h * y_core_half_frac)
+    y0 = max(0, min(h - 1, round(cy - dy)))
+    y1 = max(y0 + 1, min(h, round(cy + dy)))
+    patch = rgba[y0:y1, x0:x1, :3]
+    return (
+        float(np.median(patch[:, :, 0])),
+        float(np.median(patch[:, :, 1])),
+        float(np.median(patch[:, :, 2])),
+    )
+
+
+def _qimage_to_rgba_array(path: Path) -> NDArray[np.uint8]:
+    img = QtGui.QImage(str(path))
+    assert not img.isNull(), f"Failed to decode PNG image: {path}"
+    rgba_img = img.convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+    w, h = rgba_img.width(), rgba_img.height()
+    bpl = rgba_img.bytesPerLine()
+    raw = bytes(rgba_img.constBits())
+    rows = np.frombuffer(raw, dtype=np.uint8).reshape(h, bpl)
+    return np.array(rows[:, : w * 4].reshape(h, w, 4), copy=True)
+
+
+# ===========================================================================
+# Part A: Quantitative Mipmap Accuracy & Real Spawn Subprocess Verification
+# ===========================================================================
+
+
+class TestQuantitativeMipmapAccuracyE2E:
+    def test_ten_level_4min_48khz_exact_bytes_and_zero_copy_memmap(self, tmp_path: Path) -> None:
+        four_min_frames = SR * 240  # 11,520,000 stereo frames (4:00 @ 48 kHz)
+        chunk_frames = 65_536
+        tile = _triband_stereo(chunk_frames, amp_per_band=0.25)
+        digest = _sha("four-min-exact-sizing")
+
+        acc_f32 = StreamingBesselRgbAccumulator(sample_rate_hz=SR)
+        acc_f16 = StreamingBesselRgbAccumulator(sample_rate_hz=SR)
+        remaining = four_min_frames
+        while remaining > 0:
+            n = min(chunk_frames, remaining)
+            piece = tile if n == chunk_frames else tile[:n]
+            acc_f32.feed(piece)
+            acc_f16.feed(piece)
+            remaining -= n
+
+        f32_path = tmp_path / "four_min_f32.msmp"
+        f16_path = tmp_path / "four_min_f16.msmp"
+        hdr_f32 = acc_f32.finalize_to_file(
+            f32_path,
+            source_digest=digest,
+            stem_kind=StemKind.FULL_MIX,
+            dtype=MipmapDType.FLOAT32,
+        )
+        hdr_f16 = acc_f16.finalize_to_file(
+            f16_path,
+            source_digest=digest,
+            stem_kind=StemKind.FULL_MIX,
+            dtype=MipmapDType.FLOAT16,
+        )
+
+        # Exact 10-level power-of-two step progression (64 .. 32,768)
+        expected_steps = tuple(64 * (2**i) for i in range(10))
+        expected_counts = tuple(math.ceil(four_min_frames / step) for step in expected_steps)
+        assert expected_steps == (64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+        assert sum(expected_counts) == 359_651
+
+        for hdr, expected_bytes, expected_mib, path, exp_np_dtype in (
+            (hdr_f32, 8_631_624, 8.23, f32_path, np.dtype("<f4")),
+            (hdr_f16, 4_315_812, 4.12, f16_path, np.dtype("<f2")),
+        ):
+            assert hdr.total_frames == four_min_frames
+            assert len(hdr.levels) == 10
+            assert tuple(lv.frames_per_bucket for lv in hdr.levels) == expected_steps
+            assert tuple(lv.bucket_count for lv in hdr.levels) == expected_counts
+            assert hdr.total_buckets == 359_651
+            assert hdr.total_payload_bytes == expected_bytes
+            assert (hdr.total_payload_bytes / (1024.0 * 1024.0)) == pytest.approx(
+                expected_mib, abs=0.01
+            )
+
+            with MemoryMappedMipmap.open(
+                path,
+                expected_source_digest=digest,
+                verify_payload=True,
+            ) as mm:
+                assert mm.payload_offset % MIPMAP_PAYLOAD_ALIGNMENT == 0
+                assert path.stat().st_size == mm.payload_offset + hdr.total_payload_bytes
+                assert isinstance(mm.raw_memmap, np.memmap)
+                assert mm.raw_memmap.dtype == exp_np_dtype
+                assert mm.raw_memmap.flags.writeable is False
+
+                # Zero-copy views share backing memmap memory directly
+                lvl0 = mm.level_view(0, copy=False)
+                assert lvl0.shape == (expected_counts[0], MIPMAP_SUMMARY_CHANNELS)
+                assert np.shares_memory(lvl0, mm.raw_memmap)
+                q_slice = mm.query_frame_range(
+                    SR * 60,
+                    SR * 90,
+                    frames_per_pixel=1_024.0,
+                    copy=False,
+                )
+                assert not q_slice.is_empty
+                assert np.shares_memory(q_slice.buckets, mm.raw_memmap)
+                with q_slice.as_bytes_view() as mv:
+                    assert mv.nbytes == q_slice.byte_length
+            assert mm.is_closed is True
+
+    def test_transients_partial_tail_rms_bessel_rgb_antiphase_and_pre_norm_aggregation(
+        self,
+    ) -> None:
+        builder = BesselRgbMipmapBuilder()
+        digest = _sha("quantitative-dsp")
+
+        # 1. Exact single-sample transient peak preservation through Level 9 (32,768 frames/bucket)
+        impulse_audio = np.zeros((100_000, 2), dtype=np.float32)
+        pos_idx = 65_777
+        neg_idx = 18_432
+        impulse_audio[pos_idx, 0] = 0.985
+        impulse_audio[neg_idx, 1] = -0.945
+        hdr_imp, pay_imp = builder.build_pyramid(
+            impulse_audio,
+            source_digest=digest,
+            stem_kind=StemKind.DRUMS,
+            sample_rate_hz=SR,
+        )
+        lv_imp = _unpack_levels(
+            tuple(lv.bucket_count for lv in hdr_imp.levels), pay_imp, hdr_imp.dtype
+        )
+        for lv_hdr, arr in zip(hdr_imp.levels, lv_imp, strict=True):
+            fpb = lv_hdr.frames_per_bucket
+            assert arr[pos_idx // fpb, MIPMAP_CHANNEL_MAX] == pytest.approx(0.985, abs=1e-6)
+            assert arr[neg_idx // fpb, MIPMAP_CHANNEL_MIN] == pytest.approx(-0.945, abs=1e-6)
+
+        # 2. Exact sample-weighted RMS on partial tail buckets (65 frames & 16,385 frames)
+        for base_n in (64, 16_384):
+            tail_sig = np.zeros((base_n + 1, 1), dtype=np.float32)
+            tail_sig[:base_n, 0] = 0.25
+            tail_sig[base_n, 0] = 1.0
+            expected_rms = math.sqrt((base_n * (0.25**2) + 1.0**2) / float(base_n + 1))
+            hdr_t, pay_t = builder.build_pyramid(
+                tail_sig,
+                source_digest=digest,
+                stem_kind=StemKind.DRUMS,
+                sample_rate_hz=SR,
+            )
+            lv_t = _unpack_levels(tuple(lv.bucket_count for lv in hdr_t.levels), pay_t, hdr_t.dtype)
+            # Level 0 (for 65) or Level 8 (for 16,385) holds [full_bucket, 1-sample tail];
+            # Level 9 merges both into 1 bucket with exact base_n:1 sample-weighted RMS.
+            if base_n == 16_384:
+                assert lv_t[8].shape == (2, 6)
+                assert lv_t[8][0, MIPMAP_CHANNEL_RMS] == pytest.approx(0.25, abs=1e-6)
+                assert lv_t[8][1, MIPMAP_CHANNEL_RMS] == pytest.approx(1.0, abs=1e-6)
+            assert lv_t[9].shape == (1, 6)
+            assert lv_t[9][0, MIPMAP_CHANNEL_RMS] == pytest.approx(expected_rms, abs=1e-6)
+
+        # 3. 4th-order Bessel 3-band RGB separation (120 Hz -> R, 1.5 kHz -> G, 8 kHz -> B;
+        #    600 Hz -> balanced Yellow, 4 kHz -> balanced Cyan)
+        def _steady_rgb(freq_hz: float) -> tuple[float, float, float]:
+            hdr_f, pay_f = builder.build_pyramid(
+                _sine_stereo(freq_hz, SR, amplitude=0.8),
+                source_digest=digest,
+                stem_kind=StemKind.FULL_MIX,
+                sample_rate_hz=SR,
+            )
+            lv0 = _unpack_levels(tuple(lv.bucket_count for lv in hdr_f.levels), pay_f, hdr_f.dtype)[
+                0
+            ]
+            tail = lv0[len(lv0) // 2 :]
+            return (
+                float(np.median(tail[:, MIPMAP_CHANNEL_R])),
+                float(np.median(tail[:, MIPMAP_CHANNEL_G])),
+                float(np.median(tail[:, MIPMAP_CHANNEL_B])),
+            )
+
+        r_lo, g_lo, b_lo = _steady_rgb(120.0)
+        assert r_lo == pytest.approx(1.0, abs=1e-5)
+        assert g_lo < 0.02
+        assert b_lo < 0.005
+
+        r_mid, g_mid, b_mid = _steady_rgb(1_500.0)
+        assert g_mid == pytest.approx(1.0, abs=1e-5)
+        assert r_mid < 0.15
+        assert b_mid < 0.12
+
+        r_hi, g_hi, b_hi = _steady_rgb(8_000.0)
+        assert b_hi == pytest.approx(1.0, abs=1e-5)
+        assert r_hi < 0.005
+        assert g_hi < 0.15
+
+        r_x1, g_x1, b_x1 = _steady_rgb(600.0)
+        assert abs(r_x1 - g_x1) < 0.04
+        assert b_x1 < 0.02
+
+        r_x2, g_x2, b_x2 = _steady_rgb(4_000.0)
+        assert abs(g_x2 - b_x2) < 0.04
+        assert r_x2 < 0.02
+
+        # 4. Anti-phase stereo preservation (L = +s, R = -s must NOT cancel!)
+        t = np.arange(8_192, dtype=np.float64) / float(SR)
+        mono = (0.80 * np.sin(2.0 * math.pi * 1_500.0 * t)).astype(np.float32)
+        antiphase = np.ascontiguousarray(np.column_stack([mono, -mono]), dtype=np.float32)
+        hdr_ap, pay_ap = builder.build_pyramid(
+            antiphase,
+            source_digest=digest,
+            stem_kind=StemKind.VOCALS,
+            sample_rate_hz=SR,
+        )
+        lv_ap = _unpack_levels(
+            tuple(lv.bucket_count for lv in hdr_ap.levels), pay_ap, hdr_ap.dtype
+        )[0]
+        assert float(np.max(lv_ap[:, MIPMAP_CHANNEL_MAX])) == pytest.approx(0.80, abs=1e-3)
+        assert float(np.min(lv_ap[:, MIPMAP_CHANNEL_MIN])) == pytest.approx(-0.80, abs=1e-3)
+        assert float(np.median(lv_ap[16:, MIPMAP_CHANNEL_RMS])) == pytest.approx(
+            0.80 / math.sqrt(2.0), abs=2e-2
+        )
+        assert float(np.median(lv_ap[16:, MIPMAP_CHANNEL_G])) == pytest.approx(1.0, abs=1e-5)
+
+        # 5. Multi-level band-energy aggregation BEFORE RGB normalization
+        half = 16_384
+        combined = np.concatenate(
+            [
+                _sine_stereo(8_000.0, half, amplitude=0.02),
+                _sine_stereo(120.0, half, amplitude=0.90),
+            ],
+            axis=0,
+        )
+        hdr_agg, pay_agg = builder.build_pyramid(
+            combined,
+            source_digest=digest,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=SR,
+        )
+        lv_agg = _unpack_levels(
+            tuple(lv.bucket_count for lv in hdr_agg.levels), pay_agg, hdr_agg.dtype
+        )
+        assert lv_agg[8][0, MIPMAP_CHANNEL_B] == pytest.approx(1.0, abs=1e-5)
+        assert lv_agg[8][1, MIPMAP_CHANNEL_R] == pytest.approx(1.0, abs=1e-5)
+        assert lv_agg[9][0, MIPMAP_CHANNEL_R] == pytest.approx(1.0, abs=1e-5)
+        assert lv_agg[9][0, MIPMAP_CHANNEL_B] < 0.05
+
+    def test_memmap_corruption_rejection_and_spawn_subprocess_build_and_cancel(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Build a valid .msmp and verify 5 corruption modes all raise CacheIntegrityError
+        builder = BesselRgbMipmapBuilder()
+        digest = _sha("corruption-audit")
+        audio = _triband_stereo(SR * 2, amp_per_band=0.25)
+        good_msmp = tmp_path / "good.msmp"
+        builder.build_to_file(
+            audio,
+            good_msmp,
+            source_digest=digest,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=SR,
+        )
+        raw_good = good_msmp.read_bytes()
+        with MemoryMappedMipmap.open(good_msmp, verify_payload=True) as mm_good:
+            payload_off = mm_good.payload_offset
+
+        # (a) Magic corruption
+        bad_magic = tmp_path / "bad_magic.msmp"
+        bad_magic.write_bytes(b"NOPE" + raw_good[4:])
+        with pytest.raises(CacheIntegrityError):
+            MemoryMappedMipmap.open(bad_magic)
+
+        # (b) Header SHA-256 tamper
+        bad_hdr_sha = tmp_path / "bad_hdr_sha.msmp"
+        tampered_hdr = bytearray(raw_good)
+        tampered_hdr[40] ^= 0xFF
+        bad_hdr_sha.write_bytes(bytes(tampered_hdr))
+        with pytest.raises(CacheIntegrityError):
+            MemoryMappedMipmap.open(bad_hdr_sha)
+
+        # (c) Single-bit payload flip (caught by verify_payload=True AND verify_payload_integrity())
+        bad_payload = tmp_path / "bad_payload.msmp"
+        tampered_pay = bytearray(raw_good)
+        tampered_pay[payload_off + 12] ^= 0x01
+        bad_payload.write_bytes(bytes(tampered_pay))
+        with pytest.raises(CacheIntegrityError):
+            MemoryMappedMipmap.open(bad_payload, verify_payload=True)
+        with (
+            MemoryMappedMipmap.open(bad_payload, verify_payload=False) as mm_lazy,
+            pytest.raises(CacheIntegrityError),
+        ):
+            mm_lazy.verify_payload_integrity()
+
+        # (d) Truncated payload
+        truncated = tmp_path / "truncated.msmp"
+        truncated.write_bytes(raw_good[:-64])
+        with pytest.raises(CacheIntegrityError):
+            MemoryMappedMipmap.open(truncated)
+
+        # (e) Expected source digest mismatch
+        with pytest.raises(CacheIntegrityError):
+            MemoryMappedMipmap.open(good_msmp, expected_source_digest=_sha("wrong-digest"))
+
+        # 2. Real spawn subprocess build via BackgroundMipmapWorker + cache-hit short-circuit
+        wav_path = tmp_path / "spawn_input.wav"
+        sf.write(wav_path, audio, SR, subtype="FLOAT")
+        provider = _TmpDirectoryProvider(tmp_path / "app_dirs")
+        with BackgroundMipmapWorker(directory_provider=provider, max_workers=1) as worker:
+            job1 = worker.submit(
+                source_path=wav_path,
+                source_digest=digest,
+                stem_kind=StemKind.FULL_MIX,
+                sample_rate_hz=SR,
+            )
+            res1 = job1.result(timeout=30.0)
+            assert res1.worker_pid != os.getpid()
+            assert res1.output_path.is_file()
+            with (
+                res1.open_memmap(verify_payload=True) as mm_sub,
+                MemoryMappedMipmap.open(good_msmp, verify_payload=True) as mm_ref,
+            ):
+                assert mm_sub.header == mm_ref.header
+                np.testing.assert_array_equal(mm_sub.raw_memmap, mm_ref.raw_memmap)
+
+            # Second submit hits disk cache without spawning a child process
+            job2 = worker.submit(
+                source_path=wav_path,
+                source_digest=digest,
+                stem_kind=StemKind.FULL_MIX,
+                sample_rate_hz=SR,
+            )
+            res2 = job2.result(timeout=10.0)
+            assert res2.worker_pid == os.getpid()
+            assert res2.output_path == res1.output_path
+
+        # 3. Real spawn mid-flight cancellation leaving zero zombie processes or partial files
+        tile_1s = _sine_stereo(220.0, SR, amplitude=0.5)
+        large_f32 = tmp_path / "large_6min.f32"
+        tile_bytes = memoryview(tile_1s).cast("B")
+        with large_f32.open("wb") as fh:
+            for _ in range(360):  # 6 min stereo float32 (~132 MiB)
+                fh.write(tile_bytes)
+
+        small_f32 = write_stem_memmap(tmp_path / "small.f32", tile_1s[:4_096], ensure_stereo=True)
+        cancel_dir = tmp_path / "cancel_cache"
+        cancel_out = tmp_path / "cancel_out" / "aborted.msmp"
+
+        with MipmapWorkerPool(max_workers=1) as pool:
+            active_job = pool.submit(
+                source_path=large_f32,
+                source_digest=_sha("cancel-large"),
+                stem_kind=StemKind.FULL_MIX,
+                sample_rate_hz=SR,
+                mipmaps_dir=cancel_dir,
+                chunk_frames=16_384,
+                output_path=cancel_out,
+            )
+            assert active_job.wait_until_running(timeout=15.0)
+            deadline = time.monotonic() + 10.0
+            while (
+                active_job.progress[0] == 0
+                and not active_job.is_done
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+
+            worker_pid = active_job.worker_pid
+            assert worker_pid is not None
+            assert worker_pid != os.getpid()
+            assert active_job.progress[0] > 0
+            assert not active_job.is_done
+
+            assert active_job.cancel(grace_seconds=1.0) is True
+            assert active_job.state is MipmapJobState.CANCELLED
+            with pytest.raises(MipmapCancelledError):
+                active_job.result(timeout=5.0)
+
+            if os.name == "posix":
+                with pytest.raises(ProcessLookupError):
+                    os.kill(worker_pid, 0)
+
+            assert not cancel_out.exists()
+            if cancel_out.parent.exists():
+                assert list(cancel_out.parent.rglob("*.tmp")) == []
+            if cancel_dir.exists():
+                assert list(cancel_dir.rglob("*.tmp")) == []
+
+            # Pool stays healthy for subsequent jobs
+            followup = pool.submit(
+                source_path=small_f32,
+                source_digest=_sha("cancel-followup"),
+                stem_kind=StemKind.DRUMS,
+                sample_rate_hz=SR,
+                mipmaps_dir=cancel_dir,
+            )
+            res_ok = followup.result(timeout=30.0)
+            with res_ok.open_memmap(verify_payload=True) as mm_ok:
+                assert mm_ok.header.total_frames == 4_096
+
+
+# ===========================================================================
+# Part B: Headless Offscreen wgpu Rendering & Timeline Interactions E2E
+# ===========================================================================
+
+
+class TestHeadlessWgpuRenderingAndInteractionsE2E:
+    def test_real_multiband_mipmap_eq_rgb_shader_dimming_and_outer_peak_vs_rms_core(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+        offscreen_renderer: OffscreenTimelineRenderer,
+    ) -> None:
+        del qt_app
+        adapter, device = wgpu_device
+        frames = SR * 4
+        builder = BesselRgbMipmapBuilder()
+
+        # 1. Real tri-band (120 Hz + 1.5 kHz + 8 kHz) pyramid -> EQ-linked RGB pixel dimming
+        tri_audio = _triband_stereo(frames, amp_per_band=0.30)
+        tri_path = tmp_path / "triband.msmp"
+        tri_sha = _sha("triband-eq-dimming")
+        builder.build_to_file(
+            tri_audio,
+            tri_path,
+            source_digest=tri_sha,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=SR,
+        )
+
+        # 2. High-crest transient burst signal (sharp +-0.96 peaks + 0.22 steady carrier)
+        t = np.arange(frames, dtype=np.float64) / float(SR)
+        crest_mono = (0.22 * np.sin(2.0 * math.pi * 1_500.0 * t)).astype(np.float32)
+        crest_mono[::256] = 0.96
+        crest_mono[128::256] = -0.96
+        crest_audio = np.ascontiguousarray(
+            np.column_stack([crest_mono, crest_mono]), dtype=np.float32
+        )
+        crest_path = tmp_path / "crest.msmp"
+        crest_sha = _sha("crest-peak-vs-rms")
+        builder.build_to_file(
+            crest_audio,
+            crest_path,
+            source_digest=crest_sha,
+            stem_kind=StemKind.DRUMS,
+            sample_rate_hz=SR,
+        )
+
+        track_tri = SourceTrackRef(
+            track_id="trk-tri",
+            audio_sha256=tri_sha,
+            original_filename="triband.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+        )
+        clip_tri = StemClip(
+            clip_id="clip-tri",
+            track_id="trk-tri",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=frames,
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-eq",
+            title="EQ Dimming Proof",
+            sample_rate_hz=SR,
+            tracks=(track_tri,),
+            clips=(clip_tri,),
+        )
+        vp = TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=0.0,
+            frames_per_pixel=400.0,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            timeline_left_px=132.0,
+        )
+        state = TimelineState(manifest=manifest, viewport=vp)
+        lane = state.compute_layout().lanes[0]
+
+        with (
+            MemoryMappedMipmap.open(tri_path, verify_payload=True) as mm_tri,
+            MemoryMappedMipmap.open(crest_path, verify_payload=True) as mm_crest,
+        ):
+            widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+            try:
+                widget.bind_track_stem_mipmap("trk-tri", StemKind.FULL_MIX, mm_tri)
+
+                # Verify parity between OffscreenTimelineRenderer and WaveformTimelineWidget
+                rgba_off = offscreen_renderer.render_rgba(
+                    state, {("trk-tri", StemKind.FULL_MIX): mm_tri}, width=640, height=220
+                )
+                rgba_base = widget.render_offscreen_rgba(width=640, height=220)
+                assert rgba_off.shape == (220, 640, 4)
+                np.testing.assert_array_equal(rgba_base, rgba_off)
+
+                base_r, base_g, base_b = _lane_core_median_rgb(
+                    rgba_base, lane_x=lane.x, lane_y=lane.y, lane_w=lane.width, lane_h=lane.height
+                )
+                assert base_r > 180.0
+                assert base_g > 180.0
+                assert base_b > 180.0
+
+                # Low Kill -> Red collapses to near-zero while Green & Blue stay bright
+                widget.set_clip_isolator("clip-tri", IsolatorSettings(low_kill=True))
+                rgba_lo = widget.render_offscreen_rgba(width=640, height=220)
+                lo_r, lo_g, lo_b = _lane_core_median_rgb(
+                    rgba_lo, lane_x=lane.x, lane_y=lane.y, lane_w=lane.width, lane_h=lane.height
+                )
+                assert lo_r < 25.0
+                assert lo_g > 170.0
+                assert lo_b > 170.0
+
+                # Mid Kill -> Green collapses while Red & Blue stay bright
+                widget.set_clip_isolator("clip-tri", IsolatorSettings(mid_kill=True))
+                rgba_mi = widget.render_offscreen_rgba(width=640, height=220)
+                mi_r, mi_g, mi_b = _lane_core_median_rgb(
+                    rgba_mi, lane_x=lane.x, lane_y=lane.y, lane_w=lane.width, lane_h=lane.height
+                )
+                assert mi_g < 25.0
+                assert mi_r > 170.0
+                assert mi_b > 170.0
+
+                # High Kill -> Blue collapses while Red & Green stay bright
+                widget.set_clip_isolator("clip-tri", IsolatorSettings(high_kill=True))
+                rgba_hi = widget.render_offscreen_rgba(width=640, height=220)
+                hi_r, hi_g, hi_b = _lane_core_median_rgb(
+                    rgba_hi, lane_x=lane.x, lane_y=lane.y, lane_w=lane.width, lane_h=lane.height
+                )
+                assert hi_b < 25.0
+                assert hi_r > 170.0
+                assert hi_g > 170.0
+
+                # Full 3-band kill -> waveform discarded cleanly to dark clip fill
+                widget.set_clip_isolator(
+                    "clip-tri", IsolatorSettings(low_kill=True, mid_kill=True, high_kill=True)
+                )
+                rgba_all = widget.render_offscreen_rgba(width=640, height=220)
+                all_r, all_g, all_b = _lane_core_median_rgb(
+                    rgba_all, lane_x=lane.x, lane_y=lane.y, lane_w=lane.width, lane_h=lane.height
+                )
+                assert all_r < 40.0
+                assert all_g < 40.0
+                assert all_b < 45.0
+            finally:
+                widget.dispose()
+
+            # 3. Outer peak envelope vs brighter inner RMS core on high-crest signal
+            track_crest = SourceTrackRef(
+                track_id="trk-crest",
+                audio_sha256=crest_sha,
+                original_filename="crest.wav",
+                duration_frames=frames,
+                sample_rate_hz=SR,
+            )
+            clip_crest = StemClip(
+                clip_id="clip-crest",
+                track_id="trk-crest",
+                stem_kind=StemKind.DRUMS,
+                source_out_frame=frames,
+            )
+            st_crest = TimelineState(
+                manifest=MashupProjectManifest(
+                    project_id="proj-crest",
+                    title="Peak vs RMS",
+                    sample_rate_hz=SR,
+                    tracks=(track_crest,),
+                    clips=(clip_crest,),
+                ),
+                viewport=vp,
+            )
+            rgba_crest = offscreen_renderer.render_rgba(
+                st_crest,
+                {("trk-crest", StemKind.DRUMS): mm_crest},
+                width=640,
+                height=220,
+            )
+            c_lane = st_crest.compute_layout().lanes[0]
+            x0 = round(c_lane.x + c_lane.width * 0.20)
+            x1 = round(c_lane.x + c_lane.width * 0.80)
+            cy = c_lane.y + 0.5 * c_lane.height
+            # Inner RMS core band (within +-8% of center) vs outer peak wings (28%..38% off center)
+            inner_patch = rgba_crest[round(cy - 6) : round(cy + 6), x0:x1, :3].astype(np.float64)
+            outer_top = rgba_crest[
+                round(cy - c_lane.height * 0.36) : round(cy - c_lane.height * 0.26), x0:x1, :3
+            ].astype(np.float64)
+            inner_luma = float(np.median(np.max(inner_patch, axis=-1)))
+            outer_luma = float(np.median(np.max(outer_top, axis=-1)))
+            assert outer_luma > 80.0, f"Expected visible outer peak envelope, got {outer_luma:.1f}"
+            assert inner_luma > outer_luma + 35.0, (
+                f"Expected brighter inner RMS core ({inner_luma:.1f}) > outer ({outer_luma:.1f})"
+            )
+
+    def test_collapsible_four_stem_lanes_stacked_vs_overlaid_pixel_geometry(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        adapter, device = wgpu_device
+        frames = SR * 4
+        builder = BesselRgbMipmapBuilder()
+        track = _make_track("trk-4stem", "club_four_stems.flac", duration_frames=frames)
+
+        # Build 4 spectrally distinct stem pyramids + full_mix
+        stem_signals: dict[StemKind, NDArray[np.float32]] = {
+            StemKind.FULL_MIX: _triband_stereo(frames, amp_per_band=0.28),
+            StemKind.DRUMS: _sine_stereo(8_000.0, frames, amplitude=0.80),  # Blue
+            StemKind.BASS: _sine_stereo(120.0, frames, amplitude=0.80),  # Red
+            StemKind.OTHER: _sine_stereo(1_500.0, frames, amplitude=0.80),  # Green
+            StemKind.VOCALS: _sine_stereo(4_000.0, frames, amplitude=0.80),  # Cyan (G+B)
+        }
+        clips = (
+            StemClip("c-mix", track.track_id, StemKind.FULL_MIX, frames),
+            StemClip("c-drums", track.track_id, StemKind.DRUMS, frames),
+            StemClip("c-bass", track.track_id, StemKind.BASS, frames),
+            StemClip("c-other", track.track_id, StemKind.OTHER, frames),
+            StemClip("c-vocals", track.track_id, StemKind.VOCALS, frames),
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-4stem",
+            title="Collapsible 4-Stem Lanes",
+            sample_rate_hz=SR,
+            tracks=(track,),
+            clips=clips,
+        )
+
+        open_mipmaps: list[MemoryMappedMipmap] = []
+        provider = _TmpDirectoryProvider(tmp_path / "dirs")
+        win = MashupMainWindow(
+            manifest=manifest,
+            directory_provider=provider,
+            no_audio=True,
+            device=device,
+            adapter=adapter,
+        )
+        try:
+            for sk, sig in stem_signals.items():
+                msmp = tmp_path / f"stem_{sk.value}.msmp"
+                builder.build_to_file(
+                    sig,
+                    msmp,
+                    source_digest=track.audio_sha256,
+                    stem_kind=sk,
+                    sample_rate_hz=SR,
+                )
+                mm = MemoryMappedMipmap.open(msmp, verify_payload=True)
+                open_mipmaps.append(mm)
+                win.timeline_widget.bind_track_stem_mipmap(track.track_id, sk, mm)
+
+            win.show()
+            qt_app.processEvents()
+            qt_app.processEvents()
+            win.timeline_widget.state.viewport = TimelineViewport(
+                sample_rate_hz=SR,
+                start_frame=0.0,
+                frames_per_pixel=400.0,
+                viewport_width_px=640.0,
+                viewport_height_px=400.0,
+                timeline_left_px=132.0,
+            )
+
+            # Verify bpm_preset_combo StrEnum userData wiring also updates track BeatGrid
+            bpm_combo = win.timeline_workspace.bpm_preset_combo
+            idx_90_180 = bpm_combo.findData(BpmRangePreset.BPM_90_180)
+            assert idx_90_180 >= 0
+            bpm_combo.setCurrentIndex(idx_90_180)
+            qt_app.processEvents()
+            updated_track = win.timeline_widget.state.track_by_id(track.track_id)
+            assert updated_track is not None
+            assert updated_track.beat_grid is not None
+            assert updated_track.beat_grid.range_preset is BpmRangePreset.BPM_90_180
+
+            combo = win.timeline_workspace.lane_mode_combo
+            idx_collapsed = combo.findData(LaneDisplayMode.COLLAPSED)
+            idx_stacked = combo.findData(LaneDisplayMode.EXPANDED_STACKED)
+            idx_overlaid = combo.findData(LaneDisplayMode.OVERLAID)
+            assert min(idx_collapsed, idx_stacked, idx_overlaid) >= 0
+
+            # 1. COLLAPSED: single lane; pixels below collapsed lane are pure background
+            combo.setCurrentIndex(idx_collapsed)
+            qt_app.processEvents()
+            lay_col = win.timeline_widget.state.compute_layout()
+            assert len(lay_col.lanes) == 1
+            rgba_col = win.timeline_widget.render_offscreen_rgba(width=640, height=400)
+            col_r, col_g, col_b = _lane_core_median_rgb(
+                rgba_col,
+                lane_x=lay_col.lanes[0].x,
+                lane_y=lay_col.lanes[0].y,
+                lane_w=lay_col.lanes[0].width,
+                lane_h=lay_col.lanes[0].height,
+            )
+            assert col_r > 170.0
+            assert col_g > 170.0
+            assert col_b > 170.0
+            below_col = rgba_col[round(lay_col.lanes[0].bottom + 20) : 380, 200:560, :3]
+            assert int(np.max(below_col)) < 35
+
+            # 2. EXPANDED_STACKED: 1 track header + 4 vertical stem sub-lanes with distinct colors
+            combo.setCurrentIndex(idx_stacked)
+            qt_app.processEvents()
+            lay_stk = win.timeline_widget.state.compute_layout()
+            sublanes = [ln for ln in lay_stk.lanes if not ln.is_track_header]
+            assert tuple(ln.stem_kind for ln in sublanes) == FOUR_STEM_ORDER
+            rgba_stk = win.timeline_widget.render_offscreen_rgba(width=640, height=400)
+
+            dr_r, dr_g, dr_b = _lane_core_median_rgb(
+                rgba_stk,
+                lane_x=sublanes[0].x,
+                lane_y=sublanes[0].y,
+                lane_w=sublanes[0].width,
+                lane_h=sublanes[0].height,
+            )
+            assert dr_b > 180.0
+            assert dr_b > dr_r + 120.0
+            assert dr_b > dr_g + 100.0  # DRUMS = Blue
+
+            ba_r, ba_g, ba_b = _lane_core_median_rgb(
+                rgba_stk,
+                lane_x=sublanes[1].x,
+                lane_y=sublanes[1].y,
+                lane_w=sublanes[1].width,
+                lane_h=sublanes[1].height,
+            )
+            assert ba_r > 180.0
+            assert ba_r > ba_g + 120.0
+            assert ba_r > ba_b + 120.0  # BASS = Red
+
+            ot_r, ot_g, ot_b = _lane_core_median_rgb(
+                rgba_stk,
+                lane_x=sublanes[2].x,
+                lane_y=sublanes[2].y,
+                lane_w=sublanes[2].width,
+                lane_h=sublanes[2].height,
+            )
+            assert ot_g > 180.0
+            assert ot_g > ot_r + 100.0
+            assert ot_g > ot_b + 100.0  # OTHER = Green
+
+            vx_r, vx_g, vx_b = _lane_core_median_rgb(
+                rgba_stk,
+                lane_x=sublanes[3].x,
+                lane_y=sublanes[3].y,
+                lane_w=sublanes[3].width,
+                lane_h=sublanes[3].height,
+            )
+            assert vx_g > 170.0
+            assert vx_b > 170.0
+            assert vx_r < 40.0  # VOCALS = Cyan
+
+            # 3. OVERLAID: single taller lane with composite R/G/B and ZERO white-mush saturation
+            combo.setCurrentIndex(idx_overlaid)
+            qt_app.processEvents()
+            lay_ovl = win.timeline_widget.state.compute_layout()
+            assert len(lay_ovl.lanes) == 1
+            assert lay_ovl.lanes[0].is_overlaid is True
+            rgba_ovl = win.timeline_widget.render_offscreen_rgba(width=640, height=400)
+
+            ov_lane = lay_ovl.lanes[0]
+            ov_r, ov_g, ov_b = _lane_core_median_rgb(
+                rgba_ovl,
+                lane_x=ov_lane.x,
+                lane_y=ov_lane.y,
+                lane_w=ov_lane.width,
+                lane_h=ov_lane.height,
+            )
+            assert ov_r > 45.0
+            assert ov_g > 90.0
+            assert ov_b > 90.0
+            ov_patch = rgba_ovl[
+                round(ov_lane.y + 4) : round(ov_lane.bottom - 4),
+                round(ov_lane.x + 12) : round(ov_lane.right - 12),
+                :3,
+            ]
+            white_mush_pixels = int(np.sum(np.all(ov_patch >= 245, axis=-1)))
+            assert white_mush_pixels == 0
+            assert not np.array_equal(rgba_col, rgba_stk)
+            assert not np.array_equal(rgba_stk, rgba_ovl)
+            assert not np.array_equal(rgba_col, rgba_ovl)
+        finally:
+            win.dispose()
+            win.close()
+            for mm in open_mipmaps:
+                mm.close()
+            qt_app.processEvents()
+
+    def test_phrase_quantized_magnetic_snapping_rendered_guide_and_alt_fine_nudge(
+        self,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        del qt_app
+        adapter, device = wgpu_device
+        # 20 bars at 128 BPM (each bar = 90,000 frames -> 20 bars = 1,800,000 frames)
+        total_frames = 1_800_000
+        grid = _make_beat_grid(total_frames, bpm=128.0)
+        bar_f = {db.bar_index: db.sample_frame for db in grid.downbeats}
+        phrases = (
+            PhraseSegment(
+                PhraseLabel.INTRO, 0.0, bar_f[4] / float(SR), 0, bar_f[4], start_bar=0, end_bar=4
+            ),
+            PhraseSegment(
+                PhraseLabel.VERSE,
+                bar_f[4] / float(SR),
+                bar_f[8] / float(SR),
+                bar_f[4],
+                bar_f[8],
+                start_bar=4,
+                end_bar=8,
+            ),
+            PhraseSegment(
+                PhraseLabel.CHORUS,
+                bar_f[8] / float(SR),
+                bar_f[16] / float(SR),
+                bar_f[8],
+                bar_f[16],
+                start_bar=8,
+                end_bar=16,
+            ),
+            PhraseSegment(
+                PhraseLabel.DROP,
+                bar_f[16] / float(SR),
+                total_frames / float(SR),
+                bar_f[16],
+                total_frames,
+                start_bar=16,
+                end_bar=20,
+            ),
+        )
+        track_inst = SourceTrackRef(
+            track_id="trk-inst",
+            audio_sha256=_sha("snap-inst"),
+            original_filename="inst.flac",
+            duration_frames=total_frames,
+            sample_rate_hz=SR,
+            beat_grid=grid,
+            phrases=phrases,
+        )
+        vox_frames = SR * 6
+        track_vox = SourceTrackRef(
+            track_id="trk-vox",
+            audio_sha256=_sha("snap-vox"),
+            original_filename="vox.wav",
+            duration_frames=vox_frames,
+            sample_rate_hz=SR,
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-snap",
+            title="Phrase Magnetic Snap",
+            sample_rate_hz=SR,
+            tracks=(track_inst, track_vox),
+            clips=(
+                StemClip("clip-inst", "trk-inst", StemKind.INSTRUMENTAL, total_frames),
+                StemClip("clip-vox", "trk-vox", StemKind.VOCALS, vox_frames),
+            ),
+        )
+        fpp = 4_000.0
+        vp = TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=0.0,
+            frames_per_pixel=fpp,
+            viewport_width_px=640.0,
+            viewport_height_px=280.0,
+            timeline_left_px=132.0,
+            max_timeline_frames=total_frames + SR * 30,
+        )
+        state = TimelineState(manifest=manifest, viewport=vp)
+        widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+        try:
+            # 1. Verify snapping at 4-, 8-, and 16-bar phrase boundaries
+            for p_bars, bar_idx in ((4, 4), (8, 8), (16, 16)):
+                widget.set_snap_config(
+                    MagneticSnapConfig(
+                        enabled=True,
+                        phrase_bars=p_bars,
+                        capture_radius_px=14.0,
+                        release_hysteresis_px=20.0,
+                        snap_to_bar1_downbeats=False,
+                    )
+                )
+                target_bar_frame = bar_f[bar_idx]
+                near_frame = target_bar_frame + round(5.0 * fpp)  # 5 px inside 14 px capture
+                updated, guide = widget.controller.move_clip(
+                    "clip-vox", near_frame, fine_nudge=False
+                )
+                assert updated.timeline_offset_frames == target_bar_frame
+                assert guide is not None
+                assert guide.is_snapped is True
+                assert guide.frame == target_bar_frame
+
+                # Render and verify emerald/cyan vertical snap guide pixels at exact snapped X!
+                rgba_snapped = widget.render_offscreen_rgba(width=640, height=280)
+                gx = round(widget.state.viewport.frame_to_x(float(target_bar_frame)))
+                guide_strip = rgba_snapped[:, max(132, gx - 2) : min(640, gx + 3), :3]
+                # _SNAP_GUIDE_RGBA ~= (46, 245, 199), dashed 65% duty cycle across 280 px height
+                cyan_pixels = int(
+                    np.sum(
+                        (guide_strip[:, :, 1] > 170)
+                        & (guide_strip[:, :, 2] > 130)
+                        & (guide_strip[:, :, 0] < 100)
+                    )
+                )
+                assert cyan_pixels >= 80, (
+                    f"Expected rendered snap guide at x={gx}, got {cyan_pixels}"
+                )
+
+                # 2. Hysteresis latch: +17 px (between capture=14 and release=20) stays latched;
+                #    +25 px (> release=20) breaks free cleanly!
+                hyst_frame = target_bar_frame + round(17.0 * fpp)
+                latched_clip, guide_latched = widget.controller.move_clip(
+                    "clip-vox", hyst_frame, fine_nudge=False
+                )
+                assert latched_clip.timeline_offset_frames == target_bar_frame
+                assert guide_latched is not None
+                assert guide_latched.is_snapped is True
+                assert guide_latched.frame == target_bar_frame
+
+                free_frame = target_bar_frame + round(25.0 * fpp)
+                freed_clip, guide_free = widget.controller.move_clip(
+                    "clip-vox", free_frame, fine_nudge=False
+                )
+                assert freed_clip.timeline_offset_frames == free_frame
+                assert guide_free is None
+
+                # Re-capture snap so Alt bypass proves active guide removal
+                widget.controller.move_clip("clip-vox", near_frame, fine_nudge=False)
+
+                # 3. Alt (fine_nudge=True) bypasses magnetic snap to ms pocket & clears guide
+                nudge_frame = target_bar_frame + round(0.015 * SR)  # +15 ms groove pocket
+                nudged, guide_alt = widget.controller.move_clip(
+                    "clip-vox", nudge_frame, fine_nudge=True
+                )
+                assert nudged.timeline_offset_frames == nudge_frame
+                assert guide_alt is None
+                rgba_unsnapped = widget.render_offscreen_rgba(width=640, height=280)
+                unsnapped_strip = rgba_unsnapped[:, max(132, gx - 2) : min(640, gx + 3), :3]
+                cyan_after = int(
+                    np.sum(
+                        (unsnapped_strip[:, :, 1] > 170)
+                        & (unsnapped_strip[:, :, 2] > 130)
+                        & (unsnapped_strip[:, :, 0] < 100)
+                    )
+                )
+                assert cyan_after == 0
+        finally:
+            widget.dispose()
+
+        # Verify AltModifier Qt mouse gesture also performs millisecond fine nudge
+        st2 = TimelineState(manifest=manifest, viewport=vp)
+        w2 = WaveformTimelineWidget(st2, device=device, adapter=adapter)
+        try:
+            w2.resize(640, 280)
+            lane_vox = w2.state.compute_layout().lanes[1]
+            start_pt = QtCore.QPointF(lane_vox.x + 20.0, lane_vox.y + 40.0)
+            # Move close to bar 8 WITH AltModifier held -> must NOT snap to bar_f[8]!
+            dx_near_bar8 = (bar_f[8] + round(4.0 * fpp)) / fpp
+            end_pt = QtCore.QPointF(start_pt.x() + dx_near_bar8, start_pt.y())
+            w2.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    start_pt,
+                    start_pt,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            w2.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    end_pt,
+                    end_pt,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.AltModifier,
+                )
+            )
+            w2.mouseReleaseEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonRelease,
+                    end_pt,
+                    end_pt,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.KeyboardModifier.AltModifier,
+                )
+            )
+            vox_clip = w2.state.clip_by_id("clip-vox")
+            assert vox_clip is not None
+            assert vox_clip.timeline_offset_frames != bar_f[8]
+            assert abs(vox_clip.timeline_offset_frames - (bar_f[8] + round(4.0 * fpp))) <= int(fpp)
+        finally:
+            w2.dispose()
+
+    def test_beatgrid_slip_elastic_warp_anchors_scissor_safety_and_undo_pixel_parity(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        del qt_app
+        adapter, device = wgpu_device
+        frames = SR * 8  # 384,000 frames
+        half = frames // 2  # 192,000 frames
+        # First half pure Red (120 Hz), second half pure Blue (8 kHz)
+        two_zone = np.concatenate(
+            [
+                _sine_stereo(120.0, half, amplitude=0.82),
+                _sine_stereo(8_000.0, half, amplitude=0.82),
+            ],
+            axis=0,
+        )
+        msmp_path = tmp_path / "two_zone.msmp"
+        digest = _sha("slip-and-warp-e2e")
+        BesselRgbMipmapBuilder().build_to_file(
+            two_zone,
+            msmp_path,
+            source_digest=digest,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=SR,
+        )
+
+        # 120 BPM => 24,000 frames/beat, 96,000 frames/bar (downbeats at 0, 96k, 192k, 288k)
+        grid = _make_beat_grid(frames, bpm=120.0)
+        track = SourceTrackRef(
+            track_id="trk-warp",
+            audio_sha256=digest,
+            original_filename="two_zone.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+            beat_grid=grid,
+        )
+        clip = StemClip(
+            clip_id="clip-warp",
+            track_id="trk-warp",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=frames,
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-warp",
+            title="Beatgrid Slip & Elastic Warp",
+            sample_rate_hz=SR,
+            tracks=(track,),
+            clips=(clip,),
+        )
+        fpp = 800.0
+        vp = TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=0.0,
+            frames_per_pixel=fpp,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            timeline_left_px=132.0,
+        )
+        state = TimelineState(manifest=manifest, viewport=vp)
+
+        with MemoryMappedMipmap.open(msmp_path, verify_payload=True) as mm:
+            widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+            try:
+                widget.bind_track_stem_mipmap("trk-warp", StemKind.FULL_MIX, mm)
+                rgba_base = widget.render_offscreen_rgba(width=640, height=220)
+                lane = widget.state.compute_layout().lanes[0]
+                header_w = round(lane.x)  # 132
+
+                # 1. Beatgrid slip shifts rendered downbeat marker pixels by exact slip / fpp px
+                # Slip by half a beat (+12,000 frames = +15.0 px) so new_db1_x lands cleanly
+                # in empty beat-ruler space between Beat 1 (x=252) and Beat 2 (x=282).
+                old_db1_x = round(vp.frame_to_x(96_000.0))  # 132 + 120 = 252
+                slip_frames = 12_000  # +15.0 px
+                new_db1_x = round(vp.frame_to_x(96_000.0 + slip_frames))  # 267
+
+                def _ruler_bright_x(rgba: NDArray[np.uint8], x_center: int) -> float:
+                    # Beat ruler spans y in [28, 46); downbeat ticks are bright blue-white
+                    strip = rgba[31:44, x_center - 1 : x_center + 2, 2]
+                    return float(np.max(strip))
+
+                assert _ruler_bright_x(rgba_base, old_db1_x) > 150.0
+                assert _ruler_bright_x(rgba_base, new_db1_x) < 50.0
+
+                widget.controller.set_beatgrid_slip("trk-warp", slip_frames, record_undo=True)
+                rgba_slipped = widget.render_offscreen_rgba(width=640, height=220)
+                assert _ruler_bright_x(rgba_slipped, old_db1_x) < 50.0
+                assert _ruler_bright_x(rgba_slipped, new_db1_x) > 150.0
+
+                # Undo slip -> exact bit-for-bit pixel parity with baseline
+                assert widget.undo() is True
+                rgba_unslipped = widget.render_offscreen_rgba(width=640, height=220)
+                np.testing.assert_array_equal(rgba_unslipped, rgba_base)
+
+                # 2. Elastic WarpAnchors: pin (0,0), (half, half), (frames, frames)
+                widget.begin_edit_transaction("Warp clip")
+                widget.controller.pin_warp_anchor("clip-warp", 0, 0, record_undo=False)
+                widget.controller.pin_warp_anchor("clip-warp", half, half, record_undo=False)
+                widget.controller.pin_warp_anchor("clip-warp", frames, frames, record_undo=False)
+
+                # Non-monotonic anchor inversion MUST be rejected (or strictly clamped)
+                with pytest.raises(ContractValidationError):
+                    widget.controller.move_warp_anchor(
+                        "clip-warp", 1, 0, clamp_to_neighbors=False, record_undo=False
+                    )
+                clamped = widget.controller.move_warp_anchor(
+                    "clip-warp", 1, -5_000, clamp_to_neighbors=True, record_undo=False
+                )
+                assert clamped.time_map[1].target_frame == 1
+
+                # Drag interior anchor by +80,000 frames (+100.0 px)
+                delta_frames = 80_000
+                expected_shift_px = float(delta_frames) / fpp  # 100.0 px
+                widget.controller.move_warp_anchor(
+                    "clip-warp", 1, half + delta_frames, clamp_to_neighbors=True, record_undo=False
+                )
+                assert widget.commit_edit_transaction() is True
+                widget.controller.set_selected_warp_anchor(None)
+                rgba_warped = widget.render_offscreen_rgba(width=640, height=220)
+
+                # Locate Red->Blue color transition X coordinate in baseline vs warped frame
+                def _red_to_blue_x(rgba: NDArray[np.uint8]) -> float:
+                    cy = round(lane.y + 0.5 * lane.height)
+                    band = rgba[cy - 6 : cy + 6, header_w + 10 : 600, :3].astype(np.float64)
+                    col_r = np.median(band[:, :, 0], axis=0)
+                    col_b = np.median(band[:, :, 2], axis=0)
+                    blue_cols = np.flatnonzero((col_b - col_r) > 60.0)
+                    assert blue_cols.size > 0
+                    return float(header_w + 10 + int(blue_cols[0]))
+
+                x_trans_base = _red_to_blue_x(rgba_base)
+                x_trans_warped = _red_to_blue_x(rgba_warped)
+                assert abs(x_trans_base - vp.frame_to_x(float(half))) <= 4.0
+                assert abs((x_trans_warped - x_trans_base) - expected_shift_px) <= 4.0
+
+                # Diamond amber pin rendered inside canvas at x = 472 with ZERO header bleed!
+                pin_x = round(vp.frame_to_x(float(half + delta_frames)))
+                marker_y = round(lane.y + min(14.0, lane.height * 0.25))
+                pin_patch = rgba_warped[marker_y - 6 : marker_y + 7, pin_x - 6 : pin_x + 7, :3]
+                amber_px = int(
+                    np.sum(
+                        (pin_patch[:, :, 0] > 180)
+                        & (pin_patch[:, :, 1] > 110)
+                        & (pin_patch[:, :, 2] < 95)
+                    )
+                )
+                assert amber_px >= 12, f"Expected amber diamond warp pin at ({pin_x},{marker_y})"
+                # Anchor 0 sits on x == lane.x == 132; left header [0:132) MUST be 100% untouched!
+                np.testing.assert_array_equal(
+                    rgba_warped[:, :header_w, :], rgba_base[:, :header_w, :]
+                )
+
+                # Undo restores exact baseline pixel parity; Redo restores exact warped parity
+                assert widget.undo() is True
+                rgba_undone = widget.render_offscreen_rgba(width=640, height=220)
+                np.testing.assert_array_equal(rgba_undone, rgba_base)
+
+                assert widget.redo() is True
+                rgba_redone = widget.render_offscreen_rgba(width=640, height=220)
+                np.testing.assert_array_equal(rgba_redone, rgba_warped)
+            finally:
+                widget.dispose()
+
+    def test_adversarial_wgpu_corrupt_msmp_closed_mipmap_extreme_zoom_and_tiny_viewport(
+        self,
+        tmp_path: Path,
+        offscreen_renderer: OffscreenTimelineRenderer,
+    ) -> None:
+        frames = SR * 4
+        audio = _triband_stereo(frames, amp_per_band=0.25)
+        msmp_path = tmp_path / "adv.msmp"
+        digest = _sha("adversarial-wgpu")
+        BesselRgbMipmapBuilder().build_to_file(
+            audio,
+            msmp_path,
+            source_digest=digest,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=SR,
+        )
+
+        # 1. Corrupt .msmp rejected strictly before binding
+        corrupt_msmp = tmp_path / "corrupt_bound.msmp"
+        raw = bytearray(msmp_path.read_bytes())
+        raw[-16] ^= 0xFF
+        corrupt_msmp.write_bytes(bytes(raw))
+        with pytest.raises(CacheIntegrityError):
+            MemoryMappedMipmap.open(corrupt_msmp, verify_payload=True)
+
+        # 2. Extreme zoom (1.0 fpp past 2^24 frames, 262,144 fpp), tiny viewports, HiDPI, closed mm
+        far_offset = 17_000_000  # > 2^24 float32 precision boundary
+        track = SourceTrackRef(
+            track_id="trk-adv",
+            audio_sha256=digest,
+            original_filename="adv.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+        )
+        clip = StemClip(
+            clip_id="clip-adv",
+            track_id="trk-adv",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=frames,
+            timeline_offset_frames=far_offset,
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-adv",
+            title="Adversarial Viewports",
+            sample_rate_hz=SR,
+            tracks=(track,),
+            clips=(clip,),
+        )
+        vp_zoom_in = TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=float(far_offset + 5_000),
+            frames_per_pixel=1.0,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            max_timeline_frames=far_offset + frames + SR * 10,
+        )
+        state = TimelineState(manifest=manifest, viewport=vp_zoom_in)
+        mm = MemoryMappedMipmap.open(msmp_path, verify_payload=True)
+        try:
+            vp_snap = state.viewport
+            rgba_1px = offscreen_renderer.render_rgba(
+                state, {("trk-adv", StemKind.FULL_MIX): mm}, width=640, height=220
+            )
+            assert rgba_1px.shape == (220, 640, 4)
+            assert np.any(rgba_1px[:, 140:, :3] > 80)
+
+            # Extreme zoom-out (262,144 fpp)
+            state.viewport = replace(vp_zoom_in, start_frame=0.0, frames_per_pixel=262_144.0)
+            rgba_out = offscreen_renderer.render_rgba(
+                state, {("trk-adv", StemKind.FULL_MIX): mm}, width=640, height=220
+            )
+            assert rgba_out.shape == (220, 640, 4)
+
+            # Tiny viewports (down to 1x1 physical) + HiDPI 2.0x must not mutate state
+            vp_before_tiny = state.viewport
+            for w, h, dpr in (
+                (1, 1, 1.0),
+                (32, 24, 1.0),
+                (80, 200, 1.0),
+                (640, 30, 1.0),
+                (320, 180, 2.0),
+            ):
+                out = offscreen_renderer.render_rgba(
+                    state,
+                    {("trk-adv", StemKind.FULL_MIX): mm},
+                    width=w,
+                    height=h,
+                    pixel_ratio=dpr,
+                )
+                assert out.shape == (round(h * dpr), round(w * dpr), 4)
+            assert state.viewport == vp_before_tiny
+            assert vp_snap != vp_before_tiny
+        finally:
+            mm.close()
+
+        # Closed mipmap still bound in lookup renders cleanly without crashing
+        assert mm.is_closed is True
+        rgba_closed = offscreen_renderer.render_rgba(
+            state, {("trk-adv", StemKind.FULL_MIX): mm}, width=320, height=180
+        )
+        assert rgba_closed.shape == (180, 320, 4)
+
+
+# ===========================================================================
+# Part C: PySide6 Dockable Main Window & `pixi run app` Closed-Loop E2E
+# ===========================================================================
+
+
+class TestPySide6MainWindowAndAppClosedLoopE2E:
+    def test_virtualized_5000_track_sqlite_store_filtering_and_dnd_handoff(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        adapter, device = wgpu_device
+        provider = _TmpDirectoryProvider(tmp_path / "app_dirs")
+        db_path = tmp_path / "library_5050.sqlite3"
+        keys = [f"{(i % 12) + 1}{'A' if i % 2 == 0 else 'B'}" for i in range(24)]
+        bpms: tuple[float | None, ...] = (64.0, 87.0, 124.0, 128.0, 132.0, 174.0, 256.0, None)
+
+        # Populate a REAL SQLite TrackAnalysisStore with 5,050 tracks inside one transaction
+        total_tracks = 5_050
+        with TrackAnalysisStore(db_path=db_path) as store:
+            with store.transaction():
+                for idx in range(total_tracks):
+                    bpm = bpms[idx % len(bpms)]
+                    ckey = keys[idx % len(keys)] if idx % 20 != 0 else None
+                    # Use lightweight beat_grid (no 1000-beat arrays) for fast realistic DB sizing
+                    grid = (
+                        BeatGrid(
+                            sample_rate_hz=SR,
+                            total_frames=SR * 180,
+                            nominal_bpm=bpm,
+                            beats=(),
+                            range_preset=BpmRangePreset.BPM_70_140,
+                        )
+                        if bpm is not None
+                        else None
+                    )
+                    track = SourceTrackRef(
+                        track_id=f"lib-{idx:05d}",
+                        audio_sha256=_sha(f"sqlite-5050-{idx:05d}"),
+                        original_filename=f"Club_Track_{idx:05d}.flac",
+                        duration_frames=SR * 180,
+                        sample_rate_hz=SR,
+                        channels=2,
+                        integrated_lufs=-14.0,
+                        loudness_range_lu=5.0,
+                        beat_grid=grid,
+                        key_analysis=_make_key(ckey) if ckey is not None else None,
+                    )
+                    store.upsert_track(track)
+            assert store.count_tracks() == total_tracks
+
+            ref_track = _make_track(
+                "trk-ref", "Ref_Inst_128.flac", bpm=128.0, camelot="8A", with_phrases=True
+            )
+            manifest = MashupProjectManifest(
+                project_id="proj-5050",
+                title="5K Virtualized Library",
+                sample_rate_hz=SR,
+                master_bpm=128.0,
+                master_key=CamelotKey.parse("8A"),
+                tracks=(ref_track,),
+                clips=(
+                    StemClip(
+                        "clip-ref", "trk-ref", StemKind.INSTRUMENTAL, ref_track.duration_frames
+                    ),
+                ),
+            )
+            win = MashupMainWindow(
+                manifest=manifest,
+                store=store,
+                directory_provider=provider,
+                no_audio=True,
+                device=device,
+                adapter=adapter,
+            )
+            try:
+                win.show()
+                qt_app.processEvents()
+
+                dock = win.library_dock
+                view = dock.table_view
+                assert isinstance(view, QtWidgets.QTableView)
+                assert not isinstance(view, QtWidgets.QTableWidget)
+                assert isinstance(dock.model, TrackLibraryTableModel)
+                assert isinstance(dock.proxy_model, TrackLibraryFilterProxyModel)
+                assert dock.model.rowCount() == total_tracks
+                assert dock.proxy_model.rowCount() == total_tracks
+                # Zero per-row widgets (true Qt Model/View virtualization)
+                for sample_row in (0, 1, 50, 2_500, total_tracks - 1):
+                    assert view.indexWidget(dock.proxy_model.index(sample_row, 0)) is None
+
+                # Instant text search (unique track ID) & enharmonic alias search ("G# minor" -> 1A)
+                t0 = time.perf_counter()
+                dock.search_edit.setText("04321")
+                qt_app.processEvents()
+                assert (time.perf_counter() - t0) < 0.5
+                assert dock.proxy_model.rowCount() == 1
+
+                t1 = time.perf_counter()
+                dock.search_edit.setText("G# minor")
+                qt_app.processEvents()
+                assert (time.perf_counter() - t1) < 0.5
+                assert dock.proxy_model.rowCount() > 100
+                dock.search_edit.setText("")
+                qt_app.processEvents()
+                assert dock.proxy_model.rowCount() == total_tracks
+
+                # BPM range + 0.5x/2x half-double-time filtering
+                dock.min_bpm_spin.setValue(124.0)
+                dock.max_bpm_spin.setValue(132.0)
+                qt_app.processEvents()
+                strict_bpm_rows = dock.proxy_model.rowCount()
+                assert 0 < strict_bpm_rows < total_tracks
+
+                dock.half_double_check.setChecked(True)
+                qt_app.processEvents()
+                hd_bpm_rows = dock.proxy_model.rowCount()
+                # 64 BPM (x2=128) and 256 BPM (/2=128) now included!
+                assert hd_bpm_rows > strict_bpm_rows
+
+                # Camelot harmonic compatibility filtering against master key 8A
+                dock.compatible_only_check.setChecked(True)
+                qt_app.processEvents()
+                compat_rows = dock.proxy_model.rowCount()
+                assert 0 < compat_rows < hd_bpm_rows
+                target_key = CamelotKey.parse("8A")
+                for r in range(min(40, compat_rows)):
+                    src_r = dock.proxy_model.mapToSource(dock.proxy_model.index(r, 0)).row()
+                    trk = dock.model.track_at(src_r)
+                    assert trk is not None
+                    assert trk.key_analysis is not None
+                    assert trk.key_analysis.camelot.is_harmonically_compatible(target_key)
+
+                # Real Qt Drag-and-Drop MIME handoff from library onto WaveformTimelineWidget
+                top_proxy_idx = dock.proxy_model.index(0, 0)
+                top_src_idx = dock.proxy_model.mapToSource(top_proxy_idx)
+                dragged_track = dock.model.track_at(top_src_idx.row())
+                assert dragged_track is not None
+                mime = dock.model.mimeData(
+                    [
+                        dock.model.index(top_src_idx.row(), c)
+                        for c in range(dock.model.columnCount())
+                    ]
+                )
+                assert mime.hasFormat(TRACK_MIME_TYPE)
+
+                drop_pt = QtCore.QPointF(260.0, 120.0)
+                enter_ev = QtGui.QDragEnterEvent(
+                    drop_pt,
+                    QtCore.Qt.DropAction.CopyAction,
+                    mime,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+                drop_ev = QtGui.QDropEvent(
+                    drop_pt,
+                    QtCore.Qt.DropAction.CopyAction,
+                    mime,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+                clips_before = len(win.manifest.clips)
+                QtWidgets.QApplication.sendEvent(win.timeline_widget, enter_ev)
+                assert enter_ev.isAccepted() is True
+                QtWidgets.QApplication.sendEvent(win.timeline_widget, drop_ev)
+                assert drop_ev.isAccepted() is True
+                qt_app.processEvents()
+
+                assert len(win.manifest.clips) == clips_before + 1
+                assert any(
+                    t.audio_sha256 == dragged_track.audio_sha256 for t in win.manifest.tracks
+                )
+            finally:
+                win.dispose()
+                win.close()
+                qt_app.processEvents()
+
+    def test_harmonic_match_badge_three_tiers_micro_tuning_and_atomic_split_transposition(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        adapter, device = wgpu_device
+        provider = _TmpDirectoryProvider(tmp_path / "app_dirs")
+
+        def _manifest_for_keys(
+            inst_key: str, vox_key: str, vox_tuning_hz: float
+        ) -> MashupProjectManifest:
+            t_inst = _make_track("t-inst", "inst.flac", camelot=inst_key)
+            t_vox = _make_track("t-vox", "vox.wav", camelot=vox_key, tuning_hz=vox_tuning_hz)
+            return MashupProjectManifest(
+                project_id="proj-harm",
+                title="Harmonic 3-Tier Test",
+                sample_rate_hz=SR,
+                master_bpm=128.0,
+                master_key=CamelotKey.parse(inst_key),
+                tracks=(t_inst, t_vox),
+                clips=(
+                    StemClip("c-drums", "t-inst", StemKind.DRUMS, t_inst.duration_frames),
+                    StemClip("c-bass", "t-inst", StemKind.BASS, t_inst.duration_frames),
+                    StemClip("c-other", "t-inst", StemKind.OTHER, t_inst.duration_frames),
+                    StemClip(
+                        "c-vox",
+                        "t-vox",
+                        StemKind.LEAD_VOCALS,
+                        t_vox.duration_frames,
+                        isolator=IsolatorSettings(
+                            high_pass_enabled=True, high_pass_hz=DEFAULT_VOCAL_HPF_HZ
+                        ),
+                    ),
+                ),
+            )
+
+        win = MashupMainWindow(
+            manifest=_manifest_for_keys("8A", "3A", 432.0),  # 3A -> 8A is -1 st (Optimal)
+            directory_provider=provider,
+            no_audio=True,
+            device=device,
+            adapter=adapter,
+        )
+        try:
+            win.show()
+            badge = win.harmonic_badge
+
+            # Tier 1: Optimal (0..+-2 st): 3A -> 8A (-1 st) + 432 Hz micro-tuning (+31.77c)
+            win.timeline_widget.controller.set_selected_clip("c-vox")
+            win.timeline_widget.clip_selected.emit("c-vox")
+            qt_app.processEvents()
+            state_opt = badge.badge_state
+            assert state_opt is not None
+            assert state_opt.badge_level == "optimal"
+            assert state_opt.exact_tier is VocalShiftTier.OPTIMAL
+            assert state_opt.exact_shift == -1
+            assert state_opt.micro_tuning_compensation_cents == pytest.approx(31.7667, abs=0.02)
+            badge.apply_exact_button.click()
+            qt_app.processEvents()
+            c_vox_opt = win.timeline_widget.state.clip_by_id("c-vox")
+            assert c_vox_opt is not None
+            assert c_vox_opt.pitch_shift.semitone_interval == -1
+            assert c_vox_opt.pitch_shift.micro_tuning_cents == pytest.approx(31.7667, abs=0.02)
+            assert c_vox_opt.pitch_shift.net_semitones == pytest.approx(
+                net_semitone_shift(-1, 432.0, 440.0), abs=1e-4
+            )
+            assert badge.formant_check.isEnabled() is True
+
+            # Tier 2: Caution (+-3 st): 11A -> 8A (+3 st) -> mandatory formant lock enforced!
+            win.timeline_widget.set_manifest(
+                _manifest_for_keys("8A", "11A", 432.0), reset_undo=True
+            )
+            win.timeline_widget.controller.set_selected_clip("c-vox")
+            win.timeline_widget.clip_selected.emit("c-vox")
+            qt_app.processEvents()
+            state_caut = badge.badge_state
+            assert state_caut is not None
+            assert state_caut.badge_level == "caution"
+            assert state_caut.exact_tier is VocalShiftTier.CAUTION
+            assert state_caut.exact_shift == 3
+            badge.apply_exact_button.click()
+            qt_app.processEvents()
+            c_vox_caut = win.timeline_widget.state.clip_by_id("c-vox")
+            assert c_vox_caut is not None
+            assert c_vox_caut.pitch_shift.semitone_interval == 3
+            assert c_vox_caut.pitch_shift.formant_preserve is True
+            assert badge.formant_check.isChecked() is True
+            assert badge.formant_check.isEnabled() is False
+            assert not badge.formant_lock_badge.isHidden()
+
+            # Tier 3: Split-Transposition (+-4..+-6 st): 2A -> 8A (+-6 st) -> atomic undoable split
+            m_split = _manifest_for_keys("8A", "2A", 432.0)
+            win.timeline_widget.set_manifest(m_split, reset_undo=True)
+            win.timeline_widget.controller.set_selected_clip("c-vox")
+            win.timeline_widget.clip_selected.emit("c-vox")
+            qt_app.processEvents()
+            state_split = badge.badge_state
+            assert state_split is not None
+            assert state_split.badge_level == "split"
+            assert state_split.exact_tier is VocalShiftTier.SPLIT_TRANSPOSITION
+            assert badge.apply_split_button.isEnabled() is True
+
+            undo_before = win.timeline_widget.controller.undo_stack.undo_count
+            badge.apply_split_button.click()
+            qt_app.processEvents()
+            assert win.timeline_widget.controller.undo_stack.undo_count == undo_before + 1
+
+            after_split = win.manifest
+            by_id = {c.clip_id: c for c in after_split.clips}
+            # Vocal protected within Optimal (+-2 st) + formant lock + micro-tuning preserved
+            assert abs(by_id["c-vox"].pitch_shift.semitone_interval) <= 2
+            assert by_id["c-vox"].pitch_shift.formant_preserve is True
+            assert by_id["c-vox"].pitch_shift.micro_tuning_cents == pytest.approx(31.7667, abs=0.02)
+            # Unpitched DRUMS stay 0 st; pitched BASS & OTHER shift together onto exact shared slot
+            assert by_id["c-drums"].pitch_shift.semitone_interval == 0
+            inst_st = by_id["c-bass"].pitch_shift.semitone_interval
+            assert abs(inst_st) == 4
+            assert by_id["c-other"].pitch_shift.semitone_interval == inst_st
+            vox_landed = CamelotKey.parse("2A").transpose(
+                by_id["c-vox"].pitch_shift.semitone_interval
+            )
+            inst_landed = CamelotKey.parse("8A").transpose(inst_st)
+            assert vox_landed.number == inst_landed.number
+            assert after_split.master_key == inst_landed
+
+            # Single atomic Undo restores exact pre-split manifest; Redo re-applies cleanly
+            assert win.timeline_widget.undo() is True
+            qt_app.processEvents()
+            assert win.manifest == m_split
+            assert win.timeline_widget.redo() is True
+            qt_app.processEvents()
+            assert win.manifest == after_split
+        finally:
+            win.dispose()
+            win.close()
+            qt_app.processEvents()
+
+    def test_model_manager_dialog_uvr_credit_sha256_tamper_and_track_b_exclusions(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        adapter, device = wgpu_device
+        provider = _TmpDirectoryProvider(tmp_path / "app_dirs")
+        models_dir = tmp_path / "models"
+        weights_bytes = b"real-track-b-onnx-checkpoint-payload-for-sha256-check"
+        weights_sha = hashlib.sha256(weights_bytes).hexdigest()
+
+        custom_entry = ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="e2e-track-b-mdx",
+                filename="e2e_track_b_mdx.onnx",
+                sha256=weights_sha,
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+                attribution=UVR_MANDATORY_CREDIT,
+            ),
+            display_name="E2E Track-B MDX Vocal",
+            family="uvr_mdx",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            compliance_note="MIT + Mandatory UVR credit.",
+            approx_size_mb=1.0,
+        )
+        mgr = ModelManager(models_dir=models_dir)
+        mgr.register_model(custom_entry)
+
+        # Verify ModelManager & contracts strictly block non-commercial checkpoints under Track B
+        htdemucs_ref = ModelCheckpointRef(
+            model_id="htdemucs_ft",
+            filename="htdemucs_ft.onnx",
+            sha256=weights_sha,
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        with pytest.raises(LicenseComplianceError):
+            htdemucs_ref.assert_track_b_allowed()
+        with pytest.raises(LicenseComplianceError):
+            mgr.register_model(
+                ModelCatalogEntry(
+                    checkpoint=htdemucs_ref,
+                    display_name="Blocked HTDemucs",
+                    family="htdemucs",
+                    task=ModelTask.MULTI_STEM_4,
+                )
+            )
+        with pytest.raises(LicenseComplianceError):
+            mgr.register_model(
+                ModelCatalogEntry(
+                    checkpoint=ModelCheckpointRef(
+                        model_id="becruily_roformer_nc",
+                        filename="becruily.ckpt",
+                        sha256=weights_sha,
+                        code_license="MIT",
+                        weights_tier=ModelLicenseTier.NON_COMMERCIAL_EXCLUDED,
+                    ),
+                    display_name="Blocked CC-BY-NC",
+                    family="becruily",
+                    task=ModelTask.VOCAL_SEPARATION,
+                )
+            )
+
+        src_file = tmp_path / "good_model.onnx"
+        src_file.write_bytes(weights_bytes)
+
+        win = MashupMainWindow(
+            model_manager=mgr,
+            directory_provider=provider,
+            no_audio=True,
+            device=device,
+            adapter=adapter,
+        )
+        dlg = win.create_model_manager_dialog(file_picker=lambda _e: src_file)
+        try:
+            dlg.show()
+            qt_app.processEvents()
+
+            # 1. Prominent visible UVR mandatory attribution in banner AND notices
+            assert UVR_MANDATORY_CREDIT in dlg.uvr_banner_label.text()
+            assert UVR_MANDATORY_CREDIT in dlg.notices_text.toPlainText()
+
+            # 2. Excluded Non-Commercial Audit strictly lists all blocked model families
+            exc_families = {
+                entry.family.lower()
+                for r in range(dlg.excluded_model.rowCount())
+                if (entry := dlg.excluded_model.entry_at(r)) is not None
+            }
+            assert {"htdemucs", "madmom", "becruily", "sucial", "deformer"} <= exc_families
+            # None of those blocked families may appear in the installable Track-B catalog
+            cat_ids = {
+                entry.model_id.lower()
+                for r in range(dlg.catalog_model.rowCount())
+                if (entry := dlg.catalog_model.entry_at(r)) is not None
+            }
+            for blocked in ("htdemucs", "madmom", "becruily", "sucial", "deformer"):
+                assert not any(blocked in mid for mid in cat_ids)
+
+            # 3. Install valid checkpoint -> SHA-256 VERIFIED_OK
+            row = dlg.catalog_model.row_for_model_id("e2e-track-b-mdx")
+            assert row is not None
+            dlg.catalog_view.selectRow(row)
+            assert dlg.install_selected_from_file() is True
+            assert (
+                dlg.catalog_model.data(
+                    dlg.catalog_model.index(row, 0), int(ModelCatalogRole.STATUS_KIND)
+                )
+                is ModelStatusKind.VERIFIED_OK
+            )
+            assert dlg.verify_selected_model() is True
+
+            # 4. Tamper on-disk bytes -> verify_selected_model() rejects, quarantines, CORRUPTED
+            installed_path = models_dir / custom_entry.filename
+            assert installed_path.is_file()
+            installed_path.write_bytes(b"tampered-corrupt-weights")
+            assert dlg.verify_selected_model() is False
+            assert not installed_path.exists()
+            assert (
+                dlg.catalog_model.data(
+                    dlg.catalog_model.index(row, 0), int(ModelCatalogRole.STATUS_KIND)
+                )
+                is ModelStatusKind.CORRUPTED
+            )
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            win.dispose()
+            win.close()
+            qt_app.processEvents()
+
+    def test_closed_loop_spawn_mipmap_ui_isolator_to_live_wgsl_pixels_hpf_mono_save_load_dispose(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        adapter, device = wgpu_device
+        provider = _TmpDirectoryProvider(tmp_path / "app_dirs")
+        frames = SR * 4
+
+        # 1. End-to-end WAV -> real spawn BackgroundMipmapWorker -> MemoryMappedMipmap
+        tri_audio = _triband_stereo(frames, amp_per_band=0.30)
+        wav_path = tmp_path / "triband_live.wav"
+        sf.write(wav_path, tri_audio, SR, subtype="FLOAT")
+        wav_sha = hashlib.sha256(wav_path.read_bytes()).hexdigest()
+
+        worker = BackgroundMipmapWorker(directory_provider=provider, max_workers=1)
+        job = worker.submit(
+            source_path=wav_path,
+            source_digest=wav_sha,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=SR,
+        )
+        res = job.result(timeout=30.0)
+        assert res.worker_pid != os.getpid()
+        mm_tri = res.open_memmap(verify_payload=True)
+
+        track_a = SourceTrackRef(
+            track_id="trk-live",
+            audio_sha256=wav_sha,
+            original_filename=wav_path.name,
+            duration_frames=frames,
+            sample_rate_hz=SR,
+            beat_grid=_make_beat_grid(frames, bpm=128.0),
+            key_analysis=_make_key("8A"),
+        )
+        track_b = _make_track("trk-comp", "companion_vox.wav", duration_frames=frames, camelot="8A")
+        clip_live = StemClip(
+            clip_id="clip-live",
+            track_id="trk-live",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=frames,
+        )
+        clip_comp = create_clip_for_track(
+            track_b, stem_kind=StemKind.LEAD_VOCALS, clip_id="clip-vox-auto"
+        )
+        # Auto-100 Hz HPF on vocal clips
+        assert clip_comp.isolator.high_pass_enabled is True
+        assert clip_comp.isolator.high_pass_hz == pytest.approx(DEFAULT_VOCAL_HPF_HZ)
+
+        manifest = MashupProjectManifest(
+            project_id="proj-closed-loop",
+            title="Closed Loop UI->WGSL Proof",
+            sample_rate_hz=SR,
+            master_bpm=128.0,
+            master_key=CamelotKey.parse("8A"),
+            tracks=(track_a, track_b),
+            clips=(clip_live, clip_comp),
+        )
+        mixer = MashupMixer(sample_rate_hz=SR)
+        mixer.add_clip(clip_live, tri_audio, auto_offline_render=False)
+
+        win = MashupMainWindow(
+            manifest=manifest,
+            mixer=mixer,
+            owns_mixer=True,
+            mipmap_worker=worker,
+            owns_mipmap_worker=True,
+            directory_provider=provider,
+            no_audio=True,
+            device=device,
+            adapter=adapter,
+        )
+        try:
+            win.register_owned_mipmap(mm_tri)
+            win.timeline_widget.bind_track_stem_mipmap("trk-live", StemKind.FULL_MIX, mm_tri)
+            win.timeline_widget.bind_track_stem_mipmap("trk-comp", StemKind.LEAD_VOCALS, mm_tri)
+            win.show()
+            qt_app.processEvents()
+            qt_app.processEvents()
+            win.timeline_widget.state.viewport = TimelineViewport(
+                sample_rate_hz=SR,
+                start_frame=0.0,
+                frames_per_pixel=400.0,
+                viewport_width_px=640.0,
+                viewport_height_px=300.0,
+                timeline_left_px=132.0,
+            )
+            win.timeline_widget.controller.set_selected_clip("clip-live")
+            win.timeline_widget.clip_selected.emit("clip-live")
+            qt_app.processEvents()
+
+            lane0 = win.timeline_widget.state.compute_layout().lanes[0]
+            lane1 = win.timeline_widget.state.compute_layout().lanes[1]
+
+            # Prime live QRenderWidget engine and assert fast-path bucket_upload_count invariant
+            win.timeline_widget._draw_frame()
+            uploads_baseline = win.timeline_widget.gpu_engine.bucket_upload_count
+            assert uploads_baseline >= 1
+
+            # Baseline live rendered RGB inside clip-live
+            rgba_base = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            base_r, base_g, base_b = _lane_core_median_rgb(
+                rgba_base,
+                lane_x=lane0.x,
+                lane_y=lane0.y,
+                lane_w=lane0.width,
+                lane_h=lane0.height,
+            )
+            assert base_r > 180.0
+            assert base_g > 180.0
+            assert base_b > 180.0
+
+            # Auto-100 Hz HPF on clip-vox-auto (lane1) visibly attenuates Red vs un-HPF clip-live!
+            vox_r, vox_g, vox_b = _lane_core_median_rgb(
+                rgba_base,
+                lane_x=lane1.x,
+                lane_y=lane1.y,
+                lane_w=lane1.width,
+                lane_h=lane1.height,
+            )
+            assert vox_r < base_r - 40.0
+            assert vox_g > 170.0
+            assert vox_b > 170.0
+
+            td = win.transport_dock
+
+            # 2. Click LOW KILL in TransportIsolatorDock -> clip.isolator + live WGSL Red killed!
+            td.low_kill_button.click()
+            qt_app.processEvents()
+            c_lo = win.timeline_widget.state.clip_by_id("clip-live")
+            assert c_lo is not None
+            assert c_lo.isolator.low_kill is True
+            win.timeline_widget._draw_frame()
+            assert win.timeline_widget.gpu_engine.bucket_upload_count == uploads_baseline
+            rgba_lo = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            lo_r, lo_g, lo_b = _lane_core_median_rgb(
+                rgba_lo, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            assert lo_r < 25.0
+            assert lo_g > 170.0
+            assert lo_b > 170.0
+            td.low_kill_button.click()
+            qt_app.processEvents()
+
+            # 3. Click MID KILL -> Green killed while Red & Blue preserved
+            td.mid_kill_button.click()
+            qt_app.processEvents()
+            c_mi = win.timeline_widget.state.clip_by_id("clip-live")
+            assert c_mi is not None
+            assert c_mi.isolator.mid_kill is True
+            win.timeline_widget._draw_frame()
+            assert win.timeline_widget.gpu_engine.bucket_upload_count == uploads_baseline
+            rgba_mi = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            mi_r, mi_g, mi_b = _lane_core_median_rgb(
+                rgba_mi, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            assert mi_g < 25.0
+            assert mi_r > 170.0
+            assert mi_b > 170.0
+            td.mid_kill_button.click()
+            qt_app.processEvents()
+
+            # 4. Click HIGH KILL -> Blue killed while Red & Green preserved
+            td.high_kill_button.click()
+            qt_app.processEvents()
+            c_hi = win.timeline_widget.state.clip_by_id("clip-live")
+            assert c_hi is not None
+            assert c_hi.isolator.high_kill is True
+            win.timeline_widget._draw_frame()
+            assert win.timeline_widget.gpu_engine.bucket_upload_count == uploads_baseline
+            rgba_hi = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            hi_r, hi_g, hi_b = _lane_core_median_rgb(
+                rgba_hi, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            assert hi_b < 25.0
+            assert hi_r > 170.0
+            assert hi_g > 170.0
+            td.high_kill_button.click()
+            qt_app.processEvents()
+
+            # Unkilling restores exact baseline RGB pixels
+            rgba_restored = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            np.testing.assert_array_equal(rgba_restored, rgba_base)
+
+            # 5. Vocal Pocket Carve (-12 dB) dims Green; 100 Hz HPF toggle dims Red; Mute/Solo dim
+            td.pocket_carve_slider.setValue(-120)  # -12.0 dB
+            qt_app.processEvents()
+            rgba_carve = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            cv_r, cv_g, cv_b = _lane_core_median_rgb(
+                rgba_carve, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            assert cv_g < base_g - 110.0
+            assert cv_r > 170.0
+            assert cv_b > 170.0
+            td.pocket_carve_slider.setValue(0)
+            qt_app.processEvents()
+
+            td.hpf_checkbox.setChecked(True)
+            qt_app.processEvents()
+            rgba_hpf = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            hp_r, hp_g, hp_b = _lane_core_median_rgb(
+                rgba_hpf, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            assert hp_r < base_r - 40.0
+            assert hp_g > 170.0
+            assert hp_b > 170.0
+            td.hpf_checkbox.setChecked(False)
+            qt_app.processEvents()
+
+            td.mute_button.click()
+            qt_app.processEvents()
+            rgba_mute = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            mu_r, mu_g, mu_b = _lane_core_median_rgb(
+                rgba_mute, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            assert 45.0 < mu_r < 110.0
+            assert 45.0 < mu_g < 110.0
+            assert 45.0 < mu_b < 115.0
+            td.mute_button.click()
+            qt_app.processEvents()
+
+            # Solo clip-live -> clip-live stays bright, non-solo clip-vox-auto dims to ghost
+            td.solo_button.click()
+            qt_app.processEvents()
+            rgba_solo = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+            s0_r, _, _ = _lane_core_median_rgb(
+                rgba_solo, lane_x=lane0.x, lane_y=lane0.y, lane_w=lane0.width, lane_h=lane0.height
+            )
+            _, s1_g, _ = _lane_core_median_rgb(
+                rgba_solo, lane_x=lane1.x, lane_y=lane1.y, lane_w=lane1.width, lane_h=lane1.height
+            )
+            assert s0_r > 180.0
+            assert s1_g < 110.0
+            td.solo_button.click()
+            qt_app.processEvents()
+
+            # 6. Mono Club Check syncs to both manifest and real C++ MashupMixer
+            td.mono_check_button.click()
+            qt_app.processEvents()
+            assert win.manifest.mono_club_check is True
+            assert mixer.mono_club_check is True
+
+            # 7. .mashup JSON save/load roundtrip + 3 classes of corrupt rejection preserving state
+            proj_path = tmp_path / "closed_loop.mashup"
+            saved_manifest = win.manifest
+            assert win.save_project(proj_path) is True
+            rgba_before_corrupt = win.timeline_widget.render_offscreen_rgba(width=640, height=300)
+
+            # (i) Invalid UTF-8 binary file
+            corrupt_bin = tmp_path / "corrupt_binary.mashup"
+            corrupt_bin.write_bytes(b"\xff\xfe\xfd\x00\x80not-utf8")
+            assert win.open_project(corrupt_bin) is False
+            assert "failed to open" in win.statusBar().currentMessage().lower()
+            assert win.manifest == saved_manifest
+            np.testing.assert_array_equal(
+                win.timeline_widget.render_offscreen_rgba(width=640, height=300),
+                rgba_before_corrupt,
+            )
+
+            # (ii) Malformed JSON
+            corrupt_json = tmp_path / "corrupt_json.mashup"
+            corrupt_json.write_text("{broken: json", encoding="utf-8")
+            assert win.open_project(corrupt_json) is False
+            assert win.manifest == saved_manifest
+
+            # (iii) Valid JSON violating contract invariants (BPM > 400 & dangling track_id)
+            bad_contract = json.loads(proj_path.read_text(encoding="utf-8"))
+            bad_contract["master_bpm"] = 999.0
+            bad_contract["clips"][0]["track_id"] = "nonexistent-track-id"
+            corrupt_schema = tmp_path / "corrupt_schema.mashup"
+            corrupt_schema.write_text(json.dumps(bad_contract), encoding="utf-8")
+            assert win.open_project(corrupt_schema) is False
+            assert win.manifest == saved_manifest
+
+            # Clean roundtrip reload after new_project()
+            win.new_project(title="Temporary Empty")
+            assert len(win.manifest.clips) == 0
+            assert win.open_project(proj_path) is True
+            assert win.manifest == saved_manifest
+
+            # 8. Idempotent dispose() tears down every resource in safe order
+            win.start_playback()
+            assert bool(win.is_playing) is True
+            win.dispose()
+            win.dispose()
+            assert bool(win.is_disposed) is True
+            assert bool(win.is_playing) is False
+            assert win.timeline_widget.is_disposed is True
+            assert mm_tri.is_closed is True
+            assert mixer.is_closed is True
+            assert worker.pool.is_closed is True
+            assert win.track_store is not None
+            assert win.track_store.is_closed is True
+        finally:
+            win.dispose()
+            win.close()
+            qt_app.processEvents()
+
+    def test_cli_subprocess_headless_version_paths_demo_screenshot_and_corrupt_project(
+        self,
+        tmp_path: Path,
+        qt_app: QtWidgets.QApplication,
+    ) -> None:
+        del qt_app
+        pixi_bin = shutil.which("pixi")
+        assert pixi_bin is not None, "pixi binary must be on PATH for `pixi run app` verification"
+
+        # Strip ALL display & Qt env vars so the subprocess proves true headless self-bootstrap!
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"}
+        }
+
+        # 1. `pixi run app --version`
+        p_ver = subprocess.run(
+            [pixi_bin, "run", "app", "--version"],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert p_ver.returncode == 0, p_ver.stderr
+        assert "mashup-studio 0.1.0" in p_ver.stdout
+
+        # 2. `pixi run app --paths`
+        p_paths = subprocess.run(
+            [pixi_bin, "run", "app", "--paths"],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert p_paths.returncode == 0, p_paths.stderr
+        assert LicenseTrack.TRACK_B_PERMISSIVE.value in p_paths.stdout
+        assert "data_dir:" in p_paths.stdout
+        assert "cache_dir:" in p_paths.stdout
+        assert "config_dir:" in p_paths.stdout
+
+        # 3. `pixi run app --headless-check --no-audio --demo --screenshot <tmp.png>`
+        shot_png = tmp_path / "app_headless_demo.png"
+        p_demo = subprocess.run(
+            [
+                pixi_bin,
+                "run",
+                "app",
+                "--headless-check",
+                "--no-audio",
+                "--demo",
+                "--screenshot",
+                str(shot_png),
+            ],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert p_demo.returncode == 0, f"stdout={p_demo.stdout}\nstderr={p_demo.stderr}"
+        assert "Headless check passed:" in p_demo.stdout
+        assert "Screenshot captured:" in p_demo.stdout
+        assert shot_png.is_file()
+        assert shot_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Decode PNG to RGBA array and prove live chromatic RGB waveforms exist in central canvas
+        rgba = _qimage_to_rgba_array(shot_png)
+        assert rgba.shape == (900, 1440, 4)
+        # Central timeline area sits inside left dock (~355px), right dock (~315px), bottom (~195px)
+        center = rgba[130:640, 420:1080, :3]
+        red_dom = int(np.sum((center[:, :, 0] > 120) & (center[:, :, 0] > center[:, :, 2] + 40)))
+        green_dom = int(np.sum((center[:, :, 1] > 120) & (center[:, :, 1] > center[:, :, 0] + 30)))
+        blue_dom = int(np.sum((center[:, :, 2] > 120) & (center[:, :, 2] > center[:, :, 0] + 40)))
+        assert red_dom > 200, f"Expected chromatic Red waveform pixels in demo PNG, got {red_dom}"
+        assert green_dom > 200, (
+            f"Expected chromatic Green waveform pixels in demo PNG, got {green_dom}"
+        )
+        assert blue_dom > 200, (
+            f"Expected chromatic Blue waveform pixels in demo PNG, got {blue_dom}"
+        )
+
+        # 4. Adversarial CLI test: corrupt binary .mashup exits 2 cleanly with zero traceback
+        corrupt_proj = tmp_path / "bad_binary.mashup"
+        corrupt_proj.write_bytes(b"\xff\xfe\xfd\x80")
+        p_bad = subprocess.run(
+            [
+                pixi_bin,
+                "run",
+                "app",
+                "--headless-check",
+                "--no-audio",
+                "--project",
+                str(corrupt_proj),
+            ],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert p_bad.returncode == 2
+        assert "invalid .mashup project manifest" in p_bad.stderr.lower()
+        assert "traceback" not in p_bad.stderr.lower()
+
+
+# ===========================================================================
+# Part D: Licensing Track-B Lockfile/AST Audit & Protocol Conformance
+# ===========================================================================
+
+
+class TestTrackBLicenseAndContractsComplianceAudit:
+    def test_track_b_lockfile_toml_all_source_ast_imports_and_protocol_conformance(self) -> None:
+        banned_packages = (
+            set(EXCLUDED_COPYLEFT_PACKAGES)
+            | set(EXCLUDED_NONCOMMERCIAL_MODELS)
+            | {"pyqt5", "pyqt6", "pyqt", "x264", "x265", "libx264", "libx265"}
+        )
+
+        # 1. Audit pixi.toml via tomllib
+        toml_data = tomllib.loads((REPO_ROOT / "pixi.toml").read_text(encoding="utf-8"))
+        declared_deps = {
+            name.lower().replace("_", "-")
+            for section in ("dependencies", "pypi-dependencies")
+            for name in toml_data.get(section, {})
+        }
+        for banned in banned_packages:
+            assert banned not in declared_deps, f"Banned Track-B dependency in pixi.toml: {banned}"
+        ffmpeg_spec = toml_data["dependencies"]["ffmpeg"]
+        assert isinstance(ffmpeg_spec, dict)
+        assert str(ffmpeg_spec.get("build", "")).startswith("lgpl_")
+
+        # 2. Audit pixi.lock for zero copyleft/PyQt/non-commercial packages & LGPL-only ffmpeg
+        lock_text = (REPO_ROOT / "pixi.lock").read_text(encoding="utf-8")
+        conda_urls = re.findall(r"conda:\s*(\S+)", lock_text)
+        pypi_urls = re.findall(r"pypi:\s*(\S+)", lock_text)
+        all_pkg_names: list[str] = []
+        ffmpeg_files: list[str] = []
+        for url in (*conda_urls, *pypi_urls):
+            fname = url.rsplit("/", 1)[-1].lower()
+            pkg_stem = re.split(r"[-_][0-9]", fname, maxsplit=1)[0].replace("_", "-")
+            all_pkg_names.append(pkg_stem)
+            if pkg_stem == "ffmpeg":
+                ffmpeg_files.append(fname)
+
+        assert len(all_pkg_names) > 20
+        for pkg in all_pkg_names:
+            for banned in banned_packages:
+                assert pkg != banned, f"Banned Track-B package in pixi.lock: {pkg}"
+                assert not pkg.startswith(f"{banned}-"), (
+                    f"Banned Track-B package in pixi.lock: {pkg}"
+                )
+        assert len(ffmpeg_files) >= 2
+        for ff in ffmpeg_files:
+            assert "lgpl_" in ff, f"FFmpeg build in pixi.lock is not LGPL: {ff}"
+            assert "gpl_" not in ff.replace("lgpl_", ""), f"GPL FFmpeg build found: {ff}"
+
+        # 3. AST-audit imports across EVERY src/mashup_studio/*.py module
+        src_files = sorted((REPO_ROOT / "src" / "mashup_studio").glob("*.py"))
+        assert len(src_files) >= 15
+        for py_file in src_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            imported_roots: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported_roots.add(alias.name.split(".")[0].lower())
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported_roots.add(node.module.split(".")[0].lower())
+            violations = imported_roots & banned_packages
+            assert not violations, f"Banned Track-B import(s) in {py_file.name}: {violations}"
+
+        # 4. Runtime Protocol conformance across Phase 5 concrete implementations
+        assert isinstance(BesselRgbMipmapBuilder(), MipmapBuilder)
+        assert isinstance(AtomicProjectManifestStore(), ProjectManifestStore)
+        assert isinstance(PlatformDirectoryProvider(), DirectoryProvider)

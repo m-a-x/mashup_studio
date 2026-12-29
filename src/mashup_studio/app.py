@@ -157,7 +157,7 @@ def launch_gui(
     exec_loop: bool = True,
 ) -> int:
     """Launch the PySide6 + WebGPU :class:`MashupMainWindow` cleanly (lazy Qt import)."""
-    if (headless_check or screenshot_path is not None) and not has_interactive_display():
+    if headless_check or (screenshot_path is not None and not has_interactive_display()):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
     from PySide6 import QtWidgets
@@ -233,11 +233,6 @@ def launch_gui(
             app.processEvents()
             app.processEvents()
 
-            if screenshot_path is not None:
-                capture_window_screenshot(window, screenshot_path)
-                sys.stdout.write(f"Screenshot captured: {screenshot_path}\n")
-                return 0
-
             if headless_check:
                 rgba = window.timeline_widget.render_offscreen_rgba(width=640, height=320)
                 if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.size == 0:
@@ -247,6 +242,13 @@ def launch_gui(
                     f"Headless check passed: window={window.width()}x{window.height()}, "
                     f"timeline_rgba={rgba.shape[1]}x{rgba.shape[0]}\n"
                 )
+
+            if screenshot_path is not None:
+                capture_window_screenshot(window, screenshot_path)
+                sys.stdout.write(f"Screenshot captured: {screenshot_path}\n")
+                return 0
+
+            if headless_check:
                 return 0
 
             if not exec_loop:
