@@ -1,16 +1,30 @@
-"""Application entry-point stub for `pixi run app`."""
+"""Application entry point for `pixi run app` (`python -m mashup_studio`).
+
+Keeps top-level imports strictly pure-Python (stdlib + ``platformdirs`` + ``contracts``)
+so modules importing :class:`PlatformDirectoryProvider` (including ``storage.py``,
+``model_manager.py``, and ``mipmap.py`` ``spawn`` worker subprocesses) never load
+``PySide6`` or ``wgpu`` until a GUI or headless-check session is explicitly launched.
+"""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from platformdirs import PlatformDirs
 
 from mashup_studio import __version__
-from mashup_studio.contracts import AppDirectoryLayout, LicenseTrack
+from mashup_studio.contracts import (
+    AppDirectoryLayout,
+    LicenseTrack,
+    ManifestSerializationError,
+    MashupStudioError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -40,33 +54,278 @@ class PlatformDirectoryProvider:
         )
 
 
+def has_interactive_display() -> bool:
+    """Return True if an interactive desktop display server is available for Qt GUI."""
+    qpa = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if qpa in {"offscreen", "minimal"}:
+        return False
+    if sys.platform in {"win32", "darwin"}:
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Create the CLI argument parser for the Mashup Studio stub."""
+    """Create the CLI argument parser for Mashup Studio."""
     parser = argparse.ArgumentParser(
         prog="mashup-studio",
-        description="Mashup Studio application entry point (Phase 0 contract stub).",
+        description=(
+            "Mashup Studio: non-destructive, phrase-aligned Python DJ mashup studio "
+            "(Licensing Track B)."
+        ),
     )
     parser.add_argument(
         "--version",
         action="version",
         version=f"mashup-studio {__version__}",
     )
+    parser.add_argument(
+        "--paths",
+        action="store_true",
+        help="Print resolved portable data/cache/config directories and exit.",
+    )
+    parser.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Path to a non-destructive .mashup project manifest to open on launch.",
+    )
+    parser.add_argument(
+        "--no-audio",
+        action="store_true",
+        help="Disable PortAudio device probing and hardware output (safe for headless CI).",
+    )
+    parser.add_argument(
+        "--headless-check",
+        action="store_true",
+        help="Launch the PySide6 + WebGPU main window headlessly, verify a rendered frame, "
+        "dispose cleanly, and exit 0.",
+    )
+    parser.add_argument(
+        "--screenshot",
+        type=Path,
+        default=None,
+        metavar="PNG_PATH",
+        help="Render the assembled Mashup Studio window (compositing live WebGPU waveforms) "
+        "to a PNG image and exit 0.",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Populate the workspace with a Track-B multi-stem DJ mashup demo showcase.",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=1440,
+        help="Initial window width in logical pixels (default: 1440).",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=900,
+        help="Initial window height in logical pixels (default: 900).",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Force launching the interactive PySide6 desktop event loop.",
+    )
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the Mashup Studio application stub and report portable paths."""
-    parser = build_parser()
-    parser.parse_args(list(argv) if argv is not None else None)
-    layout = PlatformDirectoryProvider().resolve()
+def _write_paths_banner(layout: AppDirectoryLayout, *, status_line: str) -> None:
     sys.stdout.write(
         f"Mashup Studio v{__version__} ({LicenseTrack.TRACK_B_PERMISSIVE.value})\n"
         f"  data_dir:   {layout.data_dir}\n"
         f"  cache_dir:  {layout.cache_dir}\n"
         f"  config_dir: {layout.config_dir}\n"
-        "Status: Phase 0 contract stub ready (GUI shell scheduled for Phase 5).\n"
+        f"Status: {status_line}\n"
     )
-    return 0
 
 
-__all__ = ["APP_NAME", "PlatformDirectoryProvider", "build_parser", "main"]
+def launch_gui(
+    *,
+    project_path: Path | None = None,
+    no_audio: bool = False,
+    headless_check: bool = False,
+    screenshot_path: Path | None = None,
+    demo: bool = False,
+    width: int = 1440,
+    height: int = 900,
+    directory_provider: PlatformDirectoryProvider | None = None,
+    exec_loop: bool = True,
+) -> int:
+    """Launch the PySide6 + WebGPU :class:`MashupMainWindow` cleanly (lazy Qt import)."""
+    if (headless_check or screenshot_path is not None) and not has_interactive_display():
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6 import QtWidgets
+
+    from mashup_studio.gui_main import (
+        AtomicProjectManifestStore,
+        MashupMainWindow,
+        capture_window_screenshot,
+        create_demo_showcase_workspace,
+    )
+    from mashup_studio.timeline_state import LaneDisplayMode
+
+    loaded_manifest = None
+    if project_path is not None:
+        if not project_path.is_file():
+            sys.stderr.write(f"Error: Project manifest not found: {project_path}\n")
+            return 2
+        try:
+            loaded_manifest = AtomicProjectManifestStore().load(project_path)
+        except ManifestSerializationError as err:
+            sys.stderr.write(f"Error: Invalid .mashup project manifest: {err}\n")
+            return 2
+
+    existing_app = QtWidgets.QApplication.instance()
+    app = (
+        existing_app
+        if isinstance(existing_app, QtWidgets.QApplication)
+        else QtWidgets.QApplication([APP_NAME])
+    )
+    app.setApplicationName("Mashup Studio")
+    app.setApplicationVersion(__version__)
+
+    provider = PlatformDirectoryProvider() if directory_provider is None else directory_provider
+    # Explicit --project always takes precedence over --demo / --screenshot default demo
+    use_demo = (project_path is None) and (demo or screenshot_path is not None)
+
+    window: MashupMainWindow | None = None
+    with contextlib.ExitStack() as stack:
+        demo_bundle = None
+        if use_demo:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mashup_demo_")))
+            demo_bundle = create_demo_showcase_workspace(tmp_dir / "mipmaps")
+
+        try:
+            initial_manifest = (
+                loaded_manifest
+                if loaded_manifest is not None
+                else (demo_bundle[0] if demo_bundle is not None else None)
+            )
+            window = MashupMainWindow(
+                manifest=initial_manifest,
+                directory_provider=provider,
+                project_path=project_path,
+                no_audio=no_audio or headless_check or (screenshot_path is not None),
+            )
+            window.resize(max(800, int(width)), max(560, int(height)))
+
+            if demo_bundle is not None:
+                _demo_manifest, demo_records, demo_mipmaps = demo_bundle
+                window.library_dock.set_records(demo_records)
+                for (tid, stem_kind), mm in demo_mipmaps.items():
+                    window.register_owned_mipmap(mm)
+                    window.timeline_widget.bind_track_stem_mipmap(tid, stem_kind, mm)
+                window.timeline_widget.set_track_lane_mode(
+                    "track-inst", LaneDisplayMode.EXPANDED_STACKED, record_undo=False
+                )
+                window.timeline_widget.controller.set_selected_clip("clip-vox-lead")
+                window.timeline_widget.clip_selected.emit("clip-vox-lead")
+                window.set_playhead_frame(48_000 * 10)
+                window.timeline_widget.zoom_to_fit()
+
+            window.show()
+            app.processEvents()
+            app.processEvents()
+
+            if screenshot_path is not None:
+                capture_window_screenshot(window, screenshot_path)
+                sys.stdout.write(f"Screenshot captured: {screenshot_path}\n")
+                return 0
+
+            if headless_check:
+                rgba = window.timeline_widget.render_offscreen_rgba(width=640, height=320)
+                if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.size == 0:
+                    sys.stderr.write("Error: Offscreen timeline render produced invalid frame.\n")
+                    return 1
+                sys.stdout.write(
+                    f"Headless check passed: window={window.width()}x{window.height()}, "
+                    f"timeline_rgba={rgba.shape[1]}x{rgba.shape[0]}\n"
+                )
+                return 0
+
+            if not exec_loop:
+                return 0
+
+            return int(app.exec())
+        except MashupStudioError as err:
+            sys.stderr.write(f"Mashup Studio error: {err}\n")
+            return 1
+        finally:
+            if window is not None:
+                window.dispose()
+                window.close()
+                app.processEvents()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the Mashup Studio CLI / PySide6 desktop entry point."""
+    parser = build_parser()
+    raw_args = list(argv) if argv is not None else None
+    args = parser.parse_args(raw_args)
+
+    provider = PlatformDirectoryProvider()
+    layout = provider.resolve()
+
+    if args.paths:
+        _write_paths_banner(layout, status_line="Portable paths resolved (Track B).")
+        return 0
+
+    if args.headless_check or args.screenshot is not None:
+        _write_paths_banner(layout, status_line="Running headless PySide6 + WebGPU check.")
+        return launch_gui(
+            project_path=args.project,
+            no_audio=True,
+            headless_check=bool(args.headless_check),
+            screenshot_path=args.screenshot,
+            demo=bool(args.demo),
+            width=args.width,
+            height=args.height,
+            directory_provider=provider,
+            exec_loop=False,
+        )
+
+    # Preserve Phase 0 non-blocking programmatic contract (`app_main([])`) deterministically
+    # on both headless CI and developer desktops unless explicit GUI flags were supplied.
+    explicit_gui_intent = bool(args.gui or args.project is not None or args.demo or args.no_audio)
+    if argv is not None and len(argv) == 0 and not explicit_gui_intent:
+        _write_paths_banner(layout, status_line="Mashup Studio ready (Phase 5 GUI shell).")
+        return 0
+
+    if not args.gui and not has_interactive_display():
+        _write_paths_banner(
+            layout,
+            status_line=(
+                "Headless environment detected (no desktop display). "
+                "Pass --headless-check or --screenshot <path.png> to verify offscreen."
+            ),
+        )
+        return 0
+
+    _write_paths_banner(layout, status_line="Launching PySide6 + WebGPU Mashup Studio shell.")
+    return launch_gui(
+        project_path=args.project,
+        no_audio=bool(args.no_audio),
+        headless_check=False,
+        screenshot_path=None,
+        demo=bool(args.demo),
+        width=args.width,
+        height=args.height,
+        directory_provider=provider,
+        exec_loop=True,
+    )
+
+
+__all__ = [
+    "APP_NAME",
+    "PlatformDirectoryProvider",
+    "build_parser",
+    "has_interactive_display",
+    "launch_gui",
+    "main",
+]
