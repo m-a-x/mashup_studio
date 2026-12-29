@@ -1,0 +1,94 @@
+cmake_minimum_required(VERSION 3.28)
+project(mashup_studio_dsp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Ensure optimization is active in ALL CMake profiles (including Debug) for both
+# _dsp_stretch and nanobind-static, because unoptimized Signalsmith Stretch runs ~10x slower.
+if(MSVC)
+    foreach(flag_var IN ITEMS
+        CMAKE_CXX_FLAGS
+        CMAKE_CXX_FLAGS_DEBUG
+        CMAKE_CXX_FLAGS_RELEASE
+        CMAKE_CXX_FLAGS_RELWITHDEBINFO
+        CMAKE_CXX_FLAGS_MINSIZEREL
+    )
+        if(DEFINED ${flag_var})
+            string(REGEX REPLACE "/O[d012xs]" "" ${flag_var} "${${flag_var}}")
+            string(REGEX REPLACE "/Ob[012]" "" ${flag_var} "${${flag_var}}")
+            string(REGEX REPLACE "/RTC[1csu]+" "" ${flag_var} "${${flag_var}}")
+        endif()
+    endforeach()
+    string(APPEND CMAKE_CXX_FLAGS " /O2")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    foreach(flag_var IN ITEMS
+        CMAKE_CXX_FLAGS
+        CMAKE_CXX_FLAGS_DEBUG
+        CMAKE_CXX_FLAGS_RELEASE
+        CMAKE_CXX_FLAGS_RELWITHDEBINFO
+        CMAKE_CXX_FLAGS_MINSIZEREL
+    )
+        if(DEFINED ${flag_var})
+            string(REGEX REPLACE "-O([0123sgz]|fast)" "" ${flag_var} "${${flag_var}}")
+        endif()
+    endforeach()
+    string(APPEND CMAKE_CXX_FLAGS " -O3")
+endif()
+
+find_package(Python 3.13 REQUIRED COMPONENTS Interpreter Development.Module)
+
+execute_process(
+    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    OUTPUT_VARIABLE NB_DIR
+    RESULT_VARIABLE NB_DIR_RESULT
+)
+if(NOT NB_DIR_RESULT EQUAL 0 OR NOT NB_DIR)
+    message(FATAL_ERROR "Failed to locate nanobind CMake directory via `${Python_EXECUTABLE} -m nanobind --cmake_dir`.")
+endif()
+list(APPEND CMAKE_PREFIX_PATH "${NB_DIR}")
+find_package(nanobind CONFIG REQUIRED)
+
+# Vendored header-only MIT libraries (Licensing Track B; no network FetchContent)
+add_library(signalsmith-linear INTERFACE)
+target_include_directories(
+    signalsmith-linear
+    SYSTEM INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/signalsmith-linear/include"
+)
+
+add_library(signalsmith-stretch INTERFACE)
+target_include_directories(
+    signalsmith-stretch
+    SYSTEM INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/signalsmith-stretch/include"
+)
+target_link_libraries(signalsmith-stretch INTERFACE signalsmith-linear)
+
+nanobind_add_module(
+    _dsp_stretch
+    NOMINSIZE
+    src/mashup_studio/_dsp_stretch.cpp
+)
+
+target_compile_features(_dsp_stretch PRIVATE cxx_std_17)
+target_link_libraries(_dsp_stretch PRIVATE signalsmith-stretch)
+target_compile_definitions(_dsp_stretch PRIVATE _USE_MATH_DEFINES NOMINMAX)
+
+if(MSVC)
+    target_compile_options(_dsp_stretch PRIVATE /O2 /bigobj /W3)
+    target_compile_definitions(
+        _dsp_stretch
+        PRIVATE
+            MASHUP_STRETCH_OPT_FLAG="/O2"
+            MASHUP_STRETCH_MSVC_OPTIMIZED=1
+    )
+else()
+    # Explicitly force -O3 in ALL build profiles (Debug, Release, RelWithDebInfo, MinSizeRel, empty)
+    target_compile_options(_dsp_stretch PRIVATE -O3 -Wall -Wextra)
+    target_compile_definitions(_dsp_stretch PRIVATE MASHUP_STRETCH_OPT_FLAG="-O3")
+endif()
+
+install(TARGETS _dsp_stretch DESTINATION mashup_studio)

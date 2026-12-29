@@ -1,0 +1,91 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=3.1"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "mashup-studio"
+version = "0.1.0"
+description = "Non-destructive, phrase-aligned Python DJ mashup studio (Licensing Track B)"
+readme = "docs/SPEC.md"
+requires-python = ">=3.13,<3.14"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=2.0",
+    "platformdirs>=4.16",
+    "scipy>=1.14",
+    "soundfile>=0.14",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "ty>=0.0.1",
+]
+
+[project.scripts]
+mashup-studio = "mashup_studio.app:main"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["src/mashup_studio"]
+wheel.exclude = ["*.cpp"]
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+editable.mode = "redirect"
+editable.rebuild = false
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = [".agents"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "C4",
+    "PT",
+    "RUF",
+    "TC",
+    "ANN",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_any_generics = true
+mypy_path = "src"
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = ["soundfile", "soundfile.*", "scipy", "scipy.*"]
+ignore_missing_imports = true
+
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = ["-ra", "--strict-markers", "--strict-config"]

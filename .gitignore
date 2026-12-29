@@ -10,3 +10,5 @@ build/
 .coverage
 coverage.xml
 .pixi/
+src/mashup_studio/*.so
+src/mashup_studio/*.pyd
