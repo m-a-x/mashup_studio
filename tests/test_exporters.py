@@ -46,6 +46,7 @@ from mashup_studio.contracts import (
     BeatMarker,
     BpmRangePreset,
     CamelotKey,
+    ContractValidationError,
     CueKind,
     CueMarker,
     ExportAudioFormat,
@@ -84,6 +85,8 @@ from mashup_studio.exporters import (
     write_wav_metadata,
 )
 from mashup_studio.gui_main import ExportMashupDialog, MashupMainWindow
+from mashup_studio.mixer import MashupMixer
+from mashup_studio.stem_mux import read_ni_stem_metadata
 from mashup_studio.timeline_wgpu import create_wgpu_device
 
 if TYPE_CHECKING:
@@ -906,6 +909,46 @@ class TestRekordboxXmlExport:
             "153",
         )
 
+    def test_rekordbox_xml_no_duplicate_chorus_drop_under_tempo_automation(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Under 128->132 BPM tempo_automation, CueMarker & PhraseSegment deduplicate cleanly."""
+        manifest = _make_manifest_with_cues_and_phrases()
+        wav_path = tmp_path / "tempo_warped.wav"
+        audio = _synth_stereo_audio(duration_seconds=1.0, sample_rate_hz=SR)
+        meta = ExportMetadata(
+            title=manifest.title,
+            artist="DJ Tempo",
+            bpm=128.0,
+            camelot_key=CamelotKey.parse("8A"),
+        )
+        export_wav_24(audio, wav_path, SR, meta)
+
+        xml_path = tmp_path / "tempo_warped.xml"
+        export_rekordbox_xml(
+            xml_path,
+            audio_path=wav_path,
+            metadata=meta,
+            duration_seconds=32.0,
+            sample_rate_hz=SR,
+            manifest=manifest,
+        )
+
+        reloaded = RekordboxXml(xml_path)
+        tracks = reloaded.get_tracks()
+        assert len(tracks) == 1
+        marks = tracks[0].marks
+
+        # Beat 0..16 @ 128 BPM = 7.5s; beat 16..32 @ 132 BPM = 7.2727...s => 14.773s
+        expected_chorus_sec = round(16.0 * (60.0 / 128.0) + 16.0 * (60.0 / 132.0), 3)
+        chorus_marks = [m for m in marks if m.Name == "Chorus Drop"]
+        chorus_hot_cues = [m for m in chorus_marks if m.Num >= 0]
+
+        assert len(chorus_hot_cues) == 1
+        assert len(chorus_marks) == 1
+        assert chorus_marks[0].Start == pytest.approx(expected_chorus_sec, abs=1e-3)
+
 
 # ---------------------------------------------------------------------------
 # 4. High-Level Orchestrator (`export_mashup`) Tests
@@ -988,11 +1031,196 @@ class TestExportMashupOrchestrator:
         res = export_mashup(audio, req, stems=stems, stem_muxer=muxer)
         assert res.output_path == stem_path
         assert res.mastering_report is None
+        # Custom non-MP4 stub wrote no container tags; ExportResult must NOT fabricate them!
+        assert dict(res.tags_written) == {}
         assert len(muxer.calls) == 1
         recorded_req, recorded_shapes = muxer.calls[0]
         assert recorded_req.codec is StemMuxCodec.ALAC
         assert recorded_req.key_text == "8A"
         assert recorded_shapes == (SR, SR, SR, SR, SR)
+
+    def test_orchestrator_zero_stub_default_masterer_mp3_and_xml(self, tmp_path: Path) -> None:
+        """Zero-stub export_mashup(..., masterer=None) exercises real PyloudnormMasterer."""
+        audio = _synth_stereo_audio(duration_seconds=2.0, sample_rate_hz=SR, amplitude=0.12)
+        manifest = _make_manifest_with_cues_and_phrases()
+        mp3_path = tmp_path / "zero_stub_master.mp3"
+        req = ExportRequest(
+            output_path=mp3_path,
+            audio_format=ExportAudioFormat.MP3_320_CBR,
+            metadata=ExportMetadata(
+                title="Zero Stub MP3",
+                artist="DJ Real",
+                bpm=128.0,
+                camelot_key=CamelotKey.parse("8A"),
+                id3_version=Id3Version.ID3V2_3,
+            ),
+            sample_rate_hz=SR,
+            mastering=MasteringConfig(
+                target_lufs=-14.0,
+                true_peak_ceiling_dbtp=-1.0,
+                preset=MasteringPreset.STREAMING_14_LUFS,
+            ),
+            export_rekordbox_xml=True,
+        )
+
+        result = export_mashup(
+            audio,
+            req,
+            manifest=manifest,
+            masterer=None,
+            stem_muxer=None,
+        )
+        assert result.output_path == mp3_path
+        assert mp3_path.is_file()
+        assert result.mastering_report is not None
+        assert not result.mastering_report.gate_floor_bypassed
+        assert result.mastering_report.output_measurement.integrated_lufs == pytest.approx(
+            -14.0, abs=0.15
+        )
+        assert result.mastering_report.output_measurement.true_peak_dbtp <= -1.0 + 1e-5
+        assert result.rekordbox_xml_path == tmp_path / "zero_stub_master.xml"
+        assert result.rekordbox_xml_path.is_file()
+        assert result.tags_written["TIT2"] == "Zero Stub MP3"
+        assert result.tags_written["TBPM"] == "128"
+        assert result.tags_written["TKEY"] == "8A"
+
+        probe = _ffprobe_json(mp3_path)
+        streams = probe["streams"]
+        assert isinstance(streams, list)
+        assert streams[0]["codec_name"] == "mp3"
+        assert int(streams[0]["bit_rate"]) == 320_000
+
+    @pytest.mark.parametrize(
+        ("audio_format", "filename", "expected_xml_name"),
+        [
+            (ExportAudioFormat.STEM_MP4, "mix.stem.mp4", "mix.xml"),
+            (ExportAudioFormat.STEM_M4A, "club.stem.m4a", "club.xml"),
+        ],
+    )
+    def test_orchestrator_zero_stub_default_stem_muxer_mastering_tags_and_xml_path(
+        self,
+        tmp_path: Path,
+        audio_format: ExportAudioFormat,
+        filename: str,
+        expected_xml_name: str,
+    ) -> None:
+        """Zero-stub .stem export verifies PyloudnormMasterer, FfmpegStemMuxer, tags, & gain."""
+        n_frames = SR * 2
+        t = np.arange(n_frames, dtype=np.float64) / float(SR)
+
+        def _tone(freq_hz: float, amp: float) -> NDArray[np.float32]:
+            s = amp * np.sin(2.0 * math.pi * freq_hz * t)
+            return np.ascontiguousarray(np.stack((s, s), axis=1), dtype=np.float32)
+
+        drums = _tone(110.0, 0.04)
+        bass = _tone(220.0, 0.04)
+        other = _tone(440.0, 0.04)
+        vocals = _tone(880.0, 0.04)
+        master = np.ascontiguousarray(drums + bass + other + vocals, dtype=np.float32)
+
+        stem_path = tmp_path / filename
+        req = ExportRequest(
+            output_path=stem_path,
+            audio_format=audio_format,
+            metadata=ExportMetadata(
+                title="Zero Stub Stems",
+                artist="DJ Coherence",
+                bpm=126.5,
+                camelot_key=CamelotKey.parse("11A"),
+            ),
+            sample_rate_hz=SR,
+            mastering=MasteringConfig(
+                target_lufs=-14.0,
+                true_peak_ceiling_dbtp=-1.0,
+                preset=MasteringPreset.STREAMING_14_LUFS,
+            ),
+            stem_codec=StemMuxCodec.ALAC,
+            export_rekordbox_xml=True,
+        )
+
+        result = export_mashup(
+            master,
+            req,
+            manifest=_make_manifest_with_cues_and_phrases(),
+            stems={
+                StemKind.DRUMS: drums,
+                StemKind.BASS: bass,
+                StemKind.OTHER: other,
+                StemKind.VOCALS: vocals,
+            },
+            masterer=None,
+            stem_muxer=None,
+        )
+
+        # Compound .stem.mp4/.stem.m4a strips cleanly to <stem>.xml (never .stem.xml)
+        assert result.rekordbox_xml_path == tmp_path / expected_xml_name
+        assert result.rekordbox_xml_path.is_file()
+        assert result.mastering_report is not None
+        assert result.mastering_report.applied_linear_gain_db > 1.0
+        assert result.mastering_report.output_measurement.integrated_lufs == pytest.approx(
+            -14.0, abs=0.15
+        )
+
+        # Verified container tags (real MP4 mdta tags, NOT fabricated)
+        assert result.tags_written.get("title") == "Zero Stub Stems"
+        assert result.tags_written.get("artist") == "DJ Coherence"
+        assert result.tags_written.get("bpm") == "126.5"
+        assert result.tags_written.get("initial_key") == "11A"
+
+        probe = _ffprobe_json(stem_path)
+        streams = probe["streams"]
+        assert isinstance(streams, list)
+        assert len(streams) == 5
+        probe_tags = _extract_tags_ci(probe)
+        assert probe_tags.get("title") == "Zero Stub Stems"
+        assert probe_tags.get("artist") == "DJ Coherence"
+        assert probe_tags.get("bpm") == "126.5"
+        assert probe_tags.get("initial_key") == "11A"
+
+        # NI 'stem' atom present & zero warnings from ffmpeg decode
+        ni_meta = read_ni_stem_metadata(stem_path)
+        assert ni_meta["version"] == 1
+        ffmpeg_bin = shutil.which("ffmpeg")
+        assert ffmpeg_bin is not None
+        warn_proc = subprocess.run(
+            [ffmpeg_bin, "-v", "warning", "-i", str(stem_path), "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert warn_proc.returncode == 0
+        assert warn_proc.stderr.strip() == ""
+
+        # Verify constant linear mastering gain was applied to Streams 1-4 (drums..vocals)
+        expected_gain = 10.0 ** (result.mastering_report.applied_linear_gain_db / 20.0)
+        for stream_idx, raw_stem in enumerate((drums, bass, other, vocals), start=1):
+            dec_proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(stem_path),
+                    "-map",
+                    f"0:a:{stream_idx}",
+                    "-f",
+                    "f32le",
+                    "-acodec",
+                    "pcm_f32le",
+                    "-ar",
+                    str(SR),
+                    "-ac",
+                    "2",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                check=True,
+            )
+            decoded_stem = np.frombuffer(dec_proc.stdout, dtype=np.float32).reshape(-1, 2)
+            raw_rms = float(np.sqrt(np.mean(np.square(raw_stem, dtype=np.float64))))
+            dec_rms = float(np.sqrt(np.mean(np.square(decoded_stem, dtype=np.float64))))
+            assert dec_rms / raw_rms == pytest.approx(expected_gain, rel=0.02)
 
 
 # ---------------------------------------------------------------------------
@@ -1148,6 +1376,216 @@ class TestExportMashupDialogAndGuiWiring:
             assert xml_tracks[0].Artist == "DJ Headless"
             assert len(xml_tracks[0].tempos) == 2
             assert len(xml_tracks[0].marks) >= 4
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            qt_app.processEvents()
+
+    def test_main_window_live_export_demo_showcase_without_injected_providers(
+        self,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+        tmp_path: Path,
+    ) -> None:
+        """File -> Export Mashup works end-to-end with NO audio_provider, masterer, or muxer."""
+        adapter, device = wgpu_device
+        provider = _TmpDirectoryProvider(tmp_path / "appdata")
+        win = MashupMainWindow(
+            directory_provider=provider,
+            no_audio=True,
+            device=device,
+            adapter=adapter,
+        )
+        try:
+            win.show()
+            qt_app.processEvents()
+
+            # 1. Empty timeline surfaces clear AudioProcessingError in status banner
+            empty_dir = tmp_path / "empty_exports"
+            empty_dlg = win.create_export_dialog(default_output_dir=empty_dir)
+            try:
+                assert empty_dlg.run_export() is None
+                assert "No audio clips loaded on the timeline to export." in (
+                    empty_dlg.status_label.text()
+                )
+            finally:
+                empty_dlg.close()
+                empty_dlg.deleteLater()
+                qt_app.processEvents()
+
+            # 2. Load real demo showcase (real clips + real audio buffers) and shorten clips to 2s
+            #    in a second check? No: test the REAL unmodified demo showcase end-to-end!
+            win.load_demo_showcase(tmp_path / "demo_mipmaps")
+            qt_app.processEvents()
+
+            export_dir = tmp_path / "demo_exports"
+            dlg = win.create_export_dialog(default_output_dir=export_dir)
+            try:
+                # Export 1: Mastered 320 kbps CBR MP3 + Rekordbox XML (zero injected providers!)
+                dlg.set_selected_format(ExportAudioFormat.MP3_320_CBR)
+                dlg.artist_edit.setText("Demo DJ")
+                dlg.rekordbox_xml_check.setChecked(True)
+                mp3_result = dlg.run_export()
+                qt_app.processEvents()
+
+                assert mp3_result is not None
+                assert mp3_result.output_path.is_file()
+                assert mp3_result.output_path.suffix == ".mp3"
+                assert mp3_result.mastering_report is not None
+                assert not mp3_result.mastering_report.gate_floor_bypassed
+                assert mp3_result.mastering_report.output_measurement.integrated_lufs == (
+                    pytest.approx(-14.0, abs=0.2)
+                )
+                assert mp3_result.mastering_report.output_measurement.true_peak_dbtp <= -1.0 + 1e-5
+                assert mp3_result.rekordbox_xml_path is not None
+                assert mp3_result.rekordbox_xml_path.is_file()
+
+                mp3_probe = _ffprobe_json(mp3_result.output_path)
+                mp3_streams = mp3_probe["streams"]
+                assert isinstance(mp3_streams, list)
+                assert mp3_streams[0]["codec_name"] == "mp3"
+                assert int(mp3_streams[0]["bit_rate"]) == 320_000
+                mp3_xml = RekordboxXml(mp3_result.rekordbox_xml_path)
+                assert len(mp3_xml.get_tracks()) == 1
+
+                # Export 2: Mastered 5-stream ALAC .stem.mp4 + Rekordbox XML (zero stubs!)
+                dlg.set_selected_format(ExportAudioFormat.STEM_MP4)
+                stem_result = dlg.run_export()
+                qt_app.processEvents()
+
+                assert stem_result is not None
+                assert stem_result.output_path.is_file()
+                assert stem_result.output_path.name.endswith(".stem.mp4")
+                assert stem_result.rekordbox_xml_path is not None
+                assert stem_result.rekordbox_xml_path.is_file()
+                assert not stem_result.rekordbox_xml_path.name.endswith(".stem.xml")
+                assert stem_result.tags_written.get("title") == "Midnight Neon Club Mashup"
+                assert stem_result.tags_written.get("artist") == "Demo DJ"
+                assert stem_result.tags_written.get("bpm") == "128"
+                assert stem_result.tags_written.get("initial_key") == "8A"
+
+                stem_probe = _ffprobe_json(stem_result.output_path)
+                stem_streams = stem_probe["streams"]
+                assert isinstance(stem_streams, list)
+                assert len(stem_streams) == 5
+                ni_meta = read_ni_stem_metadata(stem_result.output_path)
+                assert ni_meta["version"] == 1
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+                qt_app.processEvents()
+        finally:
+            win.dispose()
+            win.close()
+            qt_app.processEvents()
+
+    def test_main_window_render_project_honors_mute_solo_gain_offset_and_mixer(
+        self,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+        tmp_path: Path,
+    ) -> None:
+        """Default bounce provider honors mute, solo, gain_db, timeline offset, & MashupMixer."""
+        adapter, device = wgpu_device
+        provider = _TmpDirectoryProvider(tmp_path / "appdata")
+        frames = SR // 4  # 0.25s
+
+        t = np.arange(frames, dtype=np.float64) / float(SR)
+        drums_audio = np.ascontiguousarray(
+            np.stack([0.2 * np.sin(2.0 * math.pi * 100.0 * t)] * 2, axis=1), dtype=np.float32
+        )
+        vox_audio = np.ascontiguousarray(
+            np.stack([0.2 * np.sin(2.0 * math.pi * 800.0 * t)] * 2, axis=1), dtype=np.float32
+        )
+
+        trk = SourceTrackRef(
+            track_id="trk-bounce",
+            audio_sha256=_sha("trk-bounce"),
+            original_filename="bounce.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+            channels=2,
+        )
+        clip_drums = StemClip(
+            clip_id="clip-drums",
+            track_id="trk-bounce",
+            stem_kind=StemKind.DRUMS,
+            source_out_frame=frames,
+            timeline_offset_frames=0,
+            gain_db=-6.0,
+            muted=False,
+            solo=False,
+        )
+        clip_vox = StemClip(
+            clip_id="clip-vox",
+            track_id="trk-bounce",
+            stem_kind=StemKind.LEAD_VOCALS,
+            source_out_frame=frames,
+            timeline_offset_frames=frames,
+            gain_db=0.0,
+            muted=False,
+            solo=True,
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-bounce",
+            title="Bounce Test",
+            sample_rate_hz=SR,
+            master_bpm=128.0,
+            tracks=(trk,),
+            clips=(clip_drums, clip_vox),
+        )
+
+        mixer = MashupMixer(sample_rate_hz=SR)
+        mixer.add_clip(clip_drums, drums_audio)
+        mixer.add_clip(clip_vox, vox_audio)
+
+        win = MashupMainWindow(
+            manifest=manifest,
+            mixer=mixer,
+            owns_mixer=True,
+            directory_provider=provider,
+            no_audio=True,
+            device=device,
+            adapter=adapter,
+        )
+        try:
+            # With clip_vox soloed, drums must be silent and vocals placed at offset `frames`
+            master, stems = win.render_project_for_export()
+            assert master.shape == (frames * 2, 2)
+            assert float(np.max(np.abs(stems[StemKind.DRUMS]))) == 0.0
+            assert float(np.max(np.abs(stems[StemKind.VOCALS][:frames]))) == 0.0
+            assert np.allclose(stems[StemKind.VOCALS][frames:], vox_audio, atol=1e-6)
+            assert np.allclose(master, stems[StemKind.VOCALS], atol=1e-6)
+        finally:
+            win.dispose()
+            win.close()
+            qt_app.processEvents()
+
+    def test_export_dialog_invalid_combo_data_raises_contract_validation_error(
+        self,
+        main_window: MashupMainWindow,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Unexpected or invalid QComboBox itemData raises ContractValidationError explicitly."""
+        dlg = main_window.create_export_dialog(default_output_dir=tmp_path)
+        try:
+            checks = (
+                (dlg.format_combo, dlg.selected_format),
+                (dlg.stem_codec_combo, dlg.selected_stem_codec),
+                (dlg.id3_version_combo, dlg.selected_id3_version),
+                (dlg.key_notation_combo, dlg.selected_key_notation),
+                (dlg.mastering_preset_combo, dlg.selected_mastering_preset),
+            )
+            for combo, getter in checks:
+                combo.blockSignals(True)
+                try:
+                    combo.addItem("Corrupted Value", "definitely-invalid-enum")
+                    combo.setCurrentIndex(combo.count() - 1)
+                finally:
+                    combo.blockSignals(False)
+                with pytest.raises(ContractValidationError):
+                    getter()
         finally:
             dlg.close()
             dlg.deleteLater()

@@ -30,7 +30,8 @@ import os
 import re
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -762,14 +763,18 @@ def _synth_demo_stem_audio(
     return np.ascontiguousarray(stereo, dtype=np.float32)
 
 
-def create_demo_showcase_workspace(
-    cache_dir: Path,
-) -> tuple[
-    MashupProjectManifest,
-    tuple[TrackAnalysisRecord, ...],
-    dict[tuple[str, StemKind], MemoryMappedMipmap],
-]:
-    """Build a realistic Track-B DJ mashup showcase with real Bessel RGB ``.msmp`` pyramids."""
+@dataclass(frozen=True, slots=True)
+class DemoShowcaseWorkspace:
+    """Assembled demo showcase with manifest, library records, mipmaps, and stem audio."""
+
+    manifest: MashupProjectManifest
+    records: tuple[TrackAnalysisRecord, ...]
+    mipmaps: dict[tuple[str, StemKind], MemoryMappedMipmap]
+    audio_buffers: dict[tuple[str, StemKind], NDArray[np.float32]]
+
+
+def build_demo_showcase_workspace(cache_dir: Path) -> DemoShowcaseWorkspace:
+    """Build a realistic Track-B DJ mashup showcase with real mipmaps and stem audio."""
     sr = DEFAULT_SAMPLE_RATE_HZ
     # 32 seconds (~16 bars at 128 BPM) for vivid full-resolution waveforms & phrases
     inst_frames = sr * 32
@@ -952,10 +957,11 @@ def create_demo_showcase_workspace(
         clips=clips,
     )
 
-    # Build real Bessel RGB mipmap pyramids for every clip
+    # Build real Bessel RGB mipmap pyramids and retain exact stereo audio buffers
     builder = BesselRgbMipmapBuilder()
     cache_dir.mkdir(parents=True, exist_ok=True)
     mipmaps: dict[tuple[str, StemKind], MemoryMappedMipmap] = {}
+    audio_buffers: dict[tuple[str, StemKind], NDArray[np.float32]] = {}
     for track, stem_kind, bpm in (
         (track_inst, StemKind.DRUMS, 128.0),
         (track_inst, StemKind.BASS, 128.0),
@@ -963,6 +969,7 @@ def create_demo_showcase_workspace(
         (track_vox, StemKind.LEAD_VOCALS, 124.0),
     ):
         audio = _synth_demo_stem_audio(track.duration_frames, sr, stem_kind=stem_kind, bpm=bpm)
+        audio_buffers[(track.track_id, stem_kind)] = audio
         msmp_path = cache_dir / f"demo_{track.track_id}_{stem_kind.value}.msmp"
         builder.build_to_file(
             audio,
@@ -1023,7 +1030,24 @@ def create_demo_showcase_workspace(
         )
         records.append(TrackAnalysisRecord(track=t_ref, created_at_utc="", updated_at_utc=""))
 
-    return (manifest, tuple(records), mipmaps)
+    return DemoShowcaseWorkspace(
+        manifest=manifest,
+        records=tuple(records),
+        mipmaps=mipmaps,
+        audio_buffers=audio_buffers,
+    )
+
+
+def create_demo_showcase_workspace(
+    cache_dir: Path,
+) -> tuple[
+    MashupProjectManifest,
+    tuple[TrackAnalysisRecord, ...],
+    dict[tuple[str, StemKind], MemoryMappedMipmap],
+]:
+    """Build a realistic Track-B DJ mashup showcase with real Bessel RGB ``.msmp`` pyramids."""
+    workspace = build_demo_showcase_workspace(cache_dir)
+    return (workspace.manifest, workspace.records, workspace.mipmaps)
 
 
 # ---------------------------------------------------------------------------
@@ -2763,6 +2787,58 @@ def _replace_export_extension(path_text: str, fmt: ExportAudioFormat, *, fallbac
     return str(p.with_name(f"{stem}{target_ext}"))
 
 
+def _decode_combo_enum[E: Enum](
+    combo: QtWidgets.QComboBox,
+    enum_cls: type[E],
+    field_name: str,
+) -> E:
+    """Decode QComboBox itemData into ``enum_cls``, raising on unexpected or invalid values."""
+    data = combo.currentData()
+    if isinstance(data, enum_cls):
+        return data
+    if isinstance(data, str):
+        try:
+            return enum_cls(data)
+        except ValueError as err:
+            raise ContractValidationError(f"Invalid {field_name} combo value: {data!r}.") from err
+    raise ContractValidationError(
+        f"Unexpected {field_name} combo data: {data!r} (expected {enum_cls.__name__})."
+    )
+
+
+def _to_stereo_export_f32(audio: NDArray[np.float32], *, label: str) -> NDArray[np.float32]:
+    """Normalize a 1D or 2D floating-point buffer into contiguous stereo float32."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        if arr.size == 0:
+            raise AudioProcessingError(f"Audio buffer for {label!r} is empty.")
+        stereo = np.stack((arr, arr), axis=1)
+    elif arr.ndim == 2:
+        if arr.shape[0] == 0 or arr.shape[1] not in (1, 2):
+            raise AudioProcessingError(
+                f"Audio buffer for {label!r} must have shape (frames, 1|2), got {arr.shape}."
+            )
+        stereo = np.repeat(arr, 2, axis=1) if arr.shape[1] == 1 else arr
+    else:
+        raise AudioProcessingError(
+            f"Audio buffer for {label!r} must be 1D or 2D, got shape {arr.shape}."
+        )
+    if not np.all(np.isfinite(stereo)):
+        raise AudioProcessingError(f"Audio buffer for {label!r} contains NaN or infinite samples.")
+    return np.ascontiguousarray(stereo, dtype=np.float32)
+
+
+def _ni_stem_group_for_kind(stem_kind: StemKind) -> StemKind:
+    """Map any timeline :class:`StemKind` into one of the 4 Native Instruments stem groups."""
+    if stem_kind is StemKind.DRUMS:
+        return StemKind.DRUMS
+    if stem_kind is StemKind.BASS:
+        return StemKind.BASS
+    if stem_kind in VOCAL_STEM_KINDS:
+        return StemKind.VOCALS
+    return StemKind.OTHER
+
+
 class ExportMashupDialog(QtWidgets.QDialog):
     """Dark-studio dialog for Track-B loudness mastering, DJ audio export, & Rekordbox XML."""
 
@@ -3124,49 +3200,19 @@ class ExportMashupDialog(QtWidgets.QDialog):
     # -- Current Enum Accessors (handle PySide6 QVariant unpacking StrEnum as str) --
 
     def selected_format(self) -> ExportAudioFormat:
-        data = self._format_combo.currentData()
-        if isinstance(data, ExportAudioFormat):
-            return data
-        if isinstance(data, str):
-            with contextlib.suppress(ValueError):
-                return ExportAudioFormat(data)
-        return ExportAudioFormat.WAV_24
+        return _decode_combo_enum(self._format_combo, ExportAudioFormat, "audio_format")
 
     def selected_stem_codec(self) -> StemMuxCodec:
-        data = self._stem_codec_combo.currentData()
-        if isinstance(data, StemMuxCodec):
-            return data
-        if isinstance(data, str):
-            with contextlib.suppress(ValueError):
-                return StemMuxCodec(data)
-        return StemMuxCodec.ALAC
+        return _decode_combo_enum(self._stem_codec_combo, StemMuxCodec, "stem_codec")
 
     def selected_id3_version(self) -> Id3Version:
-        data = self._id3_version_combo.currentData()
-        if isinstance(data, Id3Version):
-            return data
-        if isinstance(data, str):
-            with contextlib.suppress(ValueError):
-                return Id3Version(data)
-        return Id3Version.ID3V2_3
+        return _decode_combo_enum(self._id3_version_combo, Id3Version, "id3_version")
 
     def selected_key_notation(self) -> KeyTagNotation:
-        data = self._key_notation_combo.currentData()
-        if isinstance(data, KeyTagNotation):
-            return data
-        if isinstance(data, str):
-            with contextlib.suppress(ValueError):
-                return KeyTagNotation(data)
-        return KeyTagNotation.CAMELOT
+        return _decode_combo_enum(self._key_notation_combo, KeyTagNotation, "key_notation")
 
     def selected_mastering_preset(self) -> MasteringPreset:
-        data = self._mastering_preset_combo.currentData()
-        if isinstance(data, MasteringPreset):
-            return data
-        if isinstance(data, str):
-            with contextlib.suppress(ValueError):
-                return MasteringPreset(data)
-        return MasteringPreset.STREAMING_14_LUFS
+        return _decode_combo_enum(self._mastering_preset_combo, MasteringPreset, "mastering_preset")
 
     def set_selected_format(self, fmt: ExportAudioFormat) -> None:
         for idx in range(self._format_combo.count()):
@@ -3819,6 +3865,8 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self._manifest_store = AtomicProjectManifestStore()
         self._project_path: Path | None = project_path
         self._owned_mipmaps: list[MemoryMappedMipmap] = []
+        self._clip_audio_buffers: dict[str, NDArray[np.float32]] = {}
+        self._track_stem_audio_buffers: dict[tuple[str, StemKind], NDArray[np.float32]] = {}
 
         # Resource ownership tracking for deterministic teardown
         if store is not None:
@@ -3992,6 +4040,124 @@ class MashupMainWindow(QtWidgets.QMainWindow):
     def register_owned_mipmap(self, mipmap: MemoryMappedMipmap) -> None:
         """Register a ``MemoryMappedMipmap`` to be closed cleanly during :meth:`dispose`."""
         self._owned_mipmaps.append(mipmap)
+
+    def register_clip_audio(self, clip_id: str, audio: NDArray[np.float32]) -> None:
+        """Attach a decoded/rendered audio buffer to ``clip_id`` for offline export bounce."""
+        self._clip_audio_buffers[clip_id] = _to_stereo_export_f32(audio, label=clip_id)
+
+    def register_track_stem_audio(
+        self,
+        track_id: str,
+        stem_kind: StemKind,
+        audio: NDArray[np.float32],
+    ) -> None:
+        """Attach a stereo float32 audio buffer to ``(track_id, stem_kind)`` for offline export."""
+        self._track_stem_audio_buffers[(track_id, stem_kind)] = _to_stereo_export_f32(
+            audio, label=f"{track_id}:{stem_kind.value}"
+        )
+
+    def load_demo_showcase(self, cache_dir: Path) -> DemoShowcaseWorkspace:
+        """Populate this window with the Track-B demo showcase (mipmaps + export audio)."""
+        workspace = build_demo_showcase_workspace(cache_dir)
+        self.stop_playback()
+        self._transport_dock.finish_active_slider_transactions()
+        self._project_path = None
+        self._clip_audio_buffers.clear()
+        self._track_stem_audio_buffers.clear()
+        self._timeline_widget.set_manifest(workspace.manifest, reset_undo=True, record_undo=False)
+        self._library_dock.set_records(workspace.records)
+        for (tid, stem_kind), mm in workspace.mipmaps.items():
+            self.register_owned_mipmap(mm)
+            self._timeline_widget.bind_track_stem_mipmap(tid, stem_kind, mm)
+        for (tid, stem_kind), audio in workspace.audio_buffers.items():
+            self.register_track_stem_audio(tid, stem_kind, audio)
+        self._timeline_widget.set_track_lane_mode(
+            "track-inst", LaneDisplayMode.EXPANDED_STACKED, record_undo=False
+        )
+        self._timeline_widget.controller.set_selected_clip("clip-vox-lead")
+        self._timeline_widget.clip_selected.emit("clip-vox-lead")
+        self._timeline_widget.zoom_to_fit()
+        self._refresh_all_views(workspace.manifest)
+        return workspace
+
+    def _resolve_clip_audio_slice(self, clip: StemClip) -> NDArray[np.float32] | None:
+        """Resolve a clip's stereo float32 audio slice from mixer or registered audio buffers."""
+        if self._mixer is not None and not self._mixer.is_closed:
+            mixer_audio = self._mixer.get_lane_audio_for_export(clip.clip_id)
+            if mixer_audio is not None and mixer_audio.shape[0] > 0:
+                return mixer_audio
+
+        raw_buf = self._clip_audio_buffers.get(clip.clip_id)
+        if raw_buf is None:
+            raw_buf = self._track_stem_audio_buffers.get((clip.track_id, clip.stem_kind))
+        if raw_buf is None:
+            return None
+
+        in_frame = max(0, min(int(clip.source_in_frame), int(raw_buf.shape[0])))
+        out_frame = max(in_frame, min(int(clip.source_out_frame), int(raw_buf.shape[0])))
+        if out_frame <= in_frame:
+            return None
+        return np.ascontiguousarray(raw_buf[in_frame:out_frame], dtype=np.float32)
+
+    def render_project_for_export(
+        self,
+        manifest: MashupProjectManifest | None = None,
+    ) -> tuple[NDArray[np.float32], dict[StemKind, NDArray[np.float32]]]:
+        """Offline-bounce active timeline clips into stereo master and 4 NI stem groups."""
+        active_manifest = self._timeline_widget.manifest if manifest is None else manifest
+        if not active_manifest.clips:
+            raise AudioProcessingError("No audio clips loaded on the timeline to export.")
+
+        any_solo = any(clip.solo for clip in active_manifest.clips)
+        loaded_count = 0
+        audible_slices: list[tuple[StemClip, NDArray[np.float32]]] = []
+
+        for clip in active_manifest.clips:
+            clip_audio = self._resolve_clip_audio_slice(clip)
+            if clip_audio is None:
+                continue
+            loaded_count += 1
+            is_audible = (not clip.muted) and (not any_solo or clip.solo)
+            if is_audible:
+                audible_slices.append((clip, clip_audio))
+
+        if loaded_count == 0:
+            raise AudioProcessingError("No audio clips loaded on the timeline to export.")
+        if not audible_slices:
+            raise AudioProcessingError(
+                "All loaded timeline clips are muted; unmute at least one clip to export."
+            )
+
+        total_frames = max(
+            int(clip.timeline_offset_frames) + int(buf.shape[0]) for clip, buf in audible_slices
+        )
+        master_acc = np.zeros((total_frames, 2), dtype=np.float64)
+        stem_accs: dict[StemKind, NDArray[np.float64]] = {
+            StemKind.DRUMS: np.zeros((total_frames, 2), dtype=np.float64),
+            StemKind.BASS: np.zeros((total_frames, 2), dtype=np.float64),
+            StemKind.OTHER: np.zeros((total_frames, 2), dtype=np.float64),
+            StemKind.VOCALS: np.zeros((total_frames, 2), dtype=np.float64),
+        }
+
+        for clip, buf in audible_slices:
+            start = max(0, int(clip.timeline_offset_frames))
+            end = start + int(buf.shape[0])
+            linear_gain = float(10.0 ** (float(clip.gain_db) / 20.0))
+            scaled = buf.astype(np.float64) * linear_gain
+            master_acc[start:end] += scaled
+            stem_accs[_ni_stem_group_for_kind(clip.stem_kind)][start:end] += scaled
+
+        master_f32 = np.ascontiguousarray(master_acc, dtype=np.float32)
+        stems_f32: dict[StemKind, NDArray[np.float32]] = {
+            group: np.ascontiguousarray(acc, dtype=np.float32) for group, acc in stem_accs.items()
+        }
+        return master_f32, stems_f32
+
+    def _default_export_audio_provider(
+        self,
+        manifest: MashupProjectManifest,
+    ) -> tuple[NDArray[np.float32], dict[StemKind, NDArray[np.float32]]]:
+        return self.render_project_for_export(manifest)
 
     # -- Menu Bar & Toolbar Construction --
 
@@ -4870,11 +5036,14 @@ class MashupMainWindow(QtWidgets.QMainWindow):
             self._library_dock.model.upsert_record(track)
             self._library_dock.update_count_label()
 
-        return self.add_track_to_timeline(
+        clip = self.add_track_to_timeline(
             track,
             stem_kind=stem_kind,
             timeline_offset_frames=timeline_offset_frames,
         )
+        self.register_track_stem_audio(clip.track_id, clip.stem_kind, decoded.audio)
+        self.register_clip_audio(clip.clip_id, decoded.audio)
+        return clip
 
     # -- .mashup Project File Operations --
 
@@ -4884,6 +5053,8 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self._transport_dock.finish_active_slider_transactions()
         manifest = create_default_project_manifest(title=title)
         self._project_path = None
+        self._clip_audio_buffers.clear()
+        self._track_stem_audio_buffers.clear()
         self._timeline_widget.controller.set_selected_clip(None)
         self._timeline_widget.set_manifest(manifest, reset_undo=True, record_undo=False)
         self._update_window_title()
@@ -4901,6 +5072,8 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self.stop_playback()
         self._transport_dock.finish_active_slider_transactions()
         self._project_path = path
+        self._clip_audio_buffers.clear()
+        self._track_stem_audio_buffers.clear()
         self._timeline_widget.controller.set_selected_clip(None)
         self._timeline_widget.set_manifest(loaded, reset_undo=True, record_undo=False)
         if loaded.clips:
@@ -4975,10 +5148,13 @@ class MashupMainWindow(QtWidgets.QMainWindow):
             if default_output_dir is not None
             else (self._project_path.parent if self._project_path is not None else None)
         )
+        resolved_provider = (
+            audio_provider if audio_provider is not None else self._default_export_audio_provider
+        )
         return ExportMashupDialog(
             self._timeline_widget.manifest,
             default_output_dir=resolved_dir,
-            audio_provider=audio_provider,
+            audio_provider=resolved_provider,
             masterer=masterer,
             stem_muxer=stem_muxer,
             export_runner=export_runner,
@@ -5102,11 +5278,13 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         with contextlib.suppress(Exception):
             self._timeline_widget.dispose()
 
-        # 5. Close owned MemoryMappedMipmap file handles cleanly
+        # 5. Close owned MemoryMappedMipmap file handles and drop cached export buffers
         for mm in self._owned_mipmaps:
             with contextlib.suppress(Exception):
                 mm.close()
         self._owned_mipmaps.clear()
+        self._clip_audio_buffers.clear()
+        self._track_stem_audio_buffers.clear()
 
         # 6. Close owned SQLite TrackAnalysisStore
         if self._owns_store and self._store is not None:
@@ -5170,6 +5348,7 @@ __all__ = [
     "STUDIO_DARK_QSS",
     "SUPPORTED_AUDIO_DROP_EXTENSIONS",
     "AtomicProjectManifestStore",
+    "DemoShowcaseWorkspace",
     "ExportMashupDialog",
     "HarmonicMatchBadgeWidget",
     "HarmonicMatchDock",
@@ -5179,6 +5358,7 @@ __all__ = [
     "TrackLibraryDock",
     "TransportIsolatorDock",
     "apply_studio_dark_palette",
+    "build_demo_showcase_workspace",
     "capture_window_screenshot",
     "create_clip_for_track",
     "create_default_project_manifest",

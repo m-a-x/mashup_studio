@@ -394,3 +394,54 @@ def test_invalid_inputs_raise_audio_processing_error() -> None:
 
     with pytest.raises(AudioProcessingError, match="target_lufs"):
         match_import_gain(valid, sr, target_lufs=-80.0)
+
+    with pytest.raises(AudioProcessingError, match="gate_floor_lufs"):
+        measure_loudness(valid, sr, gate_floor_lufs=-70.1)
+
+
+@pytest.mark.parametrize(
+    ("amplitude", "expected_lufs"),
+    [
+        (2.1, 20.0 * math.log10(2.1)),  # ~+6.44 LUFS (above old +6.0 cap)
+        (10.0, 20.0 * math.log10(10.0)),  # ~+20.0 LUFS unclipped float32 headroom
+    ],
+)
+def test_hot_unclipped_float32_audio_measure_match_and_master(
+    amplitude: float,
+    expected_lufs: float,
+) -> None:
+    """Hot > +6.0 LUFS 32-bit float sums measure, gain-match, and master cleanly."""
+    sr = 48_000
+    hot = _stereo_sine(1_000.0, amplitude, sr, 3.0)
+
+    meas = measure_loudness(hot, sr)
+    assert not meas.is_below_gate_floor
+    assert meas.integrated_lufs == pytest.approx(expected_lufs, abs=0.1)
+    assert meas.sample_peak_dbfs == pytest.approx(expected_lufs, abs=0.05)
+    assert meas.true_peak_dbtp >= meas.sample_peak_dbfs - 1e-6
+
+    matched, applied_gain_db, in_meas = match_import_gain(hot, sr)
+    assert in_meas == meas
+    assert applied_gain_db < 0.0
+    matched_meas = measure_loudness(matched, sr)
+    assert matched_meas.integrated_lufs == pytest.approx(DEFAULT_MIXING_REFERENCE_LUFS, abs=0.1)
+
+    mastered, report = master_two_pass(
+        hot,
+        sr,
+        config=MasteringConfig(
+            target_lufs=DEFAULT_EXPORT_TARGET_LUFS,
+            true_peak_ceiling_dbtp=DEFAULT_TRUE_PEAK_CEILING_DBTP,
+        ),
+    )
+    assert np.all(np.isfinite(mastered))
+    assert not report.gate_floor_bypassed
+    assert report.input_measurement == meas
+    assert report.applied_linear_gain_db < 0.0
+    assert report.output_measurement.integrated_lufs == pytest.approx(
+        DEFAULT_EXPORT_TARGET_LUFS, abs=0.1
+    )
+    assert report.output_measurement.true_peak_dbtp <= DEFAULT_TRUE_PEAK_CEILING_DBTP + 1e-5
+    assert measure_true_peak_dbtp(mastered, sr, oversample_factor=4) <= (
+        DEFAULT_TRUE_PEAK_CEILING_DBTP + 1e-5
+    )

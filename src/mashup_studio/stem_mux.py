@@ -470,6 +470,133 @@ def inject_ni_stem_atom(
         raise
 
 
+_APPLE_ILST_TAG_NAMES: Final[dict[bytes, str]] = {
+    b"\xa9nam": "title",
+    b"\xa9ART": "artist",
+    b"\xa9alb": "album",
+    b"\xa9cmt": "comment",
+    b"\xa9too": "encoder",
+    b"\xa9day": "date",
+    b"\xa9gen": "genre",
+    b"tmpo": "bpm",
+}
+
+
+def _format_bpm_tag(bpm: float) -> str:
+    """Format BPM cleanly for container metadata tags (e.g. 128.0 -> '128', 126.5 -> '126.5')."""
+    text = f"{float(bpm):.3f}".rstrip("0").rstrip(".")
+    return text if text else "0"
+
+
+def _parse_mdta_keys_box(keys_payload: bytes) -> dict[int, str]:
+    """Parse an MP4 ``keys`` FullBox into a 1-based ``{index: key_name}`` map."""
+    if len(keys_payload) < 8:
+        raise AudioProcessingError("Truncated MP4 'keys' box.")
+    (entry_count,) = struct.unpack_from(">I", keys_payload, 4)
+    pos = 8
+    keys_map: dict[int, str] = {}
+    for idx in range(1, entry_count + 1):
+        if pos + 8 > len(keys_payload):
+            raise AudioProcessingError("Truncated entry header inside MP4 'keys' box.")
+        key_size, _namespace = struct.unpack_from(">I4s", keys_payload, pos)
+        if key_size < 8 or pos + key_size > len(keys_payload):
+            raise AudioProcessingError(f"Invalid key entry size {key_size} inside MP4 'keys' box.")
+        key_name = keys_payload[pos + 8 : pos + key_size].decode("utf-8", errors="replace")
+        keys_map[idx] = key_name
+        pos += key_size
+    return keys_map
+
+
+def _decode_ilst_data_box(data_payload: bytes) -> str | None:
+    """Decode an MP4 ``ilst`` child ``data`` box payload to string."""
+    if len(data_payload) < 8:
+        return None
+    (data_type,) = struct.unpack_from(">I", data_payload, 0)
+    value_bytes = data_payload[8:]
+    if data_type == 1:  # UTF-8
+        return value_bytes.decode("utf-8", errors="replace")
+    if data_type == 2:  # UTF-16BE
+        return value_bytes.decode("utf-16-be", errors="replace")
+    if data_type in (0, 21, 22) and len(value_bytes) in (1, 2, 4, 8):
+        signed = data_type == 21
+        return str(int.from_bytes(value_bytes, byteorder="big", signed=signed))
+    if value_bytes:
+        return value_bytes.decode("utf-8", errors="replace")
+    return None
+
+
+def _extract_tags_from_meta_box(meta_box: _Mp4Box) -> dict[str, str]:
+    """Extract container metadata tags from an MP4 ``meta`` box (``mdta`` & Apple ``ilst``)."""
+    _, meta_children = _split_meta_payload(meta_box.payload)
+    keys_box = next((b for b in meta_children if b.box_type == b"keys"), None)
+    ilst_box = next((b for b in meta_children if b.box_type == b"ilst"), None)
+    if ilst_box is None:
+        return {}
+
+    mdta_keys = _parse_mdta_keys_box(keys_box.payload) if keys_box is not None else {}
+    tags: dict[str, str] = {}
+
+    for item in _parse_boxes(ilst_box.payload):
+        sub_boxes = _parse_boxes(item.payload)
+        data_box = next((b for b in sub_boxes if b.box_type == b"data"), None)
+        if data_box is None:
+            continue
+        decoded_val = _decode_ilst_data_box(data_box.payload)
+        if decoded_val is None:
+            continue
+
+        key_idx = struct.unpack(">I", item.box_type)[0]
+        if key_idx in mdta_keys:
+            tags[mdta_keys[key_idx].lower()] = decoded_val
+            continue
+
+        if item.box_type == b"----":
+            name_box = next((b for b in sub_boxes if b.box_type == b"name"), None)
+            if name_box is not None and len(name_box.payload) > 4:
+                tag_name = name_box.payload[4:].decode("utf-8", errors="replace").strip().lower()
+                if tag_name:
+                    tags[tag_name] = decoded_val
+            continue
+
+        mapped_name = _APPLE_ILST_TAG_NAMES.get(item.box_type)
+        if mapped_name is not None:
+            tags[mapped_name] = decoded_val
+
+    return tags
+
+
+def read_stem_container_tags(mp4_path: Path) -> dict[str, str]:
+    """Read container-level metadata tags from an MP4/M4A/``.stem`` file in pure Python.
+
+    Inspects ISO BMFF ``moov -> meta`` and ``moov -> udta -> meta`` boxes (supporting
+    both ``mdta`` ``keys``/``ilst`` metadata written with ``-movflags +use_metadata_tags``
+    and classic Apple ``ilst`` atoms) with ZERO ``mutagen`` dependency.
+    """
+    target = Path(mp4_path)
+    if not target.is_file():
+        raise AudioProcessingError(f"MP4 file does not exist: {target}")
+
+    raw = target.read_bytes()
+    if len(raw) < 8:
+        raise AudioProcessingError(f"File is too small to be a valid MP4 container: {target}")
+
+    top_boxes = _parse_boxes(raw)
+    moov_box = next((box for box in top_boxes if box.box_type == b"moov"), None)
+    if moov_box is None:
+        raise AudioProcessingError(f"MP4 container has no 'moov' box: {target}")
+
+    tags: dict[str, str] = {}
+    moov_children = _parse_boxes(moov_box.payload)
+    for child in moov_children:
+        if child.box_type == b"meta":
+            tags.update(_extract_tags_from_meta_box(child))
+        elif child.box_type == b"udta":
+            for uchild in _parse_boxes(child.payload):
+                if uchild.box_type == b"meta":
+                    tags.update(_extract_tags_from_meta_box(uchild))
+    return tags
+
+
 def read_ni_stem_metadata(mp4_path: Path) -> dict[str, object]:
     """Read and parse the Native Instruments ``stem`` JSON atom from an MP4/M4A file."""
     target = Path(mp4_path)
@@ -646,22 +773,21 @@ def mux_stems(
         for idx in range(1, 5):
             cmd.extend([f"-disposition:a:{idx}", "0"])
 
-        # Per-stream titles & handler names
+        # Per-stream handler names (avoid per-stream 'title', which triggers FFmpeg UDTA warnings)
         for idx, (stream_title, _) in enumerate(stream_pairs):
-            cmd.extend([f"-metadata:s:a:{idx}", f"title={stream_title}"])
             cmd.extend([f"-metadata:s:a:{idx}", f"handler_name={stream_title}"])
 
-        # Container-level metadata
+        # Container-level metadata (preserved via +use_metadata_tags mdta keys/ilst)
         if request.title:
             cmd.extend(["-metadata", f"title={request.title}"])
         if request.artist:
             cmd.extend(["-metadata", f"artist={request.artist}"])
         if request.bpm is not None:
-            cmd.extend(["-metadata", f"bpm={round(request.bpm)}"])
+            cmd.extend(["-metadata", f"bpm={_format_bpm_tag(request.bpm)}"])
         if request.key_text:
             cmd.extend(["-metadata", f"initial_key={request.key_text}"])
 
-        cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(staged_output)])
+        cmd.extend(["-movflags", "+faststart+use_metadata_tags", "-f", "mp4", str(staged_output)])
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0 or not staged_output.is_file():
@@ -720,4 +846,5 @@ __all__ = [
     "inject_ni_stem_atom",
     "mux_stems",
     "read_ni_stem_metadata",
+    "read_stem_container_tags",
 ]

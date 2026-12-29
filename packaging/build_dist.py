@@ -50,11 +50,18 @@ BANNED_TRACK_B_PACKAGES: Final[frozenset[str]] = frozenset(
         "htdemucs_6s",
         "htdemucs_ft",
         "librubberband",
+        "libx264",
+        "libx265",
         "madmom",
         "mutagen",
         "pedalboard",
+        "pyqt",
+        "pyqt5",
+        "pyqt6",
         "pyrubberband",
         "rubberband",
+        "x264",
+        "x265",
     }
 )
 

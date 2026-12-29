@@ -1091,6 +1091,7 @@ def export_rekordbox_xml(
                 break
 
     resolved_phrases: tuple[PhraseSegment, ...]
+    phrase_beats_per_bar = resolved_grid.beats_per_bar if resolved_grid is not None else 4
     if phrases is not None:
         resolved_phrases = tuple(phrases)
     elif manifest is not None:
@@ -1098,6 +1099,8 @@ def export_rekordbox_xml(
         for track in manifest.tracks:
             if track.phrases:
                 found_phrases = track.phrases
+                if track.beat_grid is not None:
+                    phrase_beats_per_bar = track.beat_grid.beats_per_bar
                 break
         resolved_phrases = found_phrases
     else:
@@ -1219,7 +1222,16 @@ def export_rekordbox_xml(
             phrase.label,
             (phrase.label.value.replace("_", " ").title(), "#38BDF8"),
         )
-        start_sec = round(float(phrase.start_seconds), 3)
+        start_beats = float(phrase.start_bar * phrase_beats_per_bar)
+        start_sec = round(
+            _beats_to_seconds(
+                start_beats,
+                master_bpm=average_bpm,
+                tempo_automation=tempo_automation,
+                origin_seconds=origin_sec,
+            ),
+            3,
+        )
         norm_name = display_name.lower()
 
         already_present = any(
@@ -1265,6 +1277,64 @@ def export_rekordbox_xml(
 # ---------------------------------------------------------------------------
 # High-Level Offline Mashup Export Orchestrator
 # ---------------------------------------------------------------------------
+
+
+def _default_rekordbox_xml_path(output_path: Path) -> Path:
+    """Resolve default Rekordbox XML sidecar path, stripping ``.stem.mp4``/``.stem.m4a``."""
+    name = output_path.name
+    lower_name = name.lower()
+    for compound_suffix in (".stem.mp4", ".stem.m4a"):
+        if lower_name.endswith(compound_suffix) and len(name) > len(compound_suffix):
+            return output_path.with_name(f"{name[: -len(compound_suffix)]}.xml")
+    return output_path.with_suffix(".xml")
+
+
+def _scale_stem_for_mastering(
+    stem: NDArray[np.float32],
+    *,
+    applied_linear_gain_db: float,
+    ceiling_dbtp: float,
+) -> NDArray[np.float32]:
+    """Apply matching constant linear mastering gain to an individual stem with peak ceiling."""
+    linear_gain = float(10.0 ** (applied_linear_gain_db / 20.0))
+    scaled = np.ascontiguousarray(stem.astype(np.float64) * linear_gain, dtype=np.float32)
+    ceiling_linear = float(10.0 ** (ceiling_dbtp / 20.0))
+    if float(np.max(np.abs(scaled))) > ceiling_linear:
+        scaled = np.ascontiguousarray(
+            np.clip(scaled, -ceiling_linear, ceiling_linear),
+            dtype=np.float32,
+        )
+    return scaled
+
+
+def _read_verified_stem_tags(
+    output_path: Path,
+    *,
+    require_valid_container: bool,
+) -> dict[str, str]:
+    """Read actual metadata tags from a written ``.stem`` MP4/M4A container (never fabricated)."""
+    try:
+        module = importlib.import_module("mashup_studio.stem_mux")
+    except ModuleNotFoundError as err:
+        if require_valid_container:
+            raise AudioProcessingError(
+                "Module 'mashup_studio.stem_mux' is required to verify .stem container tags."
+            ) from err
+        return {}
+    reader = getattr(module, "read_stem_container_tags", None)
+    if reader is None:
+        if require_valid_container:
+            raise AudioProcessingError(
+                "Module 'mashup_studio.stem_mux' does not export 'read_stem_container_tags'."
+            )
+        return {}
+    try:
+        parsed = reader(output_path)
+    except AudioProcessingError:
+        if require_valid_container:
+            raise
+        return {}
+    return {str(k): str(v) for k, v in parsed.items()}
 
 
 def _extract_four_stems(
@@ -1371,6 +1441,25 @@ def export_mashup(
         tags_written = read_id3v2_tags(request.output_path)
     elif fmt in (ExportAudioFormat.STEM_MP4, ExportAudioFormat.STEM_M4A):
         drums, bass, other, vocals = _extract_four_stems(stems)
+        if (
+            request.mastering is not None
+            and mastering_report is not None
+            and not mastering_report.gate_floor_bypassed
+        ):
+            gain_db = mastering_report.applied_linear_gain_db
+            ceiling_dbtp = request.mastering.true_peak_ceiling_dbtp
+            drums = _scale_stem_for_mastering(
+                drums, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+            )
+            bass = _scale_stem_for_mastering(
+                bass, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+            )
+            other = _scale_stem_for_mastering(
+                other, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+            )
+            vocals = _scale_stem_for_mastering(
+                vocals, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+            )
         resolved_muxer = stem_muxer if stem_muxer is not None else _resolve_default_stem_muxer()
         stem_req = StemMuxRequest(
             output_path=request.output_path,
@@ -1390,14 +1479,10 @@ def export_mashup(
             vocals=vocals,
             request=stem_req,
         )
-        tags_written = {"TITLE": request.metadata.title}
-        if request.metadata.artist:
-            tags_written["ARTIST"] = request.metadata.artist
-        if request.metadata.bpm is not None:
-            tags_written["BPM"] = _format_exact_bpm(request.metadata.bpm)
-        formatted_key = request.metadata.formatted_key()
-        if formatted_key is not None:
-            tags_written["KEY"] = formatted_key
+        tags_written = _read_verified_stem_tags(
+            request.output_path,
+            require_valid_container=(stem_muxer is None),
+        )
     else:
         raise AudioProcessingError(f"Unsupported export format: {fmt!r}")
 
@@ -1406,7 +1491,7 @@ def export_mashup(
         xml_target = (
             request.rekordbox_xml_path
             if request.rekordbox_xml_path is not None
-            else request.output_path.with_suffix(".xml")
+            else _default_rekordbox_xml_path(request.output_path)
         )
         rekordbox_xml_path = export_rekordbox_xml(
             xml_target,

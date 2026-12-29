@@ -95,11 +95,21 @@ class TestBuildDistPlans:
         assert "--include-module=mashup_studio._rt_audio" in cmd
 
         # Track-B copyleft and model weight exclusions
-        assert "--nofollow-import-to=mutagen" in cmd
-        assert "--nofollow-import-to=pedalboard" in cmd
-        assert "--nofollow-import-to=librubberband" in cmd
-        assert "--nofollow-import-to=essentia" in cmd
-        assert "--nofollow-import-to=aalink" in cmd
+        for banned in (
+            "mutagen",
+            "pedalboard",
+            "librubberband",
+            "essentia",
+            "aalink",
+            "pyqt5",
+            "pyqt6",
+            "pyqt",
+            "libx264",
+            "libx265",
+            "x264",
+            "x265",
+        ):
+            assert f"--nofollow-import-to={banned}" in cmd
         assert "--noinclude-data-files=*.onnx" in cmd
         assert "--noinclude-data-files=*.ckpt" in cmd
 
@@ -157,11 +167,21 @@ class TestBuildDistPlans:
         assert "--hidden-import=mashup_studio._rt_audio" in cmd
 
         # Track-B banned exclusions
-        assert "--exclude-module=mutagen" in cmd
-        assert "--exclude-module=pedalboard" in cmd
-        assert "--exclude-module=librubberband" in cmd
-        assert "--exclude-module=essentia" in cmd
-        assert "--exclude-module=aalink" in cmd
+        for banned in (
+            "mutagen",
+            "pedalboard",
+            "librubberband",
+            "essentia",
+            "aalink",
+            "pyqt5",
+            "pyqt6",
+            "pyqt",
+            "libx264",
+            "libx265",
+            "x264",
+            "x265",
+        ):
+            assert f"--exclude-module={banned}" in cmd
 
         # Strict --onefile ban
         assert "--onefile" not in cmd
@@ -228,7 +248,22 @@ class TestTrackBPackagingGuards:
 
     @pytest.mark.parametrize(
         "banned_pkg",
-        ["mutagen", "pedalboard", "librubberband", "essentia", "aalink", "madmom", "htdemucs"],
+        [
+            "mutagen",
+            "pedalboard",
+            "librubberband",
+            "essentia",
+            "aalink",
+            "madmom",
+            "htdemucs",
+            "pyqt5",
+            "pyqt6",
+            "pyqt",
+            "libx264",
+            "libx265",
+            "x264",
+            "x265",
+        ],
     )
     def test_banned_track_b_package_raises_compliance_error(self, banned_pkg: str) -> None:
         mod = _load_build_dist_module()
@@ -270,7 +305,14 @@ class TestPlatformPackagingArtifacts:
         assert "WIN_PD_OVERRIDE_" in text
         assert "NEVER package `--onefile`" in text
 
-    def test_macos_sign_and_notarize_script_bash_syntax_and_dry_run(self) -> None:
+        # SignTool and SignedUninstaller MUST be guarded inside #ifdef SIGN_ENABLED ... #endif
+        ifdef_idx = text.index("#ifdef SIGN_ENABLED")
+        signtool_idx = text.index("SignTool=mashup_signtool")
+        signed_uninst_idx = text.index("SignedUninstaller=yes")
+        endif_idx = text.index("#endif", ifdef_idx)
+        assert ifdef_idx < signtool_idx < signed_uninst_idx < endif_idx
+
+    def test_macos_sign_and_notarize_script_bash_syntax_and_dry_run(self, tmp_path: Path) -> None:
         assert SIGN_SCRIPT_PATH.is_file()
         syntax = subprocess.run(
             ["bash", "-n", str(SIGN_SCRIPT_PATH)],
@@ -280,13 +322,38 @@ class TestPlatformPackagingArtifacts:
         )
         assert syntax.returncode == 0, syntax.stderr
 
+        # Build a realistic fake .app bundle containing .dylib, .so, .framework, & Mach-O exec
+        fake_app = tmp_path / "Mashup Studio.app"
+        fw_dir = fake_app / "Contents" / "Frameworks" / "QtCore.framework"
+        macos_dir = fake_app / "Contents" / "MacOS"
+        fw_dir.mkdir(parents=True)
+        macos_dir.mkdir(parents=True)
+
+        dylib_path = fake_app / "Contents" / "Frameworks" / "libwgpu_native.dylib"
+        dylib_path.write_bytes(b"fake-dylib")
+        so_path = fake_app / "Contents" / "MacOS" / "_dsp_stretch.so"
+        so_path.write_bytes(b"fake-so")
+        # 64-bit arm64 Mach-O executable header (MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE)
+        macho_exec = macos_dir / "mashup-studio"
+        macho_exec.write_bytes(
+            b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00" + b"\x00" * 16
+        )
+        macho_exec.chmod(0o755)
+        # 64-bit arm64 Mach-O dylib inside framework without .dylib suffix (MH_DYLIB = 6)
+        fw_bin = fw_dir / "QtCore"
+        fw_bin.write_bytes(
+            b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00" + b"\x00" * 16
+        )
+        fw_bin.chmod(0o755)
+
+        fake_dmg = tmp_path / "MashupStudio-arm64.dmg"
         dry = subprocess.run(
             [
                 "bash",
                 str(SIGN_SCRIPT_PATH),
                 "--dry-run",
-                "dist/Mashup Studio.app",
-                "dist/MashupStudio-arm64.dmg",
+                str(fake_app),
+                str(fake_dmg),
             ],
             capture_output=True,
             text=True,
@@ -298,6 +365,35 @@ class TestPlatformPackagingArtifacts:
         assert "xcrun notarytool submit" in dry.stdout
         assert "--wait" in dry.stdout
         assert "xcrun stapler staple" in dry.stdout
+
+        codesign_lines = [
+            line
+            for line in dry.stdout.splitlines()
+            if line.startswith("[dry-run] codesign --force ")
+        ]
+        dylib_lines = [line for line in codesign_lines if "libwgpu_native.dylib" in line]
+        so_lines = [line for line in codesign_lines if "_dsp_stretch.so" in line]
+        fw_bin_lines = [line for line in codesign_lines if line.endswith("QtCore")]
+        fw_dir_lines = [line for line in codesign_lines if line.endswith("QtCore.framework")]
+        exec_lines = [line for line in codesign_lines if line.endswith("mashup-studio")]
+        app_lines = [line for line in codesign_lines if line.endswith("Mashup\\ Studio.app")]
+
+        assert len(dylib_lines) == 1
+        assert len(so_lines) == 1
+        assert len(fw_bin_lines) == 1
+        assert len(fw_dir_lines) == 1
+        assert len(exec_lines) == 1
+        assert len(app_lines) == 1
+
+        # Shared libraries and frameworks MUST NOT receive --entitlements
+        assert "--entitlements" not in dylib_lines[0]
+        assert "--entitlements" not in so_lines[0]
+        assert "--entitlements" not in fw_bin_lines[0]
+        assert "--entitlements" not in fw_dir_lines[0]
+
+        # Mach-O executables and the top-level .app bundle MUST receive --entitlements
+        assert "--entitlements" in exec_lines[0]
+        assert "--entitlements" in app_lines[0]
 
     def test_packaging_readme_present_and_complete(self) -> None:
         assert PACKAGING_README_PATH.is_file()

@@ -340,6 +340,11 @@ def measure_loudness(
     sr = _require_sample_rate(sample_rate_hz)
     factor = _require_oversample_factor(oversample_factor)
     gate_floor = _require_finite_float(gate_floor_lufs, "gate_floor_lufs")
+    if gate_floor < LUFS_GATE_FLOOR:
+        raise AudioProcessingError(
+            f"gate_floor_lufs must be >= {LUFS_GATE_FLOOR} (BS.1770-4 absolute gate), "
+            f"got {gate_floor}."
+        )
     data, _ = _prepare_audio_f64(audio)
     data_2d = _as_2d(data)
 

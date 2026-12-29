@@ -2261,7 +2261,7 @@ def _require_peak_db(value: float, field_name: str) -> None:
         )
     if value == -math.inf:
         return
-    _require_range(value, field_name, high=24.0)
+    _require_range(value, field_name, high=48.0)
 
 
 def _require_non_empty_file_path(value: Path, field_name: str) -> None:
@@ -2355,7 +2355,7 @@ class LoudnessMeasurement:
                 self.integrated_lufs,
                 "integrated_lufs",
                 low=LUFS_GATE_FLOOR,
-                high=6.0,
+                high=48.0,
             )
             if self.integrated_lufs <= LUFS_GATE_FLOOR and not self.is_below_gate_floor:
                 raise ContractValidationError(
@@ -2393,7 +2393,7 @@ class MasteringConfig:
             raise ContractValidationError(
                 f"oversample_factor must be one of (1, 2, 4, 8), got {self.oversample_factor}."
             )
-        _require_range(self.gate_floor_lufs, "gate_floor_lufs", low=-90.0, high=-40.0)
+        _require_range(self.gate_floor_lufs, "gate_floor_lufs", low=LUFS_GATE_FLOOR, high=-40.0)
         if not isinstance(self.preset, MasteringPreset):
             raise ContractValidationError(f"preset must be a MasteringPreset, got {self.preset!r}.")
 

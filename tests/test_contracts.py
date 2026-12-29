@@ -1339,12 +1339,13 @@ def test_loudness_measurement_validation_and_gate_floor_edges() -> None:
     assert custom_gate_floor.is_below_gate_floor is True
 
     hot_signal = LoudnessMeasurement(
-        integrated_lufs=6.0,
+        integrated_lufs=48.0,
         loudness_range_lu=2.0,
-        sample_peak_dbfs=24.0,
-        true_peak_dbtp=24.0,
+        sample_peak_dbfs=48.0,
+        true_peak_dbtp=48.0,
     )
-    assert hot_signal.true_peak_dbtp == 24.0
+    assert hot_signal.integrated_lufs == 48.0
+    assert hot_signal.true_peak_dbtp == 48.0
 
     # -inf integrated_lufs requires is_below_gate_floor=True
     with pytest.raises(ContractValidationError, match="is_below_gate_floor"):
@@ -1358,7 +1359,7 @@ def test_loudness_measurement_validation_and_gate_floor_edges() -> None:
     for bad_lufs, below in (
         (-70.1, False),
         (-70.1, True),
-        (6.1, False),
+        (48.1, False),
         (math.inf, True),
         (math.nan, True),
     ):
@@ -1370,8 +1371,8 @@ def test_loudness_measurement_validation_and_gate_floor_edges() -> None:
         with pytest.raises(ContractValidationError, match="loudness_range_lu"):
             LoudnessMeasurement(-14.0, bad_lra, -1.0, -1.0)
 
-    # Invalid sample_peak_dbfs / true_peak_dbtp rejected (NaN, +inf, > 24.0)
-    for bad_peak in (math.nan, math.inf, 24.1):
+    # Invalid sample_peak_dbfs / true_peak_dbtp rejected (NaN, +inf, > 48.0)
+    for bad_peak in (math.nan, math.inf, 48.1):
         with pytest.raises(ContractValidationError, match="sample_peak_dbfs"):
             LoudnessMeasurement(-14.0, 4.0, bad_peak, -1.0)
         with pytest.raises(ContractValidationError, match="true_peak_dbtp"):
@@ -1395,7 +1396,7 @@ def test_mastering_config_and_report_validation() -> None:
             lookahead_ms=0.5 if factor == 1 else 50.0,
             release_ms=5.0 if factor == 1 else 2000.0,
             oversample_factor=factor,
-            gate_floor_lufs=-40.0 if factor == 1 else -90.0,
+            gate_floor_lufs=-40.0 if factor == 1 else LUFS_GATE_FLOOR,
             preset=MasteringPreset.CUSTOM,
         )
         assert valid.oversample_factor == factor
@@ -1412,7 +1413,7 @@ def test_mastering_config_and_report_validation() -> None:
         (lambda: MasteringConfig(oversample_factor=3), "oversample_factor"),
         (lambda: MasteringConfig(oversample_factor=16), "oversample_factor"),
         (lambda: MasteringConfig(oversample_factor=True), "oversample_factor"),
-        (lambda: MasteringConfig(gate_floor_lufs=-90.1), "gate_floor_lufs"),
+        (lambda: MasteringConfig(gate_floor_lufs=-70.1), "gate_floor_lufs"),
         (lambda: MasteringConfig(gate_floor_lufs=-39.9), "gate_floor_lufs"),
     )
     for factory, match in invalid_configs:

@@ -33,6 +33,7 @@ from mashup_studio.stem_mux import (
     inject_ni_stem_atom,
     mux_stems,
     read_ni_stem_metadata,
+    read_stem_container_tags,
 )
 
 
@@ -245,6 +246,27 @@ def test_mux_stems_end_to_end_ffprobe_decode_and_ni_atom(
     assert isinstance(fmt_tags, dict)
     assert fmt_tags.get("title") == "Midnight Mashup"
     assert fmt_tags.get("artist") == "Mashup Studio"
+    assert fmt_tags.get("bpm") == "128"
+    assert fmt_tags.get("initial_key") == "8A"
+
+    # Verify pure-Python container tag reader matches ffprobe truthfully
+    container_tags = read_stem_container_tags(output_path)
+    assert container_tags.get("title") == "Midnight Mashup"
+    assert container_tags.get("artist") == "Mashup Studio"
+    assert container_tags.get("bpm") == "128"
+    assert container_tags.get("initial_key") == "8A"
+
+    # Verify ffmpeg warning-level decode emits ZERO stderr warnings (no UDTA parsing errors)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+    warn_proc = subprocess.run(
+        [ffmpeg_bin, "-v", "warning", "-i", str(output_path), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert warn_proc.returncode == 0
+    assert warn_proc.stderr.strip() == "", f"Unexpected ffmpeg decode warning: {warn_proc.stderr}"
 
     # 2. Decode EVERY ONE of the 5 streams independently via real ffmpeg and verify frequency!
     for idx, expected_freq in enumerate(freqs):
@@ -451,4 +473,50 @@ def test_mono_promotion_and_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(AudioProcessingError):
         read_ni_stem_metadata(broken)
     with pytest.raises(AudioProcessingError):
+        read_stem_container_tags(broken)
+    with pytest.raises(AudioProcessingError):
         inject_ni_stem_atom(broken, build_ni_stem_metadata_json())
+
+
+def test_fractional_bpm_container_tags_and_clean_ffmpeg_decode(tmp_path: Path) -> None:
+    """Fractional BPM and initial_key survive NI stem atom injection with zero ffmpeg warnings."""
+    sr = 48_000
+    tone = _stereo_tone(440.0, sr, 0.5)
+    out = tmp_path / "fractional.stem.mp4"
+    req = StemMuxRequest(
+        output_path=out,
+        sample_rate_hz=sr,
+        codec=StemMuxCodec.ALAC,
+        title="Half-BPM Edit",
+        artist="DJ Precision",
+        bpm=126.5,
+        key_text="11A",
+    )
+    mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=req)
+
+    probe = _ffprobe_json(out)
+    fmt = probe["format"]
+    assert isinstance(fmt, dict)
+    fmt_tags = fmt.get("tags", {})
+    assert isinstance(fmt_tags, dict)
+    assert fmt_tags.get("title") == "Half-BPM Edit"
+    assert fmt_tags.get("artist") == "DJ Precision"
+    assert fmt_tags.get("bpm") == "126.5"
+    assert fmt_tags.get("initial_key") == "11A"
+
+    tags = read_stem_container_tags(out)
+    assert tags["title"] == "Half-BPM Edit"
+    assert tags["artist"] == "DJ Precision"
+    assert tags["bpm"] == "126.5"
+    assert tags["initial_key"] == "11A"
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+    warn_proc = subprocess.run(
+        [ffmpeg_bin, "-v", "warning", "-i", str(out), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert warn_proc.returncode == 0
+    assert warn_proc.stderr.strip() == ""

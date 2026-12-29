@@ -53,9 +53,11 @@ OutputDir=..\..\dist\installer
 OutputBaseFilename=MashupStudio-{#MyAppVersion}-win64-setup
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-; Authenticode signing via InnoSetup SignTool (configure with /Smashup_signtool=...)
+; Authenticode signing via InnoSetup SignTool (configure with /DSIGN_ENABLED /Smashup_signtool=...)
+#ifdef SIGN_ENABLED
 SignTool=mashup_signtool
 SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

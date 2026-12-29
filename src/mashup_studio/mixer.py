@@ -1379,6 +1379,30 @@ class MashupMixer:
                 return None
             return (ps.block_samples, ps.interval_samples, ps.split_computation)
 
+    def get_lane_audio_for_export(self, lane_id: str) -> NDArray[np.float32] | None:
+        """Return a stereo float32 copy of a lane's rendered or sliced source audio."""
+        if self._is_closed():
+            return None
+        with self._lanes_lock:
+            lane = self._lanes.get(lane_id)
+        if lane is None:
+            return None
+        with lane.lock:
+            if lane.removed or lane.faulted:
+                return None
+            if lane.offline_audio is not None:
+                return np.ascontiguousarray(lane.offline_audio, dtype=np.float32).copy()
+            length = max(0, lane.source_out_frame - lane.source_in_frame)
+            if length <= 0:
+                return None
+            return _slice_stereo_padded(
+                lane.source_audio,
+                lane.source_in_frame,
+                lane.source_out_frame,
+                lane.source_in_frame,
+                length,
+            )
+
     # -----------------------------------------------------------------------
     # Master Controls & Transport
     # -----------------------------------------------------------------------

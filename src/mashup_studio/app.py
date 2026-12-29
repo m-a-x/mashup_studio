@@ -165,8 +165,8 @@ def launch_gui(
     from mashup_studio.gui_main import (
         AtomicProjectManifestStore,
         MashupMainWindow,
+        build_demo_showcase_workspace,
         capture_window_screenshot,
-        create_demo_showcase_workspace,
     )
     from mashup_studio.timeline_state import LaneDisplayMode
 
@@ -196,16 +196,16 @@ def launch_gui(
 
     window: MashupMainWindow | None = None
     with contextlib.ExitStack() as stack:
-        demo_bundle = None
+        demo_ws = None
         if use_demo:
             tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mashup_demo_")))
-            demo_bundle = create_demo_showcase_workspace(tmp_dir / "mipmaps")
+            demo_ws = build_demo_showcase_workspace(tmp_dir / "mipmaps")
 
         try:
             initial_manifest = (
                 loaded_manifest
                 if loaded_manifest is not None
-                else (demo_bundle[0] if demo_bundle is not None else None)
+                else (demo_ws.manifest if demo_ws is not None else None)
             )
             window = MashupMainWindow(
                 manifest=initial_manifest,
@@ -215,12 +215,13 @@ def launch_gui(
             )
             window.resize(max(800, int(width)), max(560, int(height)))
 
-            if demo_bundle is not None:
-                _demo_manifest, demo_records, demo_mipmaps = demo_bundle
-                window.library_dock.set_records(demo_records)
-                for (tid, stem_kind), mm in demo_mipmaps.items():
+            if demo_ws is not None:
+                window.library_dock.set_records(demo_ws.records)
+                for (tid, stem_kind), mm in demo_ws.mipmaps.items():
                     window.register_owned_mipmap(mm)
                     window.timeline_widget.bind_track_stem_mipmap(tid, stem_kind, mm)
+                for (tid, stem_kind), audio in demo_ws.audio_buffers.items():
+                    window.register_track_stem_audio(tid, stem_kind, audio)
                 window.timeline_widget.set_track_lane_mode(
                     "track-inst", LaneDisplayMode.EXPANDED_STACKED, record_undo=False
                 )

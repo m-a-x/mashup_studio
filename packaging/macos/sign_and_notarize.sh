@@ -89,7 +89,17 @@ run_cmd() {
     fi
 }
 
-sign_item() {
+sign_library() {
+    local target="$1"
+    run_cmd codesign \
+        --force \
+        --options runtime \
+        --timestamp \
+        --sign "$DEVELOPER_ID_APP" \
+        "$target"
+}
+
+sign_executable() {
     local target="$1"
     run_cmd codesign \
         --force \
@@ -102,25 +112,30 @@ sign_item() {
 
 echo "==> Step 1: Signing nested .dylib, .so, and .framework binaries inside ${APP_BUNDLE}"
 if [[ -d "$APP_BUNDLE" ]]; then
-    # Sign shared libraries (.dylib and Python C-extension .so modules) deepest-first
+    # Sign shared libraries (.dylib and Python C-extension .so modules) deepest-first without entitlements
     while IFS= read -r -d '' bin_path; do
-        sign_item "$bin_path"
+        sign_library "$bin_path"
     done < <(
         find "$APP_BUNDLE" -depth -type f \( -name "*.dylib" -o -name "*.so" \) -print0
     )
 
-    # Sign nested executables inside Frameworks / Helpers / MacOS
-    while IFS= read -r -d '' exec_path; do
-        if file "$exec_path" | grep -q "Mach-O"; then
-            sign_item "$exec_path"
+    # Sign nested Mach-O binaries inside Contents (entitlements ONLY for executables, never libraries)
+    while IFS= read -r -d '' mach_path; do
+        if [[ -x "$mach_path" ]]; then
+            file_desc="$(file -b "$mach_path")"
+            if [[ "$file_desc" == *"Mach-O"* && "$file_desc" == *"executable"* ]]; then
+                sign_executable "$mach_path"
+            elif [[ "$file_desc" == *"Mach-O"* ]]; then
+                sign_library "$mach_path"
+            fi
         fi
     done < <(
-        find "$APP_BUNDLE/Contents" -depth -type f -perm +111 ! -name "*.dylib" ! -name "*.so" -print0
+        find "$APP_BUNDLE/Contents" -depth -type f ! -name "*.dylib" ! -name "*.so" -print0
     )
 
-    # Sign nested .framework bundles after their internal binaries
+    # Sign nested .framework bundles after their internal binaries (no app entitlements)
     while IFS= read -r -d '' fw_path; do
-        sign_item "$fw_path"
+        sign_library "$fw_path"
     done < <(
         find "$APP_BUNDLE" -depth -type d -name "*.framework" -print0
     )
@@ -129,7 +144,7 @@ else
 fi
 
 echo "==> Step 2: Signing top-level .app bundle with Hardened Runtime"
-sign_item "$APP_BUNDLE"
+sign_executable "$APP_BUNDLE"
 
 echo "==> Step 3: Verifying strict deep signature on ${APP_BUNDLE}"
 run_cmd codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
