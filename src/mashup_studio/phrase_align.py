@@ -1002,9 +1002,11 @@ def snap_phrases_to_downbeats(
     # Step 1: Snap each segment start/end to anchors while preventing overlaps.
     snapped_drafts: list[tuple[PhraseLabel, int, int, float]] = []
     min_start_idx = 0
+    contiguous_chain_end: float | None = None
 
     for idx, pred in enumerate(sorted_preds):
         is_last = idx == (n_preds - 1)
+        is_contiguous = False
 
         if not snapped_drafts:
             start_candidates = all_indices[:-1]
@@ -1012,14 +1014,19 @@ def snap_phrases_to_downbeats(
                 pred.start_seconds, anchors, allowed_indices=start_candidates
             )
         else:
-            # Contiguous boundary with previous segment when close; otherwise snap to downbeats.
-            if pred.start_seconds <= sorted_preds[idx - 1].end_seconds + 1e-6:
+            # Stay contiguous with the last kept segment only when no unbridged gap intervened.
+            is_contiguous = (
+                contiguous_chain_end is not None
+                and pred.start_seconds <= contiguous_chain_end + 1e-6
+            )
+            if is_contiguous:
                 start_idx = min_start_idx
             else:
                 valid_starts = tuple(i for i in internal_indices if i >= min_start_idx)
                 if not valid_starts:
                     valid_starts = tuple(i for i in all_indices[:-1] if i >= min_start_idx)
                 if not valid_starts:
+                    contiguous_chain_end = None
                     continue
                 start_idx = _nearest_anchor_index(
                     pred.start_seconds, anchors, allowed_indices=valid_starts
@@ -1038,11 +1045,17 @@ def snap_phrases_to_downbeats(
 
         end_idx = _nearest_anchor_index(pred.end_seconds, anchors, allowed_indices=end_candidates)
         if end_idx <= start_idx:
-            # Degenerate zero-length segment after snapping: collapse cleanly.
+            # Degenerate zero-length segment after snapping: collapse cleanly without pulling
+            # subsequent post-gap segments backward across an unbridged gap.
+            if is_contiguous and contiguous_chain_end is not None:
+                contiguous_chain_end = max(contiguous_chain_end, pred.end_seconds)
+            else:
+                contiguous_chain_end = None
             continue
 
         snapped_drafts.append((pred.label, start_idx, end_idx, float(pred.confidence)))
         min_start_idx = end_idx
+        contiguous_chain_end = pred.end_seconds
 
     # If every raw prediction collapsed (e.g. ultra-short track), emit one full-span phrase.
     if not snapped_drafts:
@@ -1306,11 +1319,12 @@ def _extract_raw_predictions_from_allin1_result(
     duration_seconds: float,
 ) -> tuple[RawPhrasePrediction, ...]:
     """Parse segment objects or dicts returned by ``allin1.analyze``."""
-    target = (
-        result[0]
-        if isinstance(result, Sequence) and not isinstance(result, (str, bytes))
-        else result
-    )
+    if isinstance(result, Sequence) and not isinstance(result, (str, bytes)):
+        if len(result) == 0:
+            raise AudioProcessingError("allin1 returned an empty result sequence.")
+        target = result[0]
+    else:
+        target = result
     raw_segments = (
         target.get("segments") if isinstance(target, Mapping) else getattr(target, "segments", None)
     )
@@ -1332,19 +1346,33 @@ def _extract_raw_predictions_from_allin1_result(
 
         if not isinstance(raw_label, (str, PhraseLabel)):
             raise AudioProcessingError(f"Invalid allin1 segment label: {raw_label!r}.")
-        if not isinstance(start_s, (int, float)) or not isinstance(end_s, (int, float)):
+        if (
+            isinstance(start_s, bool)
+            or not isinstance(start_s, (int, float))
+            or not math.isfinite(start_s)
+            or isinstance(end_s, bool)
+            or not isinstance(end_s, (int, float))
+            or not math.isfinite(end_s)
+        ):
             raise AudioProcessingError(f"Invalid allin1 segment bounds: ({start_s!r}, {end_s!r}).")
+        if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not math.isfinite(conf):
+            raise AudioProcessingError(f"Invalid allin1 segment confidence: {conf!r}.")
+        try:
+            mapped_label = map_phrase_label(raw_label)
+        except ContractValidationError as err:
+            raise AudioProcessingError(
+                f"Invalid allin1 segment label {raw_label!r}: {err}"
+            ) from err
         s_clamped = max(0.0, min(duration_seconds, float(start_s)))
         e_clamped = max(0.0, min(duration_seconds, float(end_s)))
         if e_clamped <= s_clamped:
             continue
-        conf_val = float(conf) if isinstance(conf, (int, float)) else 1.0
         preds.append(
             RawPhrasePrediction(
-                label=map_phrase_label(raw_label),
+                label=mapped_label,
                 start_seconds=s_clamped,
                 end_seconds=e_clamped,
-                confidence=float(np.clip(conf_val, 0.0, 1.0)),
+                confidence=float(np.clip(float(conf), 0.0, 1.0)),
             )
         )
 

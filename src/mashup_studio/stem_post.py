@@ -65,6 +65,16 @@ BLOCKED_NONCOMMERCIAL_MODEL_FAMILIES: Final[tuple[str, ...]] = (
     "deformer",
 )
 
+# Token-boundary patterns catching separator-split variants (e.g., ht-demucs, mad_mom, de-former)
+# without false-positives on unrelated permissive models such as "wide_former" or "roformer".
+_BLOCKED_NONCOMMERCIAL_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    ("htdemucs", re.compile(r"(?:^|[^a-z0-9])ht[^a-z0-9]?demucs(?:$|[^a-z]|ft|6s)")),
+    ("madmom", re.compile(r"(?:^|[^a-z0-9])mad[^a-z0-9]?mom(?:$|[^a-z])")),
+    ("becruily", re.compile(r"(?:^|[^a-z0-9])becruily(?:$|[^a-z])")),
+    ("sucial", re.compile(r"(?:^|[^a-z0-9])sucial(?:$|[^a-z])")),
+    ("deformer", re.compile(r"(?:^|[^a-z0-9])de[^a-z0-9]?former(?:$|[^a-z])")),
+)
+
 UVR_MANDATORY_ATTRIBUTION: Final[str] = "UVR (Anjok07 & aufr33)"
 
 UVR_MDXNET_KARA_2_CHECKPOINT: Final[ModelCheckpointRef] = ModelCheckpointRef(
@@ -344,9 +354,15 @@ def validate_track_b_model(model: ModelCheckpointRef | str) -> None:
         normalized = raw.strip().lower()
         tokens = set(re.split(r"[^a-z0-9]+", normalized))
         for blocked in BLOCKED_NONCOMMERCIAL_MODEL_FAMILIES:
-            if blocked in tokens or blocked in normalized:
+            if blocked in tokens:
                 raise LicenseComplianceError(
                     f"Model {raw!r} matches non-commercial family {blocked!r} and is "
+                    "excluded under Licensing Track B."
+                )
+        for family, pattern in _BLOCKED_NONCOMMERCIAL_PATTERNS:
+            if pattern.search(normalized) is not None:
+                raise LicenseComplianceError(
+                    f"Model {raw!r} matches non-commercial family {family!r} and is "
                     "excluded under Licensing Track B."
                 )
 

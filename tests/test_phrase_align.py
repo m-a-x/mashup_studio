@@ -1062,3 +1062,99 @@ def test_end_to_end_beat_this_tracker_into_phrase_segmenter(tmp_path: Path) -> N
             assert phrase.start_frame in downbeat_frames
         if idx < len(phrases) - 1:
             assert phrase.end_frame in downbeat_frames
+
+
+def test_snap_phrases_post_gap_collapsed_segment_does_not_pull_next_segment_backward() -> None:
+    """A degenerate segment collapsing after an unbridged gap must not pull the next phrase back."""
+    sr = 48_000
+    grid = _build_steady_beat_grid(num_bars=8, bpm=120.0, sample_rate_hz=sr)  # 0, 2, 4, ..., 16 s
+
+    # Unbridged gap [2.0, 6.0], followed by tiny BRIDGE [6.0, 6.1] that collapses to 6.0,
+    # followed by CHORUS [6.1, 16.0] which must snap its start to 6.0 (NOT pull back to 2.0!).
+    raw = (
+        RawPhrasePrediction(PhraseLabel.INTRO, 0.0, 2.0, 0.90),
+        RawPhrasePrediction(PhraseLabel.BRIDGE, 6.0, 6.1, 0.60),
+        RawPhrasePrediction(PhraseLabel.CHORUS, 6.1, 16.0, 0.95),
+    )
+    snapped = snap_phrases_to_downbeats(raw, grid)
+    _assert_phrase_and_track_invariants(snapped, grid)
+
+    assert [(p.label, p.start_seconds, p.end_seconds) for p in snapped] == [
+        (PhraseLabel.INTRO, 0.0, 2.0),
+        (PhraseLabel.CHORUS, 6.0, 16.0),
+    ]
+    assert [(p.start_bar, p.end_bar) for p in snapped] == [(0, 1), (3, 8)]
+
+    # Multiple post-gap collapsed segments before CHORUS also stay at 6.0.
+    raw_multi = (
+        RawPhrasePrediction(PhraseLabel.INTRO, 0.0, 2.0, 0.90),
+        RawPhrasePrediction(PhraseLabel.BRIDGE, 6.0, 6.05, 0.50),
+        RawPhrasePrediction(PhraseLabel.SOLO, 6.05, 6.12, 0.55),
+        RawPhrasePrediction(PhraseLabel.CHORUS, 6.12, 16.0, 0.95),
+    )
+    snapped_multi = snap_phrases_to_downbeats(raw_multi, grid)
+    _assert_phrase_and_track_invariants(snapped_multi, grid)
+    assert [(p.label, p.start_seconds, p.end_seconds) for p in snapped_multi] == [
+        (PhraseLabel.INTRO, 0.0, 2.0),
+        (PhraseLabel.CHORUS, 6.0, 16.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("bad_result", "match"),
+    [
+        ([], "empty result sequence"),
+        ((), "empty result sequence"),
+        (SimpleNamespace(segments=[{"label": "intro", "start": True, "end": 4.0}]), "bounds"),
+        (SimpleNamespace(segments=[{"label": "intro", "start": 0.0, "end": False}]), "bounds"),
+        (
+            SimpleNamespace(segments=[{"label": "intro", "start": float("nan"), "end": 4.0}]),
+            "bounds",
+        ),
+        (
+            SimpleNamespace(segments=[{"label": "intro", "start": 0.0, "end": float("inf")}]),
+            "bounds",
+        ),
+        (
+            SimpleNamespace(
+                segments=[{"label": "intro", "start": 0.0, "end": 4.0, "confidence": float("nan")}]
+            ),
+            "confidence",
+        ),
+        (
+            SimpleNamespace(
+                segments=[{"label": "intro", "start": 0.0, "end": 4.0, "confidence": True}]
+            ),
+            "confidence",
+        ),
+        (
+            SimpleNamespace(segments=[{"label": "bogus_label", "start": 0.0, "end": 4.0}]),
+            "label",
+        ),
+    ],
+)
+def test_allin1_adapter_rejects_malformed_results_with_audio_processing_error(
+    tmp_path: Path, bad_result: object, match: str
+) -> None:
+    """Malformed allin1 payloads (empty list, bool/NaN/Inf bounds or confidence) fail cleanly."""
+    grid = _build_steady_beat_grid(num_bars=4, bpm=120.0, sample_rate_hz=48_000)
+    wav_path = tmp_path / "stem.wav"
+    soundfile.write(str(wav_path), np.zeros((1_024, 2), dtype=np.float32), 48_000)
+    stem_paths = dict.fromkeys(REQUIRED_PHRASE_STEMS, wav_path)
+
+    def bad_analyze(
+        paths: Path,
+        *,
+        demix_dir: Path,
+        keep_byproducts: bool = False,
+        model: str = "harmonix-all",
+    ) -> object:
+        del paths, demix_dir, keep_byproducts, model
+        return bad_result
+
+    segmenter = AllInOnePhraseSegmenter(
+        backend=PhraseBackend.ALLIN1,
+        allin1_module=SimpleNamespace(analyze=bad_analyze),
+    )
+    with pytest.raises(AudioProcessingError, match=match):
+        segmenter.segment_phrases(stem_paths, grid)
