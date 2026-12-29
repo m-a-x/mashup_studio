@@ -618,10 +618,17 @@ def test_dry_vocal_pipeline_real_onnx_runtime_execution(tmp_path: Path) -> None:
         "htdemucs",
         "htdemucs_ft",
         "htdemucs_6s",
+        "ht-demucs",
+        "ht_demucs",
+        "ht-demucs-ft",
         "madmom_vocal_v1",
+        "mad-mom",
+        "mad_mom",
         "becruily_mel_roformer_karaoke",
         "Sucial-Dereverb-v2",
         "DeFormer_lead_split",
+        "de-former",
+        "de_former",
     ],
 )
 def test_track_b_blocks_noncommercial_models_in_dry_vocal_pipeline(
@@ -633,6 +640,16 @@ def test_track_b_blocks_noncommercial_models_in_dry_vocal_pipeline(
     validate_track_b_model(UVR_DEECHO_DEREVERB_CHECKPOINT)
     assert UVR_MDXNET_KARA_2_CHECKPOINT.attribution == UVR_MANDATORY_ATTRIBUTION
     assert UVR_DEECHO_DEREVERB_CHECKPOINT.attribution == UVR_MANDATORY_ATTRIBUTION
+
+    # Permissive model names containing overlapping substrings must not false-positive.
+    for allowed_name in (
+        "wide_former_mit",
+        "wideformer_v2",
+        "mel_band_roformer_karaoke",
+        "bs-roformer-v2",
+        "sc_former_fp16",
+    ):
+        validate_track_b_model(allowed_name)
 
     # Reject raw model_id string
     with pytest.raises(LicenseComplianceError):
