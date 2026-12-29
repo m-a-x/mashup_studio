@@ -27,6 +27,7 @@ import contextlib
 import hashlib
 import math
 import os
+import re
 import time
 import uuid
 from dataclasses import replace
@@ -39,7 +40,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from mashup_studio.app import PlatformDirectoryProvider
 from mashup_studio.contracts import (
     DEFAULT_CONCERT_PITCH_HZ,
+    DEFAULT_EXPORT_TARGET_LUFS,
     DEFAULT_SAMPLE_RATE_HZ,
+    DEFAULT_TRUE_PEAK_CEILING_DBTP,
     DEFAULT_VOCAL_HPF_HZ,
     MAX_BPM,
     MAX_GAIN_DB,
@@ -53,14 +56,22 @@ from mashup_studio.contracts import (
     CamelotKey,
     CamelotRing,
     ContractValidationError,
+    ExportAudioFormat,
+    ExportMetadata,
+    ExportRequest,
+    Id3Version,
     IsolatorSettings,
     KeyAnalysis,
     KeyCandidate,
     KeyProfile,
+    KeyTagNotation,
     LicenseComplianceError,
+    LoudnessMasterer,
     ManifestSerializationError,
     MashupProjectManifest,
     MashupStudioError,
+    MasteringConfig,
+    MasteringPreset,
     MipmapDType,
     MusicalMode,
     PhraseLabel,
@@ -68,10 +79,13 @@ from mashup_studio.contracts import (
     PitchShiftSpec,
     SourceTrackRef,
     StemClip,
+    StemContainerMuxer,
     StemKind,
+    StemMuxCodec,
     WarpAnchor,
     tuning_offset_cents,
 )
+from mashup_studio.exporters import ExportResult, export_mashup
 from mashup_studio.gui_models import (
     TRACK_MIME_TYPE,
     VOCAL_STEM_KINDS,
@@ -118,7 +132,7 @@ from mashup_studio.timeline_state import (
 from mashup_studio.timeline_wgpu import WaveformTimelineWidget
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     import wgpu
     from numpy.typing import NDArray
@@ -294,17 +308,17 @@ QFrame#UvrCreditBanner {
     border: 1px solid #38BDF8;
     border-radius: 6px;
 }
-QFrame#ModelStatusBanner[severity="info"] {
+QFrame#ModelStatusBanner[severity="info"], QFrame#ExportStatusBanner[severity="info"] {
     background-color: #162332;
     border: 1px solid #38BDF8;
     border-radius: 5px;
 }
-QFrame#ModelStatusBanner[severity="ok"] {
+QFrame#ModelStatusBanner[severity="ok"], QFrame#ExportStatusBanner[severity="ok"] {
     background-color: #0F2E22;
     border: 1px solid #22C55E;
     border-radius: 5px;
 }
-QFrame#ModelStatusBanner[severity="error"] {
+QFrame#ModelStatusBanner[severity="error"], QFrame#ExportStatusBanner[severity="error"] {
     background-color: #3B1219;
     border: 1px solid #EF4444;
     border-radius: 5px;
@@ -379,6 +393,11 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {
 }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
     border-color: #38BDF8;
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+    background-color: #13161E;
+    color: #64748B;
+    border-color: #232837;
 }
 QTableView {
     background-color: #0E1016;
@@ -2690,6 +2709,675 @@ class ModelManagerDialog(QtWidgets.QDialog):
 
 
 # ---------------------------------------------------------------------------
+# 4b. Track-B Offline Mastering & DJ Export Dialog (`ExportMashupDialog`)
+# ---------------------------------------------------------------------------
+
+_EXPORT_FORMAT_EXTENSIONS: Final[dict[ExportAudioFormat, str]] = {
+    ExportAudioFormat.WAV_24: ".wav",
+    ExportAudioFormat.FLAC_24: ".flac",
+    ExportAudioFormat.MP3_320_CBR: ".mp3",
+    ExportAudioFormat.STEM_MP4: ".stem.mp4",
+    ExportAudioFormat.STEM_M4A: ".stem.m4a",
+}
+
+_KNOWN_EXPORT_SUFFIXES: Final[tuple[str, ...]] = (
+    ".stem.mp4",
+    ".stem.m4a",
+    ".wav",
+    ".flac",
+    ".mp3",
+    ".mp4",
+    ".m4a",
+)
+
+_EXPORT_FILE_FILTERS: Final[dict[ExportAudioFormat, str]] = {
+    ExportAudioFormat.WAV_24: "24-bit WAV Audio (*.wav);;All Files (*)",
+    ExportAudioFormat.FLAC_24: "24-bit FLAC Audio (*.flac);;All Files (*)",
+    ExportAudioFormat.MP3_320_CBR: "320 kbps CBR MP3 Audio (*.mp3);;All Files (*)",
+    ExportAudioFormat.STEM_MP4: "Native Instruments Stems (*.stem.mp4);;All Files (*)",
+    ExportAudioFormat.STEM_M4A: "Native Instruments Stems (*.stem.m4a);;All Files (*)",
+}
+
+
+def _slugify_export_stem(title: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", title.strip()).strip("._-")
+    return cleaned if cleaned else "mashup_export"
+
+
+def _replace_export_extension(path_text: str, fmt: ExportAudioFormat, *, fallback_stem: str) -> str:
+    target_ext = _EXPORT_FORMAT_EXTENSIONS[fmt]
+    raw = path_text.strip()
+    if not raw:
+        return str(Path.cwd() / f"{fallback_stem}{target_ext}")
+
+    p = Path(raw)
+    name = p.name
+    lower_name = name.lower()
+    stem = name
+    for suffix in _KNOWN_EXPORT_SUFFIXES:
+        if lower_name.endswith(suffix):
+            stem = name[: -len(suffix)]
+            break
+    if not stem or stem in (".", ".."):
+        stem = fallback_stem
+    return str(p.with_name(f"{stem}{target_ext}"))
+
+
+class ExportMashupDialog(QtWidgets.QDialog):
+    """Dark-studio dialog for Track-B loudness mastering, DJ audio export, & Rekordbox XML."""
+
+    export_completed = QtCore.Signal(object)  # ExportResult
+
+    def __init__(
+        self,
+        manifest: MashupProjectManifest,
+        *,
+        default_output_dir: Path | None = None,
+        audio_provider: Callable[
+            [MashupProjectManifest],
+            NDArray[np.float32]
+            | tuple[NDArray[np.float32], Mapping[StemKind, NDArray[np.float32]] | None],
+        ]
+        | None = None,
+        masterer: LoudnessMasterer | None = None,
+        stem_muxer: StemContainerMuxer | None = None,
+        export_runner: Callable[..., ExportResult] | None = None,
+        file_picker: Callable[[Path, ExportAudioFormat], Path | None] | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Export Mashup — Mastering & DJ Ecosystem (Track B)")
+        self.resize(680, 650)
+        self.setStyleSheet(STUDIO_DARK_QSS)
+
+        self._manifest = manifest
+        self._audio_provider = audio_provider
+        self._masterer = masterer
+        self._stem_muxer = stem_muxer
+        self._export_runner = export_runner if export_runner is not None else export_mashup
+        self._file_picker = file_picker
+        self._last_result: ExportResult | None = None
+        self._syncing = False
+        self._fallback_stem = _slugify_export_stem(manifest.title)
+
+        base_dir = default_output_dir if default_output_dir is not None else Path.cwd()
+        default_path = base_dir / f"{self._fallback_stem}.wav"
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        # -- 1. Output & Format Card --
+        fmt_card = QtWidgets.QFrame(self)
+        fmt_card.setObjectName("SectionCard")
+        fmt_lay = QtWidgets.QGridLayout(fmt_card)
+        fmt_lay.setContentsMargins(12, 10, 12, 10)
+        fmt_lay.setHorizontalSpacing(10)
+        fmt_lay.setVerticalSpacing(8)
+
+        fmt_title = QtWidgets.QLabel("OUTPUT & FORMAT", fmt_card)
+        fmt_title.setObjectName("SectionTitle")
+        fmt_lay.addWidget(fmt_title, 0, 0, 1, 4)
+
+        fmt_lay.addWidget(QtWidgets.QLabel("Output Path:", fmt_card), 1, 0)
+        self._output_path_edit = QtWidgets.QLineEdit(str(default_path), fmt_card)
+        self._output_path_edit.setPlaceholderText("Select output file destination...")
+        fmt_lay.addWidget(self._output_path_edit, 1, 1, 1, 2)
+
+        self._browse_btn = QtWidgets.QPushButton("Browse...", fmt_card)
+        _no_focus(self._browse_btn)
+        fmt_lay.addWidget(self._browse_btn, 1, 3)
+
+        fmt_lay.addWidget(QtWidgets.QLabel("Audio Format:", fmt_card), 2, 0)
+        self._format_combo = QtWidgets.QComboBox(fmt_card)
+        self._format_combo.addItem("24-bit WAV (PCM_24 + RIFF/ID3)", ExportAudioFormat.WAV_24)
+        self._format_combo.addItem("24-bit FLAC (Lossless + Vorbis)", ExportAudioFormat.FLAC_24)
+        self._format_combo.addItem("320 kbps CBR MP3 (LAME + ID3)", ExportAudioFormat.MP3_320_CBR)
+        self._format_combo.addItem(
+            "Native Instruments Stems (.stem.mp4)", ExportAudioFormat.STEM_MP4
+        )
+        self._format_combo.addItem(
+            "Native Instruments Stems (.stem.m4a)", ExportAudioFormat.STEM_M4A
+        )
+        fmt_lay.addWidget(self._format_combo, 2, 1, 1, 3)
+
+        fmt_lay.addWidget(QtWidgets.QLabel("Stem Codec:", fmt_card), 3, 0)
+        self._stem_codec_combo = QtWidgets.QComboBox(fmt_card)
+        self._stem_codec_combo.addItem("ALAC (Lossless)", StemMuxCodec.ALAC)
+        self._stem_codec_combo.addItem("AAC (Lossy)", StemMuxCodec.AAC)
+        fmt_lay.addWidget(self._stem_codec_combo, 3, 1)
+
+        aac_lbl = QtWidgets.QLabel("AAC Bitrate:", fmt_card)
+        fmt_lay.addWidget(aac_lbl, 3, 2)
+        self._aac_bitrate_spin = QtWidgets.QSpinBox(fmt_card)
+        self._aac_bitrate_spin.setRange(96, 512)
+        self._aac_bitrate_spin.setSingleStep(32)
+        self._aac_bitrate_spin.setValue(256)
+        self._aac_bitrate_spin.setSuffix(" kbps")
+        fmt_lay.addWidget(self._aac_bitrate_spin, 3, 3)
+
+        fmt_lay.addWidget(QtWidgets.QLabel("ID3 Tag Version:", fmt_card), 4, 0)
+        self._id3_version_combo = QtWidgets.QComboBox(fmt_card)
+        self._id3_version_combo.addItem("ID3v2.3 (Legacy Pioneer CDJ / UTF-16)", Id3Version.ID3V2_3)
+        self._id3_version_combo.addItem("ID3v2.4 (Modern UTF-8)", Id3Version.ID3V2_4)
+        fmt_lay.addWidget(self._id3_version_combo, 4, 1)
+
+        fmt_lay.addWidget(QtWidgets.QLabel("Key Notation:", fmt_card), 4, 2)
+        self._key_notation_combo = QtWidgets.QComboBox(fmt_card)
+        self._key_notation_combo.addItem("Camelot", KeyTagNotation.CAMELOT)
+        self._key_notation_combo.addItem("Standard", KeyTagNotation.STANDARD)
+        self._key_notation_combo.addItem("Open Key", KeyTagNotation.OPEN_KEY)
+        fmt_lay.addWidget(self._key_notation_combo, 4, 3)
+        fmt_lay.setColumnStretch(1, 2)
+        fmt_lay.setColumnStretch(3, 1)
+        root.addWidget(fmt_card)
+
+        # -- 2. Track Metadata Card --
+        meta_card = QtWidgets.QFrame(self)
+        meta_card.setObjectName("SectionCard")
+        meta_lay = QtWidgets.QGridLayout(meta_card)
+        meta_lay.setContentsMargins(12, 10, 12, 10)
+        meta_lay.setHorizontalSpacing(10)
+        meta_lay.setVerticalSpacing(8)
+
+        meta_title = QtWidgets.QLabel("TRACK METADATA & HARMONIC TAGS", meta_card)
+        meta_title.setObjectName("SectionTitle")
+        meta_lay.addWidget(meta_title, 0, 0, 1, 4)
+
+        meta_lay.addWidget(QtWidgets.QLabel("Title:", meta_card), 1, 0)
+        self._title_edit = QtWidgets.QLineEdit(manifest.title, meta_card)
+        meta_lay.addWidget(self._title_edit, 1, 1, 1, 3)
+
+        meta_lay.addWidget(QtWidgets.QLabel("Artist:", meta_card), 2, 0)
+        self._artist_edit = QtWidgets.QLineEdit("", meta_card)
+        self._artist_edit.setPlaceholderText("e.g. DJ Name (Track A vs Track B)")
+        meta_lay.addWidget(self._artist_edit, 2, 1)
+
+        meta_lay.addWidget(QtWidgets.QLabel("Album:", meta_card), 2, 2)
+        self._album_edit = QtWidgets.QLineEdit("", meta_card)
+        self._album_edit.setPlaceholderText("Optional mashup pack / set")
+        meta_lay.addWidget(self._album_edit, 2, 3)
+
+        meta_lay.addWidget(QtWidgets.QLabel("Master BPM:", meta_card), 3, 0)
+        self._bpm_spin = QtWidgets.QDoubleSpinBox(meta_card)
+        self._bpm_spin.setRange(MIN_BPM, MAX_BPM)
+        self._bpm_spin.setDecimals(2)
+        self._bpm_spin.setSingleStep(0.5)
+        self._bpm_spin.setValue(float(manifest.master_bpm))
+        self._bpm_spin.setSuffix(" BPM")
+        meta_lay.addWidget(self._bpm_spin, 3, 1)
+
+        meta_lay.addWidget(QtWidgets.QLabel("Harmonic Key:", meta_card), 3, 2)
+        self._key_readout_label = QtWidgets.QLabel("", meta_card)
+        self._key_readout_label.setObjectName("DbReadout")
+        meta_lay.addWidget(self._key_readout_label, 3, 3)
+
+        meta_lay.addWidget(QtWidgets.QLabel("Comment:", meta_card), 4, 0)
+        self._comment_edit = QtWidgets.QLineEdit("", meta_card)
+        self._comment_edit.setPlaceholderText("Optional club notes or phrase cues summary")
+        meta_lay.addWidget(self._comment_edit, 4, 1, 1, 3)
+        meta_lay.setColumnStretch(1, 1)
+        meta_lay.setColumnStretch(3, 1)
+        root.addWidget(meta_card)
+
+        # -- 3. ITU-R BS.1770-4 Loudness Mastering Card --
+        master_card = QtWidgets.QFrame(self)
+        master_card.setObjectName("SectionCard")
+        master_lay = QtWidgets.QGridLayout(master_card)
+        master_lay.setContentsMargins(12, 10, 12, 10)
+        master_lay.setHorizontalSpacing(10)
+        master_lay.setVerticalSpacing(8)
+
+        master_title = QtWidgets.QLabel("ITU-R BS.1770-4 LOUDNESS MASTERING", master_card)
+        master_title.setObjectName("SectionTitle")
+        master_lay.addWidget(master_title, 0, 0, 1, 4)
+
+        self._mastering_enabled_check = QtWidgets.QCheckBox(
+            "Enable Two-Pass Linear Loudness Normalization && Lookahead True-Peak Limiter",
+            master_card,
+        )
+        self._mastering_enabled_check.setChecked(True)
+        master_lay.addWidget(self._mastering_enabled_check, 1, 0, 1, 4)
+
+        master_lay.addWidget(QtWidgets.QLabel("Loudness Preset:", master_card), 2, 0)
+        self._mastering_preset_combo = QtWidgets.QComboBox(master_card)
+        self._mastering_preset_combo.addItem(
+            "Streaming -14 LUFS", MasteringPreset.STREAMING_14_LUFS
+        )
+        self._mastering_preset_combo.addItem("Club DJ -11 LUFS", MasteringPreset.CLUB_DJ_11_LUFS)
+        self._mastering_preset_combo.addItem("Loud Club -9 LUFS", MasteringPreset.LOUD_CLUB_9_LUFS)
+        self._mastering_preset_combo.addItem("Custom", MasteringPreset.CUSTOM)
+        master_lay.addWidget(self._mastering_preset_combo, 2, 1, 1, 3)
+
+        master_lay.addWidget(QtWidgets.QLabel("Target Loudness:", master_card), 3, 0)
+        self._target_lufs_spin = QtWidgets.QDoubleSpinBox(master_card)
+        self._target_lufs_spin.setRange(-30.0, -3.0)
+        self._target_lufs_spin.setDecimals(1)
+        self._target_lufs_spin.setSingleStep(0.5)
+        self._target_lufs_spin.setValue(DEFAULT_EXPORT_TARGET_LUFS)
+        self._target_lufs_spin.setSuffix(" LUFS")
+        master_lay.addWidget(self._target_lufs_spin, 3, 1)
+
+        master_lay.addWidget(QtWidgets.QLabel("True-Peak Ceiling:", master_card), 3, 2)
+        self._true_peak_spin = QtWidgets.QDoubleSpinBox(master_card)
+        self._true_peak_spin.setRange(-6.0, 0.0)
+        self._true_peak_spin.setDecimals(1)
+        self._true_peak_spin.setSingleStep(0.1)
+        self._true_peak_spin.setValue(DEFAULT_TRUE_PEAK_CEILING_DBTP)
+        self._true_peak_spin.setSuffix(" dBTP")
+        master_lay.addWidget(self._true_peak_spin, 3, 3)
+        master_lay.setColumnStretch(1, 1)
+        master_lay.setColumnStretch(3, 1)
+        root.addWidget(master_card)
+
+        # -- 4. DJ Ecosystem Sidecar Card --
+        dj_card = QtWidgets.QFrame(self)
+        dj_card.setObjectName("SectionCard")
+        dj_lay = QtWidgets.QVBoxLayout(dj_card)
+        dj_lay.setContentsMargins(12, 8, 12, 8)
+        dj_lay.setSpacing(4)
+
+        dj_title = QtWidgets.QLabel("DJ ECOSYSTEM SIDECAR", dj_card)
+        dj_title.setObjectName("SectionTitle")
+        dj_lay.addWidget(dj_title)
+
+        self._rekordbox_xml_check = QtWidgets.QCheckBox(
+            "Export Rekordbox XML Sidecar (TEMPO beatgrid && phrase hot-cues via pyrekordbox)",
+            dj_card,
+        )
+        self._rekordbox_xml_check.setChecked(False)
+        dj_lay.addWidget(self._rekordbox_xml_check)
+        root.addWidget(dj_card)
+
+        # -- 5. Status & Telemetry Banner --
+        self._status_banner = QtWidgets.QFrame(self)
+        self._status_banner.setObjectName("ExportStatusBanner")
+        self._status_banner.setProperty("severity", "info")
+        sb_lay = QtWidgets.QHBoxLayout(self._status_banner)
+        sb_lay.setContentsMargins(10, 7, 10, 7)
+        self._status_label = QtWidgets.QLabel(
+            f"Ready to export at {manifest.sample_rate_hz:,} Hz (Licensing Track B, zero mutagen).",
+            self._status_banner,
+        )
+        self._status_label.setWordWrap(True)
+        sb_lay.addWidget(self._status_label)
+        root.addWidget(self._status_banner)
+
+        # -- 6. Footer Buttons --
+        footer = QtWidgets.QHBoxLayout()
+        footer.addStretch(1)
+        self._close_btn = QtWidgets.QPushButton("Close", self)
+        _no_focus(self._close_btn)
+        footer.addWidget(self._close_btn)
+
+        self._export_btn = QtWidgets.QPushButton("Export Mashup", self)
+        self._export_btn.setObjectName("PrimaryButton")
+        _no_focus(self._export_btn)
+        footer.addWidget(self._export_btn)
+        root.addLayout(footer)
+
+        # Wire signals
+        self._browse_btn.clicked.connect(self._on_browse_clicked)
+        self._format_combo.currentIndexChanged.connect(self._on_format_changed)
+        self._stem_codec_combo.currentIndexChanged.connect(self._update_format_dependent_controls)
+        self._key_notation_combo.currentIndexChanged.connect(self._refresh_key_readout)
+        self._mastering_enabled_check.toggled.connect(self._update_mastering_controls)
+        self._mastering_preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        self._target_lufs_spin.valueChanged.connect(self._on_target_lufs_edited)
+        self._export_btn.clicked.connect(self.run_export)
+        self._close_btn.clicked.connect(self.reject)
+
+        self._refresh_key_readout()
+        self._update_format_dependent_controls()
+        self._update_mastering_controls()
+
+    # -- Public Properties --
+
+    @property
+    def output_path_edit(self) -> QtWidgets.QLineEdit:
+        return self._output_path_edit
+
+    @property
+    def browse_button(self) -> QtWidgets.QPushButton:
+        return self._browse_btn
+
+    @property
+    def format_combo(self) -> QtWidgets.QComboBox:
+        return self._format_combo
+
+    @property
+    def stem_codec_combo(self) -> QtWidgets.QComboBox:
+        return self._stem_codec_combo
+
+    @property
+    def aac_bitrate_spin(self) -> QtWidgets.QSpinBox:
+        return self._aac_bitrate_spin
+
+    @property
+    def id3_version_combo(self) -> QtWidgets.QComboBox:
+        return self._id3_version_combo
+
+    @property
+    def key_notation_combo(self) -> QtWidgets.QComboBox:
+        return self._key_notation_combo
+
+    @property
+    def title_edit(self) -> QtWidgets.QLineEdit:
+        return self._title_edit
+
+    @property
+    def artist_edit(self) -> QtWidgets.QLineEdit:
+        return self._artist_edit
+
+    @property
+    def album_edit(self) -> QtWidgets.QLineEdit:
+        return self._album_edit
+
+    @property
+    def comment_edit(self) -> QtWidgets.QLineEdit:
+        return self._comment_edit
+
+    @property
+    def bpm_spin(self) -> QtWidgets.QDoubleSpinBox:
+        return self._bpm_spin
+
+    @property
+    def key_readout_label(self) -> QtWidgets.QLabel:
+        return self._key_readout_label
+
+    @property
+    def mastering_enabled_check(self) -> QtWidgets.QCheckBox:
+        return self._mastering_enabled_check
+
+    @property
+    def mastering_preset_combo(self) -> QtWidgets.QComboBox:
+        return self._mastering_preset_combo
+
+    @property
+    def target_lufs_spin(self) -> QtWidgets.QDoubleSpinBox:
+        return self._target_lufs_spin
+
+    @property
+    def true_peak_spin(self) -> QtWidgets.QDoubleSpinBox:
+        return self._true_peak_spin
+
+    @property
+    def rekordbox_xml_check(self) -> QtWidgets.QCheckBox:
+        return self._rekordbox_xml_check
+
+    @property
+    def export_button(self) -> QtWidgets.QPushButton:
+        return self._export_btn
+
+    @property
+    def close_button(self) -> QtWidgets.QPushButton:
+        return self._close_btn
+
+    @property
+    def status_label(self) -> QtWidgets.QLabel:
+        return self._status_label
+
+    @property
+    def last_result(self) -> ExportResult | None:
+        return self._last_result
+
+    # -- Current Enum Accessors (handle PySide6 QVariant unpacking StrEnum as str) --
+
+    def selected_format(self) -> ExportAudioFormat:
+        data = self._format_combo.currentData()
+        if isinstance(data, ExportAudioFormat):
+            return data
+        if isinstance(data, str):
+            with contextlib.suppress(ValueError):
+                return ExportAudioFormat(data)
+        return ExportAudioFormat.WAV_24
+
+    def selected_stem_codec(self) -> StemMuxCodec:
+        data = self._stem_codec_combo.currentData()
+        if isinstance(data, StemMuxCodec):
+            return data
+        if isinstance(data, str):
+            with contextlib.suppress(ValueError):
+                return StemMuxCodec(data)
+        return StemMuxCodec.ALAC
+
+    def selected_id3_version(self) -> Id3Version:
+        data = self._id3_version_combo.currentData()
+        if isinstance(data, Id3Version):
+            return data
+        if isinstance(data, str):
+            with contextlib.suppress(ValueError):
+                return Id3Version(data)
+        return Id3Version.ID3V2_3
+
+    def selected_key_notation(self) -> KeyTagNotation:
+        data = self._key_notation_combo.currentData()
+        if isinstance(data, KeyTagNotation):
+            return data
+        if isinstance(data, str):
+            with contextlib.suppress(ValueError):
+                return KeyTagNotation(data)
+        return KeyTagNotation.CAMELOT
+
+    def selected_mastering_preset(self) -> MasteringPreset:
+        data = self._mastering_preset_combo.currentData()
+        if isinstance(data, MasteringPreset):
+            return data
+        if isinstance(data, str):
+            with contextlib.suppress(ValueError):
+                return MasteringPreset(data)
+        return MasteringPreset.STREAMING_14_LUFS
+
+    def set_selected_format(self, fmt: ExportAudioFormat) -> None:
+        for idx in range(self._format_combo.count()):
+            val = self._format_combo.itemData(idx)
+            if val in (fmt, fmt.value):
+                self._format_combo.setCurrentIndex(idx)
+                return
+
+    def set_selected_id3_version(self, version: Id3Version) -> None:
+        for idx in range(self._id3_version_combo.count()):
+            val = self._id3_version_combo.itemData(idx)
+            if val in (version, version.value):
+                self._id3_version_combo.setCurrentIndex(idx)
+                return
+
+    def set_selected_mastering_preset(self, preset: MasteringPreset) -> None:
+        for idx in range(self._mastering_preset_combo.count()):
+            val = self._mastering_preset_combo.itemData(idx)
+            if val in (preset, preset.value):
+                self._mastering_preset_combo.setCurrentIndex(idx)
+                return
+
+    # -- Status Banner & Reactive UI Updates --
+
+    def _set_status(self, message: str, *, severity: str = "info") -> None:
+        self._status_label.setText(message)
+        self._status_banner.setProperty("severity", severity)
+        style = self._status_banner.style()
+        if style is not None:
+            style.unpolish(self._status_banner)
+            style.polish(self._status_banner)
+
+    def _refresh_key_readout(self) -> None:
+        ckey = self._manifest.master_key
+        if ckey is None:
+            self._key_readout_label.setText("Unassigned")
+            return
+        meta = ExportMetadata(
+            title=self._title_edit.text().strip() or self._manifest.title,
+            camelot_key=ckey,
+            key_notation=self.selected_key_notation(),
+        )
+        primary = meta.formatted_key() or ckey.code
+        self._key_readout_label.setText(f"{primary}  ({ckey.canonical_name} / {ckey.open_key})")
+
+    def _update_format_dependent_controls(self) -> None:
+        fmt = self.selected_format()
+        is_stem = fmt in (ExportAudioFormat.STEM_MP4, ExportAudioFormat.STEM_M4A)
+        uses_id3 = fmt in (ExportAudioFormat.MP3_320_CBR, ExportAudioFormat.WAV_24)
+        self._stem_codec_combo.setEnabled(is_stem)
+        self._aac_bitrate_spin.setEnabled(
+            is_stem and self.selected_stem_codec() is StemMuxCodec.AAC
+        )
+        self._id3_version_combo.setEnabled(uses_id3)
+
+    def _on_format_changed(self) -> None:
+        fmt = self.selected_format()
+        updated_path = _replace_export_extension(
+            self._output_path_edit.text(),
+            fmt,
+            fallback_stem=self._fallback_stem,
+        )
+        self._output_path_edit.setText(updated_path)
+        self._update_format_dependent_controls()
+
+    def _update_mastering_controls(self) -> None:
+        enabled = self._mastering_enabled_check.isChecked()
+        self._mastering_preset_combo.setEnabled(enabled)
+        self._target_lufs_spin.setEnabled(enabled)
+        self._true_peak_spin.setEnabled(enabled)
+
+    def _on_preset_changed(self) -> None:
+        if self._syncing:
+            return
+        preset = self.selected_mastering_preset()
+        target = preset.target_lufs
+        if target is not None:
+            self._syncing = True
+            try:
+                self._target_lufs_spin.setValue(float(target))
+            finally:
+                self._syncing = False
+
+    def _on_target_lufs_edited(self, value: float) -> None:
+        if self._syncing:
+            return
+        preset = self.selected_mastering_preset()
+        preset_target = preset.target_lufs
+        if preset_target is not None and not math.isclose(value, preset_target, abs_tol=1e-3):
+            self._syncing = True
+            try:
+                self.set_selected_mastering_preset(MasteringPreset.CUSTOM)
+            finally:
+                self._syncing = False
+
+    def _on_browse_clicked(self) -> None:
+        fmt = self.selected_format()
+        current_path = Path(self._output_path_edit.text().strip() or f"{self._fallback_stem}.wav")
+        if self._file_picker is not None:
+            chosen = self._file_picker(current_path, fmt)
+        else:
+            picked, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Select Mashup Export Destination",
+                str(current_path),
+                _EXPORT_FILE_FILTERS[fmt],
+            )
+            chosen = Path(picked) if picked else None
+
+        if chosen is not None:
+            normalized = _replace_export_extension(
+                str(chosen),
+                fmt,
+                fallback_stem=self._fallback_stem,
+            )
+            self._output_path_edit.setText(normalized)
+
+    # -- Request Construction & Export Execution --
+
+    def build_export_request(self) -> ExportRequest:
+        """Build a validated frozen :class:`ExportRequest` from current dialog controls."""
+        fmt = self.selected_format()
+        raw_path = self._output_path_edit.text().strip()
+        if not raw_path:
+            raise ContractValidationError("Output path must not be empty.")
+        output_path = Path(raw_path)
+
+        metadata = ExportMetadata(
+            title=self._title_edit.text().strip(),
+            artist=self._artist_edit.text().strip(),
+            album=self._album_edit.text().strip(),
+            bpm=float(self._bpm_spin.value()),
+            camelot_key=self._manifest.master_key,
+            key_notation=self.selected_key_notation(),
+            comment=self._comment_edit.text().strip(),
+            id3_version=self.selected_id3_version(),
+        )
+
+        mastering: MasteringConfig | None = None
+        if self._mastering_enabled_check.isChecked():
+            mastering = MasteringConfig(
+                target_lufs=float(self._target_lufs_spin.value()),
+                true_peak_ceiling_dbtp=float(self._true_peak_spin.value()),
+                preset=self.selected_mastering_preset(),
+            )
+
+        return ExportRequest(
+            output_path=output_path,
+            audio_format=fmt,
+            metadata=metadata,
+            sample_rate_hz=self._manifest.sample_rate_hz,
+            mastering=mastering,
+            stem_codec=self.selected_stem_codec(),
+            aac_bitrate_kbps=int(self._aac_bitrate_spin.value()),
+            export_rekordbox_xml=self._rekordbox_xml_check.isChecked(),
+        )
+
+    def run_export(self) -> ExportResult | None:
+        """Execute export via injected runner/providers and update inline telemetry banner."""
+        try:
+            request = self.build_export_request()
+        except MashupStudioError as err:
+            self._set_status(f"Invalid export settings: {err}", severity="error")
+            return None
+
+        if self._audio_provider is None:
+            self._set_status(
+                "No rendered mashup audio buffer attached; supply an audio_provider to export.",
+                severity="error",
+            )
+            return None
+
+        try:
+            provided = self._audio_provider(self._manifest)
+            if isinstance(provided, tuple) and len(provided) == 2:
+                master_audio, stems = provided
+            else:
+                master_audio = provided
+                stems = None
+
+            result = self._export_runner(
+                master_audio,
+                request,
+                manifest=self._manifest,
+                stems=stems,
+                masterer=self._masterer,
+                stem_muxer=self._stem_muxer,
+            )
+        except (MashupStudioError, OSError, ValueError) as err:
+            self._set_status(f"Export failed: {err}", severity="error")
+            return None
+
+        self._last_result = result
+        parts = [
+            f"Exported {result.output_path.name}",
+            f"({result.audio_format.value}, {result.duration_seconds:.2f}s @ "
+            f"{result.sample_rate_hz:,} Hz)",
+        ]
+        if result.mastering_report is not None:
+            out_m = result.mastering_report.output_measurement
+            parts.append(
+                f"| Loudness: {out_m.integrated_lufs:.1f} LUFS, TP: {out_m.true_peak_dbtp:.2f} dBTP"
+            )
+        if result.rekordbox_xml_path is not None:
+            parts.append(f"| Rekordbox XML: {result.rekordbox_xml_path.name}")
+        self._set_status(" ".join(parts), severity="ok")
+        self.export_completed.emit(result)
+        return result
+
+
+# ---------------------------------------------------------------------------
 # 5. Timeline Event Filter (DnD + Space Pan vs Play/Pause Arbitration)
 # ---------------------------------------------------------------------------
 
@@ -3297,6 +3985,10 @@ class MashupMainWindow(QtWidgets.QMainWindow):
     def is_disposed(self) -> bool:
         return self._disposed
 
+    @property
+    def export_action(self) -> QtGui.QAction:
+        return self._act_export
+
     def register_owned_mipmap(self, mipmap: MemoryMappedMipmap) -> None:
         """Register a ``MemoryMappedMipmap`` to be closed cleanly during :meth:`dispose`."""
         self._owned_mipmaps.append(mipmap)
@@ -3327,6 +4019,15 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self._act_save_as.setShortcut(QtGui.QKeySequence("Ctrl+Shift+S"))
         self._act_save_as.triggered.connect(lambda: self.save_project_as_dialog())
         file_menu.addAction(self._act_save_as)
+
+        file_menu.addSeparator()
+        self._act_export = QtGui.QAction("&Export Mashup...", self)
+        self._act_export.setShortcut(QtGui.QKeySequence("Ctrl+E"))
+        self._act_export.setToolTip(
+            "Export mastered mashup audio, stems, and Rekordbox XML sidecar (Ctrl+E)"
+        )
+        self._act_export.triggered.connect(lambda: self.open_export_dialog())
+        file_menu.addAction(self._act_export)
 
         file_menu.addSeparator()
         self._act_exit = QtGui.QAction("E&xit", self)
@@ -3378,6 +4079,8 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         main_tb.addAction(self._act_new)
         main_tb.addAction(self._act_open)
         main_tb.addAction(self._act_save)
+        main_tb.addSeparator()
+        main_tb.addAction(self._act_export)
         main_tb.addSeparator()
         main_tb.addAction(self._act_model_manager)
 
@@ -4249,6 +4952,76 @@ class MashupMainWindow(QtWidgets.QMainWindow):
             target = target.with_suffix(PROJECT_FILE_EXTENSION)
         return self.save_project(target)
 
+    # -- Export Dialog --
+
+    def create_export_dialog(
+        self,
+        *,
+        default_output_dir: Path | None = None,
+        audio_provider: Callable[
+            [MashupProjectManifest],
+            NDArray[np.float32]
+            | tuple[NDArray[np.float32], Mapping[StemKind, NDArray[np.float32]] | None],
+        ]
+        | None = None,
+        masterer: LoudnessMasterer | None = None,
+        stem_muxer: StemContainerMuxer | None = None,
+        export_runner: Callable[..., ExportResult] | None = None,
+        file_picker: Callable[[Path, ExportAudioFormat], Path | None] | None = None,
+    ) -> ExportMashupDialog:
+        """Construct an :class:`ExportMashupDialog` pre-populated from the active manifest."""
+        resolved_dir = (
+            default_output_dir
+            if default_output_dir is not None
+            else (self._project_path.parent if self._project_path is not None else None)
+        )
+        return ExportMashupDialog(
+            self._timeline_widget.manifest,
+            default_output_dir=resolved_dir,
+            audio_provider=audio_provider,
+            masterer=masterer,
+            stem_muxer=stem_muxer,
+            export_runner=export_runner,
+            file_picker=file_picker,
+            parent=self,
+        )
+
+    def open_export_dialog(
+        self,
+        *,
+        default_output_dir: Path | None = None,
+        audio_provider: Callable[
+            [MashupProjectManifest],
+            NDArray[np.float32]
+            | tuple[NDArray[np.float32], Mapping[StemKind, NDArray[np.float32]] | None],
+        ]
+        | None = None,
+        masterer: LoudnessMasterer | None = None,
+        stem_muxer: StemContainerMuxer | None = None,
+        export_runner: Callable[..., ExportResult] | None = None,
+        file_picker: Callable[[Path, ExportAudioFormat], Path | None] | None = None,
+    ) -> int:
+        """Open the modal :class:`ExportMashupDialog` and clean up with ``deleteLater()``."""
+        dlg = self.create_export_dialog(
+            default_output_dir=default_output_dir,
+            audio_provider=audio_provider,
+            masterer=masterer,
+            stem_muxer=stem_muxer,
+            export_runner=export_runner,
+            file_picker=file_picker,
+        )
+        try:
+            code = int(dlg.exec())
+            if dlg.last_result is not None:
+                self.statusBar().showMessage(
+                    f"Exported {dlg.last_result.output_path.name} "
+                    f"({dlg.last_result.audio_format.value}).",
+                    5000,
+                )
+            return code
+        finally:
+            dlg.deleteLater()
+
     # -- Model Manager Dialog --
 
     def create_model_manager_dialog(
@@ -4397,6 +5170,7 @@ __all__ = [
     "STUDIO_DARK_QSS",
     "SUPPORTED_AUDIO_DROP_EXTENSIONS",
     "AtomicProjectManifestStore",
+    "ExportMashupDialog",
     "HarmonicMatchBadgeWidget",
     "HarmonicMatchDock",
     "MashupMainWindow",

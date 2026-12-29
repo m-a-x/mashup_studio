@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Required by PySide6 / ONNX Runtime / wgpu-native dynamic code & shader paths under Hardened Runtime -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <!-- Required where JIT runtimes or dynamic trampolines are present on Apple Silicon arm64 -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <!-- Required by CoreAudio / PortAudio audio subsystem access -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <!-- Required for loading bundled PySide6 / conda-forge / nanobind native shared libraries -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

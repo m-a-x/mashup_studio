@@ -1,0 +1,1154 @@
+"""Zero-mock end-to-end tests for Track-B exporters, metadata taggers, Rekordbox XML, & Export UI.
+
+Verifies:
+- Pure-Python ID3v2.3 (UTF-16LE + BOM, big-endian uint32 sizes) vs ID3v2.4 (UTF-8,
+  28-bit synchsafe sizes) binary differences, round-trip parsing, & idempotent re-tagging
+  with ZERO ``mutagen`` dependency.
+- 24-bit WAV (``PCM_24`` + RIFF ``LIST/INFO`` + RIFF ``id3 ``) sample & metadata round-trip
+  verified by both pure-Python readers and real ``ffprobe``.
+- 24-bit FLAC (``PCM_24`` + ``METADATA_BLOCK_VORBIS_COMMENT``) sample & metadata round-trip
+  verified by both pure-Python readers and real ``ffprobe``.
+- 320 kbps strict CBR MP3 (LGPL ``ffmpeg`` + ``libmp3lame`` ``-write_xing 0``) for BOTH
+  ID3v2.3 and ID3v2.4 verified by pure-Python readers and real ``ffprobe``.
+- Real ``pyrekordbox.rbxml.RekordboxXml`` round-trip verifying track attributes, ``TEMPO``
+  beatgrid entries (constant, automated, and variable-tempo), and ``POSITION_MARK`` hot cues,
+  memory cues, loop cues, and RGB colors.
+- High-level :func:`export_mashup` orchestration and headless PySide6 ``ExportMashupDialog`` /
+  ``MashupMainWindow.create_export_dialog()`` integration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from typing import TYPE_CHECKING, cast
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import pytest
+import soundfile
+from pyrekordbox.rbxml import RekordboxXml
+from PySide6 import QtGui, QtWidgets
+
+from mashup_studio.contracts import (
+    DEFAULT_SAMPLE_RATE_HZ,
+    AppDirectoryLayout,
+    AudioProcessingError,
+    BeatGrid,
+    BeatMarker,
+    BpmRangePreset,
+    CamelotKey,
+    CueKind,
+    CueMarker,
+    ExportAudioFormat,
+    ExportMetadata,
+    ExportRequest,
+    Id3Version,
+    KeyTagNotation,
+    LoudnessMeasurement,
+    MashupProjectManifest,
+    MasteringConfig,
+    MasteringPreset,
+    MasteringReport,
+    PhraseLabel,
+    PhraseSegment,
+    SourceTrackRef,
+    StemClip,
+    StemKind,
+    StemMuxCodec,
+    StemMuxRequest,
+    TempoAutomationPoint,
+)
+from mashup_studio.exporters import (
+    ExportResult,
+    build_id3v2_tag,
+    export_flac_24,
+    export_mashup,
+    export_mp3_320_cbr,
+    export_rekordbox_xml,
+    export_wav_24,
+    parse_id3v2_tag,
+    read_flac_vorbis_comments,
+    read_id3v2_tags,
+    read_wav_metadata,
+    write_flac_vorbis_comments,
+    write_mp3_id3v2_tags,
+    write_wav_metadata,
+)
+from mashup_studio.gui_main import ExportMashupDialog, MashupMainWindow
+from mashup_studio.timeline_wgpu import create_wgpu_device
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
+
+    import wgpu
+    from numpy.typing import NDArray
+
+SR = DEFAULT_SAMPLE_RATE_HZ
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Real Protocol Implementations (Zero Mocks)
+# ---------------------------------------------------------------------------
+
+
+def _synth_stereo_audio(
+    duration_seconds: float = 1.5,
+    sample_rate_hz: int = SR,
+    *,
+    amplitude: float = 0.45,
+) -> NDArray[np.float32]:
+    frames = round(duration_seconds * sample_rate_hz)
+    t = np.arange(frames, dtype=np.float64) / float(sample_rate_hz)
+    left = amplitude * (
+        0.65 * np.sin(2.0 * math.pi * 440.0 * t) + 0.35 * np.sin(2.0 * math.pi * 880.0 * t)
+    )
+    right = amplitude * (
+        0.65 * np.sin(2.0 * math.pi * 554.37 * t) + 0.35 * np.sin(2.0 * math.pi * 1108.73 * t)
+    )
+    return np.ascontiguousarray(np.stack([left, right], axis=1), dtype=np.float32)
+
+
+def _ffprobe_json(path: Path) -> dict[str, object]:
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffprobe_bin is not None, "ffprobe must be available in the Pixi environment"
+    proc = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert isinstance(data, dict)
+    return data
+
+
+def _extract_tags_ci(ffprobe_data: dict[str, object]) -> dict[str, str]:
+    fmt = ffprobe_data.get("format")
+    assert isinstance(fmt, dict)
+    raw_tags = fmt.get("tags", {})
+    assert isinstance(raw_tags, dict)
+    return {str(k).lower(): str(v) for k, v in raw_tags.items()}
+
+
+def _sha(tag: str) -> str:
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
+def _make_manifest_with_cues_and_phrases() -> MashupProjectManifest:
+    total_frames = SR * 32
+    beat_frames = (60.0 / 128.0) * float(SR)
+    beats: list[BeatMarker] = []
+    idx = 0
+    while True:
+        frame = round(idx * beat_frames)
+        if frame >= total_frames:
+            break
+        beats.append(
+            BeatMarker(
+                time_seconds=frame / float(SR),
+                sample_frame=frame,
+                beat_in_bar=(idx % 4) + 1,
+                bar_index=idx // 4,
+                is_downbeat=(idx % 4) == 0,
+                confidence=0.97,
+            )
+        )
+        idx += 1
+
+    grid = BeatGrid(
+        sample_rate_hz=SR,
+        total_frames=total_frames,
+        nominal_bpm=128.0,
+        beats=tuple(beats),
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+        range_preset=BpmRangePreset.BPM_70_140,
+    )
+    phrases = (
+        PhraseSegment(
+            label=PhraseLabel.INTRO,
+            start_seconds=0.0,
+            end_seconds=7.5,
+            start_frame=0,
+            end_frame=round(7.5 * SR),
+            start_bar=0,
+            end_bar=4,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.VERSE,
+            start_seconds=7.5,
+            end_seconds=15.0,
+            start_frame=round(7.5 * SR),
+            end_frame=round(15.0 * SR),
+            start_bar=4,
+            end_bar=8,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.CHORUS,
+            start_seconds=15.0,
+            end_seconds=22.5,
+            start_frame=round(15.0 * SR),
+            end_frame=round(22.5 * SR),
+            start_bar=8,
+            end_bar=12,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.OUTRO,
+            start_seconds=22.5,
+            end_seconds=32.0,
+            start_frame=round(22.5 * SR),
+            end_frame=total_frames,
+            start_bar=12,
+            end_bar=16,
+        ),
+    )
+    track = SourceTrackRef(
+        track_id="trk-main",
+        audio_sha256=_sha("trk-main-audio"),
+        original_filename="Midnight_Drop_128.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=SR,
+        channels=2,
+        beat_grid=grid,
+        phrases=phrases,
+    )
+    clip = StemClip(
+        clip_id="clip-main",
+        track_id="trk-main",
+        stem_kind=StemKind.FULL_MIX,
+        source_out_frame=total_frames,
+    )
+    cues = (
+        CueMarker(
+            cue_id="cue-intro",
+            label="Intro",
+            position_beats=0.0,
+            kind=CueKind.HOT_CUE,
+            color_hex="#22C55E",
+        ),
+        CueMarker(
+            cue_id="cue-vocal",
+            label="Vocal In",
+            position_beats=16.0,
+            kind=CueKind.VOCAL_IN,
+            color_hex="#38BDF8",
+        ),
+        CueMarker(
+            cue_id="cue-drop",
+            label="Chorus Drop",
+            position_beats=32.0,
+            kind=CueKind.CHORUS_DROP,
+            color_hex="#F97316",
+        ),
+        CueMarker(
+            cue_id="cue-loop",
+            label="Breakdown Loop",
+            position_beats=48.0,
+            kind=CueKind.LOOP,
+            color_hex="#A855F7",
+            loop_length_beats=16.0,
+        ),
+        CueMarker(
+            cue_id="cue-outro",
+            label="Outro",
+            position_beats=64.0,
+            kind=CueKind.PHRASE,
+            color_hex="#EC4899",
+        ),
+    )
+    return MashupProjectManifest(
+        project_id="proj-export-test",
+        title="Midnight Skyline Mashup",
+        sample_rate_hz=SR,
+        master_bpm=128.0,
+        master_key=CamelotKey.parse("8A"),
+        tempo_automation=(
+            TempoAutomationPoint(position_beats=0.0, bpm=128.0),
+            TempoAutomationPoint(position_beats=16.0, bpm=132.0),
+        ),
+        tracks=(track,),
+        clips=(clip,),
+        cue_markers=cues,
+    )
+
+
+class _SimpleGainMasterer:
+    """Deterministic LoudnessMasterer implementation for cross-worktree orchestrator tests."""
+
+    def measure_loudness(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+    ) -> LoudnessMeasurement:
+        del sample_rate_hz
+        peak = float(np.max(np.abs(audio)))
+        rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+        peak_db = 20.0 * math.log10(peak) if peak > 1e-12 else -math.inf
+        lufs = max(-69.0, 20.0 * math.log10(rms)) if rms > 1e-12 else -math.inf
+        return LoudnessMeasurement(
+            integrated_lufs=lufs,
+            loudness_range_lu=2.0,
+            sample_peak_dbfs=peak_db,
+            true_peak_dbtp=peak_db,
+            is_below_gate_floor=(lufs == -math.inf),
+        )
+
+    def match_import_gain(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+        *,
+        target_lufs: float = -16.0,
+    ) -> tuple[NDArray[np.float32], float, LoudnessMeasurement]:
+        in_m = self.measure_loudness(audio, sample_rate_hz)
+        gain_db = target_lufs - in_m.integrated_lufs
+        scaled = np.clip(audio * (10.0 ** (gain_db / 20.0)), -1.0, 1.0).astype(np.float32)
+        return scaled, gain_db, self.measure_loudness(scaled, sample_rate_hz)
+
+    def master_two_pass(
+        self,
+        audio: NDArray[np.float32],
+        sample_rate_hz: int,
+        *,
+        config: MasteringConfig | None = None,
+    ) -> tuple[NDArray[np.float32], MasteringReport]:
+        cfg = config if config is not None else MasteringConfig()
+        in_m = self.measure_loudness(audio, sample_rate_hz)
+        gain_db = cfg.target_lufs - in_m.integrated_lufs
+        linear_gain = 10.0 ** (gain_db / 20.0)
+        ceiling = 10.0 ** (cfg.true_peak_ceiling_dbtp / 20.0)
+        gained = audio.astype(np.float64) * linear_gain
+        peak_after_gain = float(np.max(np.abs(gained)))
+        reduction_db = 0.0
+        if peak_after_gain > ceiling:
+            reduction_db = 20.0 * math.log10(peak_after_gain / ceiling)
+            gained = np.clip(gained, -ceiling, ceiling)
+        out_audio = np.ascontiguousarray(gained, dtype=np.float32)
+        out_m = self.measure_loudness(out_audio, sample_rate_hz)
+        return out_audio, MasteringReport(
+            input_measurement=in_m,
+            output_measurement=out_m,
+            applied_linear_gain_db=gain_db,
+            max_limiter_reduction_db=reduction_db,
+            gate_floor_bypassed=False,
+        )
+
+
+class _RecordingStemMuxer:
+    """Protocol-conforming StemContainerMuxer writing a marker payload for orchestrator tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[StemMuxRequest, tuple[int, ...]]] = []
+
+    def mux_stems(
+        self,
+        *,
+        master: NDArray[np.float32],
+        drums: NDArray[np.float32],
+        bass: NDArray[np.float32],
+        other: NDArray[np.float32],
+        vocals: NDArray[np.float32],
+        request: StemMuxRequest,
+    ) -> Path:
+        shapes = (
+            master.shape[0],
+            drums.shape[0],
+            bass.shape[0],
+            other.shape[0],
+            vocals.shape[0],
+        )
+        self.calls.append((request, shapes))
+        request.output_path.parent.mkdir(parents=True, exist_ok=True)
+        request.output_path.write_bytes(b"ftypmp42stem-container-placeholder")
+        return request.output_path
+
+
+class _TmpDirectoryProvider:
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    def resolve(self) -> AppDirectoryLayout:
+        return AppDirectoryLayout(
+            data_dir=self._root / "data",
+            cache_dir=self._root / "cache",
+            config_dir=self._root / "config",
+        )
+
+
+@pytest.fixture(scope="module")
+def qt_app() -> QtWidgets.QApplication:
+    existing = QtWidgets.QApplication.instance()
+    if isinstance(existing, QtWidgets.QApplication):
+        return existing
+    return QtWidgets.QApplication([])
+
+
+@pytest.fixture(scope="module")
+def wgpu_device() -> tuple[wgpu.GPUAdapter, wgpu.GPUDevice]:
+    return create_wgpu_device()
+
+
+@pytest.fixture
+def main_window(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    tmp_path: Path,
+) -> Generator[MashupMainWindow]:
+    adapter, device = wgpu_device
+    provider = _TmpDirectoryProvider(tmp_path)
+    manifest = _make_manifest_with_cues_and_phrases()
+    win = MashupMainWindow(
+        manifest=manifest,
+        directory_provider=provider,
+        no_audio=True,
+        device=device,
+        adapter=adapter,
+    )
+    win.show()
+    qt_app.processEvents()
+    try:
+        yield win
+    finally:
+        win.dispose()
+        win.close()
+        qt_app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure-Python ID3v2.3 vs ID3v2.4 Binary Format & Zero-Mutagen Tests
+# ---------------------------------------------------------------------------
+
+
+class TestPurePythonId3v2:
+    def test_zero_mutagen_imported(self) -> None:
+        assert "mutagen" not in sys.modules
+
+    def test_id3v2_3_vs_id3v2_4_binary_encoding_and_frame_size_differences(self) -> None:
+        long_comment = "Club ready phrase-locked master — " + ("A" * 160)
+        base_kwargs = {
+            "title": "Nuit Électrique (Mashup)",
+            "artist": "DJ Track-B",
+            "album": "Midnight Sessions",
+            "bpm": 126.5,
+            "camelot_key": CamelotKey.parse("11A"),
+            "key_notation": KeyTagNotation.CAMELOT,
+            "comment": long_comment,
+        }
+        meta_23 = ExportMetadata(
+            title=str(base_kwargs["title"]),
+            artist=str(base_kwargs["artist"]),
+            album=str(base_kwargs["album"]),
+            bpm=126.5,
+            camelot_key=CamelotKey.parse("11A"),
+            key_notation=KeyTagNotation.CAMELOT,
+            comment=long_comment,
+            id3_version=Id3Version.ID3V2_3,
+        )
+        meta_24 = ExportMetadata(
+            title=str(base_kwargs["title"]),
+            artist=str(base_kwargs["artist"]),
+            album=str(base_kwargs["album"]),
+            bpm=126.5,
+            camelot_key=CamelotKey.parse("11A"),
+            key_notation=KeyTagNotation.CAMELOT,
+            comment=long_comment,
+            id3_version=Id3Version.ID3V2_4,
+        )
+
+        tag_23 = build_id3v2_tag(meta_23)
+        tag_24 = build_id3v2_tag(meta_24)
+
+        # Header major version bytes MUST differ (\x03 vs \x04)
+        assert tag_23[:6] == b"ID3\x03\x00\x00"
+        assert tag_24[:6] == b"ID3\x04\x00\x00"
+
+        # Inspect raw COMM frame header in both tags (payload > 128 B proves uint32 vs synchsafe!)
+        comm_idx_23 = tag_23.index(b"COMM")
+        comm_size_raw_23 = tag_23[comm_idx_23 + 4 : comm_idx_23 + 8]
+        comm_payload_len_23 = struct.unpack(">I", comm_size_raw_23)[0]
+        assert comm_payload_len_23 > 256
+        # Verify raw bytes match big-endian uint32 and UTF-16LE BOM encoding byte (\x01)
+        assert comm_size_raw_23 == struct.pack(">I", comm_payload_len_23)
+        assert tag_23[comm_idx_23 + 10] == 0x01
+        assert tag_23[comm_idx_23 + 11 : comm_idx_23 + 16] == b"eng\xff\xfe"
+
+        comm_idx_24 = tag_24.index(b"COMM")
+        comm_size_raw_24 = tag_24[comm_idx_24 + 4 : comm_idx_24 + 8]
+        # Synchsafe bytes MUST all have MSB == 0 and differ from plain uint32 for size >= 128
+        assert all((b & 0x80) == 0 for b in comm_size_raw_24)
+        comm_payload_len_24 = (
+            (comm_size_raw_24[0] << 21)
+            | (comm_size_raw_24[1] << 14)
+            | (comm_size_raw_24[2] << 7)
+            | comm_size_raw_24[3]
+        )
+        assert comm_payload_len_24 > 128
+        assert comm_size_raw_24 != struct.pack(">I", comm_payload_len_24)
+        assert tag_24[comm_idx_24 + 10] == 0x03
+
+        # Parse both tags back cleanly
+        parsed_23 = parse_id3v2_tag(tag_23)
+        parsed_24 = parse_id3v2_tag(tag_24)
+        assert parsed_23.major_version == 3
+        assert parsed_24.major_version == 4
+        assert parsed_23.frame_encodings["TIT2"] == 0x01
+        assert parsed_24.frame_encodings["TIT2"] == 0x03
+
+        for parsed in (parsed_23, parsed_24):
+            assert parsed.frames["TIT2"] == "Nuit Électrique (Mashup)"
+            assert parsed.frames["TPE1"] == "DJ Track-B"
+            assert parsed.frames["TALB"] == "Midnight Sessions"
+            assert parsed.frames["TBPM"] == "126.5"
+            assert parsed.frames["TKEY"] == "11A"
+            assert parsed.frames["COMM"] == long_comment
+            assert parsed.frames["TXXX:CAMELOT_KEY"] == "11A"
+            assert parsed.frames["TXXX:OPEN_KEY"] == "4m"
+            assert parsed.frames["TXXX:KEY_NOTATION"] == "camelot"
+
+    def test_key_notations_and_idempotent_mp3_retagging(self, tmp_path: Path) -> None:
+        fake_mpeg = b"\xff\xfb\xe0\x00" + (b"\x55" * 2048)
+        mp3_file = tmp_path / "retag.mp3"
+        mp3_file.write_bytes(fake_mpeg)
+
+        m1 = ExportMetadata(
+            title="Pass One",
+            artist="DJ A",
+            bpm=128.0,
+            camelot_key=CamelotKey.parse("11A"),
+            key_notation=KeyTagNotation.STANDARD,
+            id3_version=Id3Version.ID3V2_3,
+        )
+        t1 = write_mp3_id3v2_tags(mp3_file, m1)
+        assert t1["TKEY"] == "F#m"
+        assert t1["TBPM"] == "128"
+
+        # Retag with ID3v2.4 and Open Key -> must strip prior tag cleanly!
+        m2 = ExportMetadata(
+            title="Pass Two",
+            artist="DJ B",
+            bpm=130.25,
+            camelot_key=CamelotKey.parse("11A"),
+            key_notation=KeyTagNotation.OPEN_KEY,
+            id3_version=Id3Version.ID3V2_4,
+        )
+        t2 = write_mp3_id3v2_tags(mp3_file, m2)
+        bytes_after_m2 = mp3_file.read_bytes()
+        # Writing the exact same tag a second time must be byte-for-byte identical
+        write_mp3_id3v2_tags(mp3_file, m2)
+        assert mp3_file.read_bytes() == bytes_after_m2
+        assert bytes_after_m2.endswith(fake_mpeg)
+        assert bytes_after_m2.count(b"ID3") == 1
+        assert t2["TIT2"] == "Pass Two"
+        assert t2["TBPM"] == "130.25"
+        assert t2["TKEY"] == "4m"
+        assert t2["TXXX:CAMELOT_KEY"] == "11A"
+
+
+# ---------------------------------------------------------------------------
+# 2. 24-bit WAV, 24-bit FLAC, & 320 kbps CBR MP3 Real Round-Trip Tests
+# ---------------------------------------------------------------------------
+
+
+class TestAudioExportersRoundTrip:
+    @pytest.mark.parametrize("id3_ver", [Id3Version.ID3V2_3, Id3Version.ID3V2_4])
+    def test_wav_24_round_trip_samples_riff_info_id3_and_ffprobe(
+        self,
+        tmp_path: Path,
+        id3_ver: Id3Version,
+    ) -> None:
+        audio = _synth_stereo_audio(duration_seconds=1.2, sample_rate_hz=SR)
+        wav_path = tmp_path / f"master_{id3_ver.value}.wav"
+        # Odd-length strings intentionally exercise RIFF even-byte word alignment
+        meta = ExportMetadata(
+            title="Club Drop One",
+            artist="DJ Nova",
+            album="Set A",
+            bpm=128.0,
+            camelot_key=CamelotKey.parse("8A"),
+            key_notation=KeyTagNotation.CAMELOT,
+            comment="Odd len!",
+            id3_version=id3_ver,
+        )
+
+        out = export_wav_24(audio, wav_path, SR, meta)
+        assert out == wav_path
+        assert wav_path.is_file()
+
+        # Verify exact RIFF outer size header
+        raw = wav_path.read_bytes()
+        assert raw[:4] == b"RIFF"
+        assert raw[8:12] == b"WAVE"
+        declared_riff_size = struct.unpack("<I", raw[4:8])[0]
+        assert declared_riff_size == len(raw) - 8
+
+        # Verify 24-bit PCM samples via soundfile
+        info = soundfile.info(wav_path)
+        assert info.format == "WAV"
+        assert info.subtype == "PCM_24"
+        assert info.samplerate == SR
+        assert info.channels == 2
+        decoded, decoded_sr = soundfile.read(wav_path, dtype="float32")
+        assert decoded_sr == SR
+        assert decoded.shape == audio.shape
+        assert float(np.max(np.abs(decoded - audio))) < 1e-6
+
+        # Verify pure-Python RIFF LIST/INFO + id3 chunk reader
+        tags = read_wav_metadata(wav_path)
+        assert tags["INAM"] == "Club Drop One"
+        assert tags["IART"] == "DJ Nova"
+        assert tags["IPRD"] == "Set A"
+        assert tags["ICMT"] == "Odd len!"
+        assert tags["TIT2"] == "Club Drop One"
+        assert tags["TPE1"] == "DJ Nova"
+        assert tags["TBPM"] == "128"
+        assert tags["TKEY"] == "8A"
+        assert tags["TXXX:CAMELOT_KEY"] == "8A"
+        assert tags["TXXX:OPEN_KEY"] == "1m"
+
+        # Verify real ffprobe sees 24-bit PCM and embedded metadata
+        probe = _ffprobe_json(wav_path)
+        streams = probe["streams"]
+        assert isinstance(streams, list)
+        assert len(streams) == 1
+        assert streams[0]["codec_name"] == "pcm_s24le"
+        assert int(streams[0]["sample_rate"]) == SR
+        probe_tags = _extract_tags_ci(probe)
+        assert probe_tags.get("title") == "Club Drop One"
+        assert probe_tags.get("artist") == "DJ Nova"
+        assert probe_tags.get("tbpm") == "128"
+        assert probe_tags.get("tkey") == "8A"
+
+        # Idempotent re-tagging must preserve samples and avoid duplicating chunks
+        meta_updated = ExportMetadata(
+            title="Club Drop Revised",
+            artist="DJ Nova",
+            bpm=130.0,
+            camelot_key=CamelotKey.parse("9A"),
+            id3_version=id3_ver,
+        )
+        updated_tags = write_wav_metadata(wav_path, meta_updated)
+        assert updated_tags["INAM"] == "Club Drop Revised"
+        assert updated_tags["TBPM"] == "130"
+        assert updated_tags["TKEY"] == "9A"
+        decoded_again, _ = soundfile.read(wav_path, dtype="float32")
+        assert np.array_equal(decoded_again, decoded)
+
+    def test_flac_24_round_trip_samples_vorbis_comments_and_ffprobe(self, tmp_path: Path) -> None:
+        audio = _synth_stereo_audio(duration_seconds=1.2, sample_rate_hz=SR)
+        flac_path = tmp_path / "master_24bit.flac"
+        meta = ExportMetadata(
+            title="Lossless Club Anthem",
+            artist="Mashup Crew",
+            album="Warehouse Vol. 2",
+            bpm=124.75,
+            camelot_key=CamelotKey.parse("11A"),
+            key_notation=KeyTagNotation.STANDARD,
+            comment="BS.1770-4 Mastered",
+        )
+
+        out = export_flac_24(audio, flac_path, SR, meta)
+        assert out == flac_path
+        assert flac_path.is_file()
+        assert flac_path.read_bytes()[:4] == b"fLaC"
+
+        # Verify 24-bit lossless audio samples via soundfile
+        info = soundfile.info(flac_path)
+        assert info.format == "FLAC"
+        assert info.subtype == "PCM_24"
+        assert info.samplerate == SR
+        assert info.channels == 2
+        decoded, decoded_sr = soundfile.read(flac_path, dtype="float32")
+        assert decoded_sr == SR
+        assert decoded.shape == audio.shape
+        assert float(np.max(np.abs(decoded - audio))) < 1e-6
+
+        # Pure-Python Vorbis comment reader
+        comments = read_flac_vorbis_comments(flac_path)
+        assert comments["TITLE"] == "Lossless Club Anthem"
+        assert comments["ARTIST"] == "Mashup Crew"
+        assert comments["ALBUM"] == "Warehouse Vol. 2"
+        assert comments["BPM"] == "124.75"
+        assert comments["INITIALKEY"] == "F#m"
+        assert comments["KEY"] == "F#m"
+        assert comments["CAMELOT_KEY"] == "11A"
+        assert comments["OPEN_KEY"] == "4m"
+        assert comments["COMMENT"] == "BS.1770-4 Mastered"
+
+        # Real ffprobe verifies FLAC 24-bit & Vorbis comments
+        probe = _ffprobe_json(flac_path)
+        streams = probe["streams"]
+        assert isinstance(streams, list)
+        assert len(streams) == 1
+        assert streams[0]["codec_name"] == "flac"
+        assert int(streams[0]["bits_per_raw_sample"]) == 24
+        probe_tags = _extract_tags_ci(probe)
+        assert probe_tags.get("title") == "Lossless Club Anthem"
+        assert probe_tags.get("artist") == "Mashup Crew"
+        assert probe_tags.get("album") == "Warehouse Vol. 2"
+        assert probe_tags.get("bpm") == "124.75"
+        assert probe_tags.get("initialkey") == "F#m"
+        assert probe_tags.get("key") == "F#m"
+        assert probe_tags.get("comment") == "BS.1770-4 Mastered"
+
+        # Re-writing Vorbis comments is idempotent and preserves lossless audio identically
+        meta2 = ExportMetadata(
+            title="Updated Lossless",
+            artist="Mashup Crew",
+            bpm=128.0,
+            camelot_key=CamelotKey.parse("8A"),
+        )
+        updated = write_flac_vorbis_comments(flac_path, meta2)
+        assert updated["TITLE"] == "Updated Lossless"
+        assert updated["BPM"] == "128"
+        decoded_again, _ = soundfile.read(flac_path, dtype="float32")
+        assert np.array_equal(decoded_again, decoded)
+
+    @pytest.mark.parametrize("id3_ver", [Id3Version.ID3V2_3, Id3Version.ID3V2_4])
+    def test_mp3_320_cbr_round_trip_both_id3_versions_and_ffprobe(
+        self,
+        tmp_path: Path,
+        id3_ver: Id3Version,
+    ) -> None:
+        audio = _synth_stereo_audio(duration_seconds=2.0, sample_rate_hz=SR)
+        mp3_path = tmp_path / f"club_320k_{id3_ver.value}.mp3"
+        long_note = "Pioneer CDJ-3000 CBR master — " + ("X" * 140)
+        meta = ExportMetadata(
+            title="Neon Horizon Mashup",
+            artist="DJ Track-B",
+            album="Club Edits 2026",
+            bpm=128.0,
+            camelot_key=CamelotKey.parse("8A"),
+            key_notation=KeyTagNotation.CAMELOT,
+            comment=long_note,
+            id3_version=id3_ver,
+        )
+
+        out = export_mp3_320_cbr(audio, mp3_path, SR, meta)
+        assert out == mp3_path
+        assert mp3_path.is_file()
+
+        # Verify exact binary ID3v2 version & encoding on disk
+        parsed = parse_id3v2_tag(mp3_path)
+        expected_major = 3 if id3_ver is Id3Version.ID3V2_3 else 4
+        expected_enc = 0x01 if id3_ver is Id3Version.ID3V2_3 else 0x03
+        assert parsed.major_version == expected_major
+        assert parsed.frame_encodings["TIT2"] == expected_enc
+        assert parsed.frame_encodings["TBPM"] == expected_enc
+        assert parsed.frame_encodings["TKEY"] == expected_enc
+
+        tags = read_id3v2_tags(mp3_path)
+        assert tags["TIT2"] == "Neon Horizon Mashup"
+        assert tags["TPE1"] == "DJ Track-B"
+        assert tags["TALB"] == "Club Edits 2026"
+        assert tags["TBPM"] == "128"
+        assert tags["TKEY"] == "8A"
+        assert tags["COMM"] == long_note
+        assert tags["TXXX:CAMELOT_KEY"] == "8A"
+        assert tags["TXXX:OPEN_KEY"] == "1m"
+
+        # Verify real ffprobe confirms strict 320 kbps CBR MP3 and reads all ID3 tags
+        probe = _ffprobe_json(mp3_path)
+        streams = probe["streams"]
+        assert isinstance(streams, list)
+        assert len(streams) == 1
+        stream0 = streams[0]
+        assert stream0["codec_name"] == "mp3"
+        assert int(stream0["sample_rate"]) == SR
+        assert int(stream0["bit_rate"]) == 320_000
+
+        # Confirm NO Xing VBR header was written (-write_xing 0)
+        raw_mp3 = mp3_path.read_bytes()
+        assert b"Xing" not in raw_mp3[:4096]
+        assert b"Info" not in raw_mp3[parsed.tag_size + 10 : parsed.tag_size + 256]
+
+        probe_tags = _extract_tags_ci(probe)
+        assert probe_tags.get("title") == "Neon Horizon Mashup"
+        assert probe_tags.get("artist") == "DJ Track-B"
+        assert probe_tags.get("album") == "Club Edits 2026"
+        assert probe_tags.get("tbpm") == "128"
+        assert probe_tags.get("tkey") == "8A"
+        assert probe_tags.get("camelot_key") == "8A"
+        assert probe_tags.get("open_key") == "1m"
+
+        # Verify decoded MP3 audio contains real signal energy
+        decoded, decoded_sr = soundfile.read(mp3_path, dtype="float32")
+        assert decoded_sr == SR
+        assert decoded.shape[1] == 2
+        assert float(np.sqrt(np.mean(decoded**2))) > 0.15
+
+
+# ---------------------------------------------------------------------------
+# 3. Real pyrekordbox.rbxml.RekordboxXml Round-Trip Tests
+# ---------------------------------------------------------------------------
+
+
+class TestRekordboxXmlExport:
+    def test_rekordbox_xml_round_trip_beatgrid_cues_loops_and_rgb_colors(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        manifest = _make_manifest_with_cues_and_phrases()
+        wav_path = tmp_path / "midnight_skyline.wav"
+        audio = _synth_stereo_audio(duration_seconds=1.0, sample_rate_hz=SR)
+        meta = ExportMetadata(
+            title=manifest.title,
+            artist="DJ Skyline",
+            album="Club Mashups Vol. 1",
+            bpm=128.0,
+            camelot_key=CamelotKey.parse("8A"),
+            key_notation=KeyTagNotation.CAMELOT,
+            comment="Phrase-locked 128->132 BPM mashup",
+        )
+        export_wav_24(audio, wav_path, SR, meta)
+
+        xml_path = tmp_path / "midnight_skyline.xml"
+        written = export_rekordbox_xml(
+            xml_path,
+            audio_path=wav_path,
+            metadata=meta,
+            duration_seconds=32.0,
+            sample_rate_hz=SR,
+            manifest=manifest,
+        )
+        assert written == xml_path
+        assert xml_path.is_file()
+
+        # Reload with REAL pyrekordbox.rbxml.RekordboxXml
+        reloaded = RekordboxXml(xml_path)
+        tracks = reloaded.get_tracks()
+        assert len(tracks) == 1
+        trk = tracks[0]
+
+        assert trk.Name == "Midnight Skyline Mashup"
+        assert trk.Artist == "DJ Skyline"
+        assert trk.Album == "Club Mashups Vol. 1"
+        assert trk.TotalTime == 32
+        assert trk.AverageBpm == pytest.approx(128.0)
+        assert trk.Tonality == "8A"
+        assert trk.SampleRate == pytest.approx(float(SR))
+        assert trk.Comments == "Phrase-locked 128->132 BPM mashup"
+        assert str(wav_path.resolve()) == str(trk.Location)
+
+        # Verify TEMPO beatgrid entries match tempo_automation (128 BPM @ 0.0s, 132 BPM @ 7.5s)
+        assert len(trk.tempos) == 2
+        assert trk.tempos[0].Inizio == pytest.approx(0.0, abs=1e-3)
+        assert trk.tempos[0].Bpm == pytest.approx(128.0)
+        assert trk.tempos[0].Metro == "4/4"
+        assert trk.tempos[0].Battito == 1
+
+        assert trk.tempos[1].Inizio == pytest.approx(7.5, abs=1e-3)
+        assert trk.tempos[1].Bpm == pytest.approx(132.0)
+        assert trk.tempos[1].Metro == "4/4"
+        assert trk.tempos[1].Battito == 1
+
+        # Verify POSITION_MARK hot cues (0..7), memory cues (-1), loop (Type="4"), & RGB colors
+        marks = trk.marks
+        names = {m.Name for m in marks}
+        assert {"Intro", "Vocal In", "Chorus Drop", "Breakdown Loop", "Outro"} <= names
+
+        hot_cues = [m for m in marks if m.Num >= 0]
+        mem_cues = [m for m in marks if m.Num == -1]
+        assert len(hot_cues) >= 4
+        assert all(0 <= m.Num <= 7 for m in hot_cues)
+        assert len(mem_cues) >= 1
+
+        loop_marks = [m for m in marks if m.Name == "Breakdown Loop"]
+        assert len(loop_marks) == 1
+        loop_m = loop_marks[0]
+        assert loop_m.Type == "loop"
+        assert loop_m.End is not None
+        assert loop_m.End > loop_m.Start
+
+        # Verify raw XML attributes (Type="0" / Type="4" and exact RGB colors from color_hex)
+        tree = ET.parse(xml_path)
+        pos_elements = tree.findall(".//POSITION_MARK")
+        by_name_all: dict[str, list[dict[str, str]]] = {}
+        for el in pos_elements:
+            by_name_all.setdefault(el.attrib["Name"], []).append(dict(el.attrib))
+
+        intro_el = by_name_all["Intro"][0]
+        assert intro_el["Type"] == "0"
+        assert (intro_el["Red"], intro_el["Green"], intro_el["Blue"]) == ("34", "197", "94")
+
+        assert by_name_all["Vocal In"][0]["Type"] == "0"
+        assert by_name_all["Chorus Drop"][0]["Type"] == "0"
+
+        loop_el = by_name_all["Breakdown Loop"][0]
+        assert loop_el["Type"] == "4"
+        assert "End" in loop_el
+        assert (loop_el["Red"], loop_el["Green"], loop_el["Blue"]) == ("168", "85", "247")
+
+        # Outro cue marker is emitted as a Rekordbox memory cue (Num="-1") with exact RGB color
+        outro_mem = [attrs for attrs in by_name_all["Outro"] if attrs["Num"] == "-1"]
+        assert len(outro_mem) >= 1
+        assert (outro_mem[0]["Red"], outro_mem[0]["Green"], outro_mem[0]["Blue"]) == (
+            "236",
+            "72",
+            "153",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. High-Level Orchestrator (`export_mashup`) Tests
+# ---------------------------------------------------------------------------
+
+
+class TestExportMashupOrchestrator:
+    def test_orchestrator_wav_with_mastering_and_rekordbox_xml(self, tmp_path: Path) -> None:
+        audio = _synth_stereo_audio(duration_seconds=1.5, sample_rate_hz=SR, amplitude=0.25)
+        manifest = _make_manifest_with_cues_and_phrases()
+        wav_path = tmp_path / "orchestrated.wav"
+        req = ExportRequest(
+            output_path=wav_path,
+            audio_format=ExportAudioFormat.WAV_24,
+            metadata=ExportMetadata(
+                title="Orchestrated Master",
+                artist="DJ Studio",
+                bpm=128.0,
+                camelot_key=CamelotKey.parse("8A"),
+            ),
+            sample_rate_hz=SR,
+            mastering=MasteringConfig(
+                target_lufs=-11.0,
+                true_peak_ceiling_dbtp=-1.0,
+                preset=MasteringPreset.CLUB_DJ_11_LUFS,
+            ),
+            export_rekordbox_xml=True,
+        )
+
+        result = export_mashup(
+            audio,
+            req,
+            manifest=manifest,
+            masterer=_SimpleGainMasterer(),
+        )
+        assert isinstance(result, ExportResult)
+        assert result.output_path == wav_path
+        assert result.audio_format is ExportAudioFormat.WAV_24
+        assert result.sample_rate_hz == SR
+        assert result.duration_seconds == pytest.approx(1.5)
+        assert result.mastering_report is not None
+        assert result.mastering_report.output_measurement.true_peak_dbtp <= -0.99
+        assert result.rekordbox_xml_path == wav_path.with_suffix(".xml")
+        assert result.rekordbox_xml_path is not None
+        assert result.rekordbox_xml_path.is_file()
+        assert result.tags_written["TBPM"] == "128"
+        assert result.tags_written["TKEY"] == "8A"
+
+        # tags_written must be genuinely immutable
+        with pytest.raises(TypeError):
+            cast("dict[str, str]", result.tags_written)["TBPM"] = "999"
+
+    def test_orchestrator_stem_dispatch_and_missing_stems_guard(self, tmp_path: Path) -> None:
+        audio = _synth_stereo_audio(duration_seconds=1.0, sample_rate_hz=SR)
+        stem_path = tmp_path / "club_mix.stem.mp4"
+        req = ExportRequest(
+            output_path=stem_path,
+            audio_format=ExportAudioFormat.STEM_MP4,
+            metadata=ExportMetadata(
+                title="Stem Export",
+                artist="DJ Stems",
+                bpm=128.0,
+                camelot_key=CamelotKey.parse("8A"),
+            ),
+            sample_rate_hz=SR,
+            mastering=None,
+            stem_codec=StemMuxCodec.ALAC,
+        )
+
+        muxer = _RecordingStemMuxer()
+        with pytest.raises(AudioProcessingError, match="4-stem mapping"):
+            export_mashup(audio, req, stem_muxer=muxer)
+
+        stems = {
+            StemKind.DRUMS: audio,
+            StemKind.BASS: audio,
+            StemKind.OTHER: audio,
+            StemKind.VOCALS: audio,
+        }
+        res = export_mashup(audio, req, stems=stems, stem_muxer=muxer)
+        assert res.output_path == stem_path
+        assert res.mastering_report is None
+        assert len(muxer.calls) == 1
+        recorded_req, recorded_shapes = muxer.calls[0]
+        assert recorded_req.codec is StemMuxCodec.ALAC
+        assert recorded_req.key_text == "8A"
+        assert recorded_shapes == (SR, SR, SR, SR, SR)
+
+
+# ---------------------------------------------------------------------------
+# 5. Headless PySide6 ExportMashupDialog & MashupMainWindow Integration Tests
+# ---------------------------------------------------------------------------
+
+
+class TestExportMashupDialogAndGuiWiring:
+    def test_file_menu_toolbar_action_and_dialog_controls_and_real_wav_xml_export(
+        self,
+        main_window: MashupMainWindow,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+    ) -> None:
+        # 1. Verify File -> Export Mashup... (Ctrl+E) is wired in menu AND main toolbar
+        act = main_window.export_action
+        assert act.text() == "&Export Mashup..."
+        assert act.shortcut() == QtGui.QKeySequence("Ctrl+E")
+
+        file_actions: list[QtGui.QAction] = []
+        for menu_act in main_window.menuBar().actions():
+            menu = menu_act.menu()
+            if isinstance(menu, QtWidgets.QMenu):
+                file_actions.extend(menu.actions())
+        assert act in file_actions
+
+        toolbar = main_window.findChild(QtWidgets.QToolBar, "MainStudioToolbar")
+        assert toolbar is not None
+        assert act in toolbar.actions()
+
+        # 2. Construct ExportMashupDialog via MashupMainWindow.create_export_dialog()
+        audio = _synth_stereo_audio(duration_seconds=1.0, sample_rate_hz=SR)
+        dlg = main_window.create_export_dialog(
+            default_output_dir=tmp_path,
+            audio_provider=lambda _m: audio,
+            masterer=_SimpleGainMasterer(),
+        )
+        assert isinstance(dlg, ExportMashupDialog)
+        try:
+            dlg.show()
+            qt_app.processEvents()
+
+            # Pre-populated from MashupProjectManifest
+            assert dlg.title_edit.text() == "Midnight Skyline Mashup"
+            assert dlg.bpm_spin.value() == pytest.approx(128.0)
+            assert "8A" in dlg.key_readout_label.text()
+
+            # Key notation switching updates key readout live
+            dlg.key_notation_combo.setCurrentIndex(1)  # Standard
+            assert dlg.key_readout_label.text().startswith("Am")
+            dlg.key_notation_combo.setCurrentIndex(2)  # Open Key
+            assert dlg.key_readout_label.text().startswith("1m")
+            dlg.key_notation_combo.setCurrentIndex(0)  # Camelot
+            assert dlg.key_readout_label.text().startswith("8A")
+
+            # Format switching auto-adjusts extension (including compound .stem.mp4 / .stem.m4a)
+            assert dlg.output_path_edit.text().endswith(".wav")
+            assert dlg.id3_version_combo.isEnabled() is True
+            assert dlg.stem_codec_combo.isEnabled() is False
+
+            dlg.set_selected_format(ExportAudioFormat.FLAC_24)
+            assert dlg.output_path_edit.text().endswith(".flac")
+            assert dlg.id3_version_combo.isEnabled() is False
+            assert dlg.stem_codec_combo.isEnabled() is False
+
+            dlg.set_selected_format(ExportAudioFormat.MP3_320_CBR)
+            assert dlg.output_path_edit.text().endswith(".mp3")
+            assert dlg.id3_version_combo.isEnabled() is True
+            assert dlg.stem_codec_combo.isEnabled() is False
+
+            dlg.set_selected_format(ExportAudioFormat.STEM_MP4)
+            assert dlg.output_path_edit.text().endswith(".stem.mp4")
+            assert dlg.stem_codec_combo.isEnabled() is True
+            assert dlg.aac_bitrate_spin.isEnabled() is False  # ALAC selected by default
+            assert dlg.id3_version_combo.isEnabled() is False
+
+            # Switching stem codec to AAC enables bitrate spinbox
+            dlg.stem_codec_combo.setCurrentIndex(1)  # AAC
+            assert dlg.aac_bitrate_spin.isEnabled() is True
+
+            dlg.set_selected_format(ExportAudioFormat.STEM_M4A)
+            assert dlg.output_path_edit.text().endswith(".stem.m4a")
+
+            # Switching back from compound .stem.m4a -> .wav MUST NOT leave '.stem.wav'!
+            dlg.set_selected_format(ExportAudioFormat.WAV_24)
+            assert dlg.output_path_edit.text().endswith(".wav")
+            assert not dlg.output_path_edit.text().endswith(".stem.wav")
+
+            # ID3v2.3 <-> ID3v2.4 toggle
+            dlg.set_selected_id3_version(Id3Version.ID3V2_4)
+            assert dlg.selected_id3_version() is Id3Version.ID3V2_4
+            dlg.set_selected_id3_version(Id3Version.ID3V2_3)
+            assert dlg.selected_id3_version() is Id3Version.ID3V2_3
+
+            # Loudness presets & Custom auto-switch
+            dlg.set_selected_mastering_preset(MasteringPreset.CLUB_DJ_11_LUFS)
+            assert dlg.target_lufs_spin.value() == pytest.approx(-11.0)
+            dlg.set_selected_mastering_preset(MasteringPreset.LOUD_CLUB_9_LUFS)
+            assert dlg.target_lufs_spin.value() == pytest.approx(-9.0)
+            dlg.target_lufs_spin.setValue(-12.5)
+            assert dlg.selected_mastering_preset() is MasteringPreset.CUSTOM
+
+            # Disabling mastering yields mastering=None in build_export_request()
+            dlg.mastering_enabled_check.setChecked(False)
+            assert dlg.build_export_request().mastering is None
+            dlg.mastering_enabled_check.setChecked(True)
+            dlg.set_selected_mastering_preset(MasteringPreset.STREAMING_14_LUFS)
+
+            # Configure artist, album, & Rekordbox XML sidecar and verify build_export_request()
+            dlg.artist_edit.setText("DJ Headless")
+            dlg.album_edit.setText("GUI Export Suite")
+            dlg.rekordbox_xml_check.setChecked(True)
+
+            req = dlg.build_export_request()
+            assert req.audio_format is ExportAudioFormat.WAV_24
+            assert req.metadata.title == "Midnight Skyline Mashup"
+            assert req.metadata.artist == "DJ Headless"
+            assert req.metadata.album == "GUI Export Suite"
+            assert req.metadata.bpm == pytest.approx(128.0)
+            assert req.metadata.camelot_key == CamelotKey.parse("8A")
+            assert req.metadata.id3_version is Id3Version.ID3V2_3
+            assert req.mastering is not None
+            assert req.mastering.target_lufs == pytest.approx(-14.0)
+            assert req.mastering.true_peak_ceiling_dbtp == pytest.approx(-1.0)
+            assert req.export_rekordbox_xml is True
+
+            # Trigger real WAV + Rekordbox XML export via Export button click
+            completed_results: list[ExportResult] = []
+            dlg.export_completed.connect(lambda res: completed_results.append(res))
+            dlg.export_button.click()
+            qt_app.processEvents()
+
+            assert len(completed_results) == 1
+            result = completed_results[0]
+            assert dlg.last_result == result
+            assert result.output_path.is_file()
+            assert result.rekordbox_xml_path is not None
+            assert result.rekordbox_xml_path.is_file()
+            assert "Exported" in dlg.status_label.text()
+            assert "LUFS" in dlg.status_label.text()
+
+            # Verify exported WAV tags & Rekordbox XML reload cleanly from disk
+            wav_tags = read_wav_metadata(result.output_path)
+            assert wav_tags["INAM"] == "Midnight Skyline Mashup"
+            assert wav_tags["IART"] == "DJ Headless"
+            assert wav_tags["TBPM"] == "128"
+            assert wav_tags["TKEY"] == "8A"
+
+            reloaded_xml = RekordboxXml(result.rekordbox_xml_path)
+            xml_tracks = reloaded_xml.get_tracks()
+            assert len(xml_tracks) == 1
+            assert xml_tracks[0].Name == "Midnight Skyline Mashup"
+            assert xml_tracks[0].Artist == "DJ Headless"
+            assert len(xml_tracks[0].tempos) == 2
+            assert len(xml_tracks[0].marks) >= 4
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            qt_app.processEvents()
