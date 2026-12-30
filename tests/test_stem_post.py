@@ -917,3 +917,67 @@ def test_chunked_wiener_bleed_gate_edge_lengths_mono_and_validation() -> None:
         WienerBleedGateConfig(ratio=0.5)
     with pytest.raises(AudioProcessingError, match="interference_audio shape"):
         apply_wiener_bleed_gate(short, sample_rate_hz=sr, interference_audio=mono_edge[:4_096])
+
+
+def test_extract_dry_lead_vocal_supports_static_4d_mdx_net_karaoke_and_dereverb_onnx(
+    tmp_path: Path,
+) -> None:
+    """Static 4D MDX-Net (1, 4, 2048, 256) Karaoke & Dereverb ONNX checkpoints run cleanly."""
+    kara_path = tmp_path / "UVR_MDXNET_KARA_2.onnx"
+    derev_path = tmp_path / "Reverb_HQ_By_FoxJoy.onnx"
+    kara_path.write_bytes(
+        _build_scale_onnx_bytes(
+            input_dims=[1, 4, 2048, 256],
+            scale=0.5,
+            graph_name="static_mdx_kara",
+        )
+    )
+    derev_path.write_bytes(
+        _build_scale_onnx_bytes(
+            input_dims=[1, 4, 2048, 256],
+            scale=0.5,
+            graph_name="static_mdx_derev",
+        )
+    )
+
+    sr = 44_100
+    # Longer than one static dim_t=256 segment (~261,120 samples) to exercise OLA chunking!
+    n_frames = 300_000
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    stereo_vox = np.ascontiguousarray(
+        np.column_stack(
+            [
+                (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+                (0.3 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32),
+            ]
+        ),
+        dtype=np.float32,
+    )
+
+    res = extract_dry_lead_vocal(
+        stereo_vox,
+        sample_rate_hz=sr,
+        karaoke_model_path=kara_path,
+        dereverb_model_path=derev_path,
+    )
+    assert res.stages[0].backend is DryVocalStageBackend.ONNX
+    assert res.stages[1].backend is DryVocalStageBackend.ONNX
+    assert res.dry_lead_vocals.shape == stereo_vox.shape
+    assert res.backing_vocals.shape == stereo_vox.shape
+    assert np.all(np.isfinite(res.dry_lead_vocals))
+    # 0.5 (karaoke) * 0.5 (dereverb) == 0.25 of input amplitude in interior
+    interior_peak = float(np.max(np.abs(res.dry_lead_vocals[16_384:-16_384, 0])))
+    assert interior_peak == pytest.approx(0.4 * 0.25, abs=0.02)
+
+    # Also verify mono vocal input promotes cleanly to 4-ch MDX-Net and restores 1D shape
+    mono_vox = (0.4 * np.sin(2.0 * np.pi * 440.0 * t[:44_100])).astype(np.float32)
+    res_mono = extract_dry_lead_vocal(
+        mono_vox,
+        sample_rate_hz=sr,
+        karaoke_model_path=kara_path,
+        dereverb_model_path=derev_path,
+    )
+    assert res_mono.dry_lead_vocals.shape == mono_vox.shape
+    assert np.all(np.isfinite(res_mono.dry_lead_vocals))
+    mono_interior = float(np.max(np.abs(res_mono.dry_lead_vocals[8_192:-8_192])))
+    assert mono_interior == pytest.approx(0.4 * 0.25, abs=0.02)

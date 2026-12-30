@@ -17,6 +17,7 @@ Implements ``contracts.PhraseSegmenter`` under Licensing Track B (Permissive / L
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import importlib
@@ -24,6 +25,7 @@ import inspect
 import math
 import os
 import re
+import shutil
 import tempfile
 import threading
 import uuid
@@ -356,6 +358,11 @@ def load_stem_audio(
         try:
             arr = np.array(mm, dtype=np.float32, copy=True)
         finally:
+            mm_handle = getattr(mm, "_mmap", None)
+            close_fn = getattr(mm_handle, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(OSError, BufferError, ValueError):
+                    close_fn()
             del mm
         if arr.ndim == 1:
             arr = arr[:, np.newaxis]
@@ -1610,7 +1617,13 @@ class AllInOnePhraseSegmenter:
                 subdir=self._allin1_demix_subdir,
                 materialize_mix=True,
             )
-            return self._invoke_allin1_on_staged(analyze_fn, staged, beat_grid)
+            try:
+                return self._invoke_allin1_on_staged(analyze_fn, staged, beat_grid)
+            finally:
+                if staged.track_audio_path is not None:
+                    with contextlib.suppress(OSError):
+                        staged.track_audio_path.unlink(missing_ok=True)
+                shutil.rmtree(staged.track_dir, ignore_errors=True)
 
         with tempfile.TemporaryDirectory(prefix="mashup_allin1_demix_") as tmp_dir:
             staged = stage_allin1_demix_dir(

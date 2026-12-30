@@ -1742,3 +1742,91 @@ def test_phase6_protocols_and_runtime_dependencies(tmp_path: Path) -> None:
     lufs = float(meter.integrated_loudness(stereo))
     assert -20.0 < lufs < -5.0
     assert hasattr(pyrekordbox, "RekordboxXml")
+
+
+def test_source_track_ref_source_path_lufs_bounds_and_schema_version_validation() -> None:
+    # P0-3 & P2-4: source_path, loud positive LUFS (+48 max), and -inf silence round-trip safely
+    sha_loud = "a" * 64
+    sha_silent = "b" * 64
+    loud_track = SourceTrackRef(
+        track_id="trk-loud",
+        audio_sha256=sha_loud,
+        original_filename="loud_edm.wav",
+        duration_frames=48_000,
+        sample_rate_hz=48_000,
+        channels=2,
+        integrated_lufs=3.5,
+        source_path="/music/loud_edm.wav",
+    )
+    silent_track = SourceTrackRef(
+        track_id="trk-silent",
+        audio_sha256=sha_silent,
+        original_filename="silence.wav",
+        duration_frames=48_000,
+        sample_rate_hz=48_000,
+        channels=2,
+        integrated_lufs=-math.inf,
+        source_path=None,
+    )
+    manifest = MashupProjectManifest(
+        project_id="proj-audit-reg",
+        title="Audit Regression",
+        tracks=(loud_track, silent_track),
+    )
+
+    raw_json = manifest.to_json()
+    # Must be strict RFC 8259 JSON (no bare -Infinity literal)
+    assert "-Infinity" not in raw_json
+    restored = MashupProjectManifest.from_json(raw_json)
+    assert restored.tracks[0].source_path == "/music/loud_edm.wav"
+    assert restored.tracks[0].integrated_lufs == pytest.approx(3.5)
+    assert restored.tracks[1].source_path is None
+    assert math.isinf(restored.tracks[1].integrated_lufs)
+    assert restored.tracks[1].integrated_lufs < 0.0
+
+    # Backwards-compatible v1 JSON without `source_path` key loads cleanly
+    payload = manifest.to_dict()
+    tracks_payload = payload["tracks"]
+    assert isinstance(tracks_payload, list)
+    for trk_d in tracks_payload:
+        assert isinstance(trk_d, dict)
+        trk_d.pop("source_path", None)
+    v1_restored = MashupProjectManifest.from_dict(payload)
+    assert v1_restored.tracks[0].source_path is None
+
+    # Bounds validation on integrated_lufs
+    with pytest.raises(ContractValidationError):
+        SourceTrackRef(
+            track_id="trk-too-loud",
+            audio_sha256=sha_loud,
+            original_filename="x.wav",
+            duration_frames=48_000,
+            integrated_lufs=49.0,
+        )
+    with pytest.raises(ContractValidationError):
+        SourceTrackRef(
+            track_id="trk-pos-inf",
+            audio_sha256=sha_loud,
+            original_filename="x.wav",
+            duration_frames=48_000,
+            integrated_lufs=math.inf,
+        )
+    with pytest.raises(ContractValidationError):
+        SourceTrackRef(
+            track_id="trk-nan",
+            audio_sha256=sha_loud,
+            original_filename="x.wav",
+            duration_frames=48_000,
+            integrated_lufs=math.nan,
+        )
+
+    # P2-4: schema_version validation accepts 1.x.y and rejects major != 1 or malformed strings
+    payload_minor = manifest.to_dict()
+    payload_minor["schema_version"] = "1.2.0"
+    assert MashupProjectManifest.from_dict(payload_minor).schema_version == "1.2.0"
+
+    for bad_ver in ("2.0.0", "0.9.0", "v1.0.0", "bad", "1.0"):
+        bad_payload = manifest.to_dict()
+        bad_payload["schema_version"] = bad_ver
+        with pytest.raises((ContractValidationError, ManifestSerializationError)):
+            MashupProjectManifest.from_dict(bad_payload)

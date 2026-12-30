@@ -13,6 +13,7 @@ from mashup_studio.contracts import (
     ContractValidationError,
     DirectoryProvider,
     LicenseComplianceError,
+    MashupStudioError,
     ModelCheckpointRef,
     ModelLicenseTier,
     StemKind,
@@ -25,6 +26,7 @@ from mashup_studio.model_manager import (
     UNSTATED_COMMERCIAL_VERIFY_NOTICE,
     UVR_MANDATORY_CREDIT,
     ModelCatalogEntry,
+    ModelDownloadCancelledError,
     ModelManager,
     ModelTask,
     compute_streaming_sha256,
@@ -597,3 +599,166 @@ def test_aborted_download_cleans_up_partial_temp_files(tmp_path: Path) -> None:
 
     assert not mgr.is_installed("mit-abort-test")
     assert list(mgr.models_dir.glob("*.tmp")) == []
+
+
+def test_runtime_compatibility_custom_onnx_persistence_and_download_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-4 & P2-7: Runtime compatibility, custom ONNX sidecar persistence, download hooks."""
+    import urllib.error
+    import urllib.request
+
+    models_dir = tmp_path / "models"
+    mgr = ModelManager(models_dir=models_dir)
+
+    # 1. Runtime compatibility distinguishes .onnx from .ckpt/.pth honestly
+    all_entries = mgr.list_models(include_unavailable_opt_in=True)
+    onnx_entries = [e for e in all_entries if e.filename.endswith(".onnx")]
+    non_onnx_entries = [e for e in all_entries if not e.filename.endswith(".onnx")]
+    assert onnx_entries
+    assert non_onnx_entries
+    for entry in onnx_entries:
+        assert entry.is_onnx_runtime_ready is True
+        assert "ONNX" in entry.runtime_compatibility
+    for entry in non_onnx_entries:
+        assert entry.is_onnx_runtime_ready is False
+        assert "Conversion" in entry.runtime_compatibility
+
+    # 2. Custom local ONNX registration persists across fresh ModelManager restarts
+    local_onnx = tmp_path / "my_custom_vocal_sep.onnx"
+    local_onnx.write_bytes(b"synthetic-custom-onnx-weights-payload")
+    installed = mgr.install_custom_onnx(
+        local_onnx,
+        display_name="My Custom Vocal ONNX",
+        task=ModelTask.VOCAL_SEPARATION,
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+    assert installed.verified is True
+    assert installed.entry.is_onnx_runtime_ready is True
+
+    mgr_reloaded = ModelManager(models_dir=models_dir)
+    assert mgr_reloaded.is_installed(installed.model_id)
+    reloaded_entry = mgr_reloaded.get_entry(installed.model_id)
+    assert reloaded_entry.display_name == "My Custom Vocal ONNX"
+    assert reloaded_entry.output_stems == (StemKind.VOCALS, StemKind.INSTRUMENTAL)
+
+    # 3. _default_url_download sends User-Agent, reports progress, supports cancel, wraps URLError
+    dl_payload = b"ABCD" * 2048
+    dl_ref = ModelCheckpointRef(
+        model_id="mit-progress-test",
+        filename="mit_progress_test.onnx",
+        sha256=_sha256_bytes(dl_payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(dl_ref, download_url="https://example.invalid/mit_progress_test.onnx")
+
+    seen_headers: list[dict[str, str]] = []
+
+    class _FakeResponse:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._offset = 0
+            self.headers = {"Content-Length": str(len(data))}
+
+        def read(self, n: int = -1) -> bytes:
+            if self._offset >= len(self._data):
+                return b""
+            step = min(n if n > 0 else len(self._data), 2048)
+            chunk = self._data[self._offset : self._offset + step]
+            self._offset += len(chunk)
+            return chunk
+
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 60.0) -> _FakeResponse:
+        del timeout
+        seen_headers.append(dict(req.header_items()))
+        return _FakeResponse(dl_payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    progress_events: list[tuple[int, int | None]] = []
+    res = mgr.download_model(
+        "mit-progress-test",
+        progress_callback=lambda done, total: progress_events.append((done, total)),
+    )
+    assert res.verified is True
+    assert seen_headers
+    assert any(
+        k.lower() == "user-agent" and "MashupStudio" in v for k, v in seen_headers[0].items()
+    )
+    assert progress_events[-1] == (len(dl_payload), len(dl_payload))
+
+    # Cooperative cancellation deletes partial file & raises ModelDownloadCancelledError
+    mgr.checkpoint_path("mit-progress-test").unlink()
+    calls = 0
+
+    def _cancel_after_one() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    with pytest.raises(ModelDownloadCancelledError):
+        mgr.download_model("mit-progress-test", cancel_check=_cancel_after_one)
+    assert not mgr.is_installed("mit-progress-test")
+    assert list(mgr.models_dir.glob("*.tmp")) == []
+
+    # Network failure wrapped cleanly in MashupStudioError
+    def _fail_urlopen(_req: object, timeout: float = 60.0) -> object:
+        del timeout
+        raise urllib.error.URLError("offline test")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fail_urlopen)
+    with pytest.raises(MashupStudioError, match="Failed to download"):
+        mgr.download_model("mit-progress-test")
+
+
+def test_install_custom_onnx_same_basename_as_builtin_does_not_collide_or_quarantine(
+    tmp_path: Path,
+) -> None:
+    """Custom ONNX files matching built-in basenames never collide or get quarantined on verify."""
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    src_dir = tmp_path / "downloads"
+    src_dir.mkdir()
+
+    inst_src = src_dir / "UVR-MDX-NET-Inst_HQ_3.onnx"
+    kara_src = src_dir / "UVR_MDXNET_KARA_2.onnx"
+    beat_src = src_dir / "beat_this_small0.onnx"
+    inst_src.write_bytes(b"real-user-inst-hq-3-onnx-bytes")
+    kara_src.write_bytes(b"real-user-kara-2-onnx-bytes")
+    beat_src.write_bytes(b"real-user-beat-this-small0-onnx-bytes")
+
+    inst_installed = mgr.install_custom_onnx(inst_src)
+    kara_installed = mgr.install_custom_onnx(kara_src)
+    beat_installed = mgr.install_custom_onnx(beat_src)
+
+    # Auto-inferred tasks from filenames
+    assert inst_installed.entry.task is ModelTask.INSTRUMENTAL_SEPARATION
+    assert kara_installed.entry.task is ModelTask.KARAOKE_LEAD_BACKING
+    assert beat_installed.entry.task is ModelTask.BEAT_TRACKING
+
+    # Stored filenames MUST NOT overwrite built-in placeholder filenames!
+    assert inst_installed.entry.filename != "UVR-MDX-NET-Inst_HQ_3.onnx"
+    assert kara_installed.entry.filename != "UVR_MDXNET_KARA_2.onnx"
+    assert beat_installed.entry.filename != "beat_this_small0.onnx"
+    assert not mgr.is_installed("uvr-mdx-net-inst-hq-3")
+    assert not mgr.is_installed("uvr-mdxnet-kara-2")
+    assert not mgr.is_installed("cpjku-beat-this-small0")
+
+    # Bulk verify with quarantine MUST pass 100% and leave every custom model intact!
+    audit = mgr.verify_all_installed(remove_corrupted=False, quarantine_corrupted=True)
+    assert set(audit.keys()) == {
+        inst_installed.model_id,
+        kara_installed.model_id,
+        beat_installed.model_id,
+    }
+    assert all(res.verified for res in audit.values())
+    assert inst_installed.path.is_file()
+    assert kara_installed.path.is_file()
+    assert beat_installed.path.is_file()

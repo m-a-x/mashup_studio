@@ -1494,3 +1494,61 @@ def test_onnx_asymmetric_output_names_never_duplicate_beat_and_downbeat(
     assert len(grid.downbeats) == 4
     assert grid.nominal_bpm == pytest.approx(124.0, abs=1.0)
     assert [i for i, b in enumerate(grid.beats) if b.is_downbeat] == [0, 4, 8, 12]
+
+
+def test_decode_audio_file_downmixes_6ch_surround_and_decodes_m4a_via_ffmpeg(
+    tmp_path: Path,
+) -> None:
+    """P1-4 & P2-6: 6ch WAV downmixes cleanly to stereo; .m4a decodes via LGPL ffmpeg fallback."""
+    import shutil
+    import subprocess
+
+    sr = 48_000
+    n_frames = sr // 2
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    fl = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    fr = (0.4 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32)
+    center = (0.2 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+    lfe = np.zeros(n_frames, dtype=np.float32)
+    sl = (0.1 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32)
+    sr_ch = (0.1 * np.sin(2.0 * np.pi * 350.0 * t)).astype(np.float32)
+    six_ch = np.column_stack([fl, fr, center, lfe, sl, sr_ch])
+
+    wav_6ch = tmp_path / "surround_5_1.wav"
+    soundfile.write(str(wav_6ch), six_ch, sr, subtype="FLOAT")
+
+    decoded_6ch = decode_audio_file(wav_6ch, target_sample_rate_hz=sr)
+    assert decoded_6ch.audio.ndim == 2
+    assert decoded_6ch.audio.shape == (n_frames, 2)
+    assert decoded_6ch.channels == 2
+    assert float(np.max(np.abs(decoded_6ch.audio))) > 0.1
+    # L and R remain distinct (not mono collapsed)
+    assert not np.allclose(decoded_6ch.audio[:, 0], decoded_6ch.audio[:, 1], atol=1e-2)
+
+    # P2-6: .m4a (ALAC/AAC) decode fallback via LGPL ffmpeg
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        src_stereo = tmp_path / "stereo_for_m4a.wav"
+        soundfile.write(str(src_stereo), np.column_stack([fl, fr]), sr, subtype="PCM_16")
+        m4a_path = tmp_path / "roundtrip_export.stem.m4a"
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(src_stereo),
+                "-c:a",
+                "alac",
+                str(m4a_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"ffmpeg ALAC encode failed: {proc.stderr}"
+        decoded_m4a = decode_audio_file(m4a_path, target_sample_rate_hz=sr)
+        assert decoded_m4a.audio.shape == (n_frames, 2)
+        assert decoded_m4a.sample_rate_hz == sr
+        assert float(np.max(np.abs(decoded_m4a.audio))) > 0.3

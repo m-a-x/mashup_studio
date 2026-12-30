@@ -53,6 +53,8 @@ _MIN_SAMPLE_RATE_HZ: Final[int] = 8_000
 _MIN_LINEAR_GAIN: Final[float] = 1e-12
 _LIMITER_REFINEMENT_PASSES: Final[int] = 4
 _LIMITER_SAFETY_MARGIN: Final[float] = 1e-4
+_TRUE_PEAK_CHUNK_FRAMES: Final[int] = 65_536
+_TRUE_PEAK_OVERLAP_FRAMES: Final[int] = 64
 
 
 # ---------------------------------------------------------------------------
@@ -135,25 +137,75 @@ def _db_to_linear(db_value: float) -> float:
 # ---------------------------------------------------------------------------
 
 
+def _bs1770_k_weighting_biquads(
+    sample_rate_hz: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Compute public ITU-R BS.1770-4 K-weighting biquad coefficients for ``sample_rate_hz``.
+
+    Stage 1 is the acoustic head-effect high-shelf pre-filter (+4 dB at ~1.68 kHz);
+    Stage 2 is the RLB 2nd-order high-pass filter (~38.14 Hz). Uses the exact
+    bilinear-transform closed forms from ITU-R BS.1770-4 / De Man (2018).
+    """
+    fs = float(sample_rate_hz)
+
+    # Stage 1: high-shelf pre-filter
+    db = 3.999843853973347
+    f0_shelf = 1681.974450955533
+    q_shelf = 0.7071752369554196
+    k_s = math.tan(math.pi * f0_shelf / fs)
+    vh = 10.0 ** (db / 20.0)
+    vb = vh**0.4996667741545416
+    a0_s = 1.0 + k_s / q_shelf + k_s * k_s
+    b_shelf = np.array(
+        [
+            (vh + vb * k_s / q_shelf + k_s * k_s) / a0_s,
+            2.0 * (k_s * k_s - vh) / a0_s,
+            (vh - vb * k_s / q_shelf + k_s * k_s) / a0_s,
+        ],
+        dtype=np.float64,
+    )
+    a_shelf = np.array(
+        [
+            1.0,
+            2.0 * (k_s * k_s - 1.0) / a0_s,
+            (1.0 - k_s / q_shelf + k_s * k_s) / a0_s,
+        ],
+        dtype=np.float64,
+    )
+
+    # Stage 2: RLB high-pass filter
+    f0_hp = 38.13547087602444
+    q_hp = 0.5003270373238773
+    k_hp = math.tan(math.pi * f0_hp / fs)
+    a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp
+    b_hp = np.array([1.0 / a0_hp, -2.0 / a0_hp, 1.0 / a0_hp], dtype=np.float64)
+    a_hp = np.array(
+        [
+            1.0,
+            2.0 * (k_hp * k_hp - 1.0) / a0_hp,
+            (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp,
+        ],
+        dtype=np.float64,
+    )
+    return b_shelf, a_shelf, b_hp, a_hp
+
+
 def _apply_k_weighting(
     data_2d: NDArray[np.float64],
     sample_rate_hz: int,
 ) -> NDArray[np.float64]:
-    """Apply ITU-R BS.1770-4 K-weighting via pyloudnorm's filter stages."""
-    meter = pyloudnorm.Meter(sample_rate_hz)
-    filtered = data_2d.copy()
-    num_channels = filtered.shape[1]
-    for filter_stage in meter._filters.values():
-        for ch in range(num_channels):
-            filtered[:, ch] = filter_stage.apply_filter(filtered[:, ch])
-    return filtered
+    """Apply ITU-R BS.1770-4 K-weighting via public SciPy biquads."""
+    b_shelf, a_shelf, b_hp, a_hp = _bs1770_k_weighting_biquads(sample_rate_hz)
+    stage1 = signal.lfilter(b_shelf, a_shelf, data_2d, axis=0)
+    stage2 = signal.lfilter(b_hp, a_hp, stage1, axis=0)
+    return np.asarray(stage2, dtype=np.float64)
 
 
 def _oversample_true_peak_envelope(
     data_2d: NDArray[np.float64],
     oversample_factor: int,
 ) -> NDArray[np.float64]:
-    """Compute per-frame stereo-linked oversampled true-peak linear envelope."""
+    """Compute per-frame stereo-linked oversampled true-peak envelope via overlap-save."""
     n_frames = data_2d.shape[0]
     if n_frames == 0:
         return np.empty((0,), dtype=np.float64)
@@ -161,18 +213,34 @@ def _oversample_true_peak_envelope(
     if oversample_factor == 1:
         return np.asarray(sample_env, dtype=np.float64)
 
-    oversampled = np.asarray(
-        signal.resample_poly(data_2d, up=oversample_factor, down=1, axis=0),
-        dtype=np.float64,
-    )
-    linked_os = np.max(np.abs(oversampled), axis=1)
-    os_frames = n_frames * oversample_factor
-    if linked_os.shape[0] >= os_frames:
-        tp_env = np.max(linked_os[:os_frames].reshape(n_frames, oversample_factor), axis=1)
-    else:
-        padded = np.zeros(os_frames, dtype=np.float64)
-        padded[: linked_os.shape[0]] = linked_os
-        tp_env = np.max(padded.reshape(n_frames, oversample_factor), axis=1)
+    tp_env = np.empty((n_frames,), dtype=np.float64)
+    chunk_frames = _TRUE_PEAK_CHUNK_FRAMES
+    pad_frames = _TRUE_PEAK_OVERLAP_FRAMES
+
+    for start in range(0, n_frames, chunk_frames):
+        end = min(n_frames, start + chunk_frames)
+        chunk_len = end - start
+        in_lo = max(0, start - pad_frames)
+        in_hi = min(n_frames, end + pad_frames)
+        left_pad = start - in_lo
+
+        oversampled = np.asarray(
+            signal.resample_poly(data_2d[in_lo:in_hi], up=oversample_factor, down=1, axis=0),
+            dtype=np.float64,
+        )
+        os_start = left_pad * oversample_factor
+        os_need = chunk_len * oversample_factor
+        os_end = os_start + os_need
+        valid_os = oversampled[os_start:os_end]
+        linked_os = np.max(np.abs(valid_os), axis=1)
+        if linked_os.shape[0] >= os_need:
+            chunk_tp = np.max(linked_os[:os_need].reshape(chunk_len, oversample_factor), axis=1)
+        else:
+            padded = np.zeros(os_need, dtype=np.float64)
+            padded[: linked_os.shape[0]] = linked_os
+            chunk_tp = np.max(padded.reshape(chunk_len, oversample_factor), axis=1)
+        tp_env[start:end] = chunk_tp
+
     return np.asarray(np.maximum(sample_env, tp_env), dtype=np.float64)
 
 
@@ -180,17 +248,36 @@ def _measure_true_peak_linear(
     data_2d: NDArray[np.float64],
     oversample_factor: int,
 ) -> float:
-    if data_2d.shape[0] == 0:
+    """Measure scalar oversampled true-peak amplitude with bounded O(chunk) memory."""
+    n_frames = data_2d.shape[0]
+    if n_frames == 0:
         return 0.0
     sample_peak = float(np.max(np.abs(data_2d)))
     if sample_peak <= 0.0 or oversample_factor == 1:
         return sample_peak
-    oversampled = np.asarray(
-        signal.resample_poly(data_2d, up=oversample_factor, down=1, axis=0),
-        dtype=np.float64,
-    )
-    os_peak = float(np.max(np.abs(oversampled)))
-    return max(sample_peak, os_peak)
+
+    max_peak = sample_peak
+    chunk_frames = _TRUE_PEAK_CHUNK_FRAMES
+    pad_frames = _TRUE_PEAK_OVERLAP_FRAMES
+    for start in range(0, n_frames, chunk_frames):
+        end = min(n_frames, start + chunk_frames)
+        chunk_len = end - start
+        in_lo = max(0, start - pad_frames)
+        in_hi = min(n_frames, end + pad_frames)
+        left_pad = start - in_lo
+
+        oversampled = np.asarray(
+            signal.resample_poly(data_2d[in_lo:in_hi], up=oversample_factor, down=1, axis=0),
+            dtype=np.float64,
+        )
+        os_start = left_pad * oversample_factor
+        os_end = os_start + chunk_len * oversample_factor
+        valid_os = oversampled[os_start:os_end]
+        if valid_os.size > 0:
+            chunk_peak = float(np.max(np.abs(valid_os)))
+            if chunk_peak > max_peak:
+                max_peak = chunk_peak
+    return max_peak
 
 
 # ---------------------------------------------------------------------------

@@ -712,6 +712,273 @@ def _dsp_dereverb_stage(
     return dry_2d, reverb_residual
 
 
+def _resolve_static_stft_spec(
+    input_shape: tuple[object, ...],
+    *,
+    n_fft: int,
+    hop_length: int,
+) -> tuple[int, int, int | None, int | None]:
+    """Derive effective ``(n_fft, hop_length, dim_f, dim_t)`` for a 4D ONNX STFT model."""
+    raw_f = input_shape[2]
+    raw_t = input_shape[3]
+    dim_f = (
+        int(raw_f) if isinstance(raw_f, int) and not isinstance(raw_f, bool) and raw_f > 0 else None
+    )
+    dim_t = (
+        int(raw_t) if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0 else None
+    )
+    eff_n_fft = n_fft
+    eff_hop = hop_length
+    if dim_f is not None:
+        full_cfg_bins = (n_fft // 2) + 1
+        if dim_f > full_cfg_bins:
+            if dim_f == 2048:
+                eff_n_fft = 6144
+                eff_hop = 1024 if hop_length == DEFAULT_STFT_HOP_LENGTH else hop_length
+            elif dim_f == 3072:
+                eff_n_fft = 7680
+                eff_hop = 1024 if hop_length == DEFAULT_STFT_HOP_LENGTH else hop_length
+            else:
+                eff_n_fft = max(n_fft, 2 * dim_f)
+                if eff_n_fft % 2 != 0:
+                    eff_n_fft += 1
+                eff_hop = (
+                    1024
+                    if (dim_f >= 2048 and hop_length == DEFAULT_STFT_HOP_LENGTH)
+                    else hop_length
+                )
+        eff_hop = min(eff_hop, eff_n_fft // 2)
+    return (eff_n_fft, eff_hop, dim_f, dim_t)
+
+
+def _centered_hann_stft_2d(
+    audio_2d: NDArray[np.float64],
+    *,
+    n_fft: int,
+    hop_length: int,
+) -> NDArray[np.complex128]:
+    """Centered periodic-Hann STFT matching MDX-Net ``(C, n_fft//2+1, 1 + N//hop)`` layout."""
+    num_frames, num_channels = audio_2d.shape
+    pad = n_fft // 2
+    if num_frames > pad:
+        padded = np.pad(audio_2d, ((pad, pad), (0, 0)), mode="reflect")
+    else:
+        padded = np.pad(audio_2d, ((pad, pad), (0, 0)), mode="constant")
+    n_stft_frames = 1 + ((int(padded.shape[0]) - n_fft) // hop_length)
+    window = np.hanning(n_fft + 1)[:-1]
+    n_freqs = (n_fft // 2) + 1
+    out = np.empty((num_channels, n_freqs, n_stft_frames), dtype=np.complex128)
+    for ch in range(num_channels):
+        chan = np.ascontiguousarray(padded[:, ch], dtype=np.float64)
+        stride0 = chan.strides[0]
+        frames = np.lib.stride_tricks.as_strided(
+            chan,
+            shape=(n_stft_frames, n_fft),
+            strides=(hop_length * stride0, stride0),
+            writeable=False,
+        )
+        out[ch] = np.fft.rfft(frames * window[np.newaxis, :], n=n_fft, axis=-1).T
+    return out
+
+
+def _centered_hann_istft_2d(
+    spec: NDArray[np.complex128],
+    *,
+    target_frames: int,
+    n_fft: int,
+    hop_length: int,
+) -> NDArray[np.float64]:
+    """Inverse centered periodic-Hann STFT returning ``(target_frames, channels)``."""
+    num_channels, _, n_stft_frames = spec.shape
+    window = np.hanning(n_fft + 1)[:-1]
+    window_sq = window * window
+    out_len = n_fft + (n_stft_frames - 1) * hop_length
+    norm = np.zeros(out_len, dtype=np.float64)
+    for idx in range(n_stft_frames):
+        pos = idx * hop_length
+        norm[pos : pos + n_fft] += window_sq
+    valid = norm > 1e-12
+    pad = n_fft // 2
+    reconstructed = np.zeros((target_frames, num_channels), dtype=np.float64)
+    for ch in range(num_channels):
+        time_frames = np.fft.irfft(spec[ch].T, n=n_fft, axis=-1) * window[np.newaxis, :]
+        acc = np.zeros(out_len, dtype=np.float64)
+        for idx in range(n_stft_frames):
+            pos = idx * hop_length
+            acc[pos : pos + n_fft] += time_frames[idx]
+        acc[valid] /= norm[valid]
+        end = pad + target_frames
+        if end <= out_len:
+            reconstructed[:, ch] = acc[pad:end]
+        else:
+            avail = max(0, out_len - pad)
+            if avail > 0:
+                reconstructed[:avail, ch] = acc[pad : pad + avail]
+    return reconstructed
+
+
+def _pad_or_trim_stage_spec(
+    out_spec: NDArray[np.complex128],
+    *,
+    full_freq_bins: int,
+    orig_time_frames: int,
+) -> NDArray[np.complex128]:
+    """Restore upper frequency bins (zero-padding) and original time-frame count."""
+    spec = out_spec
+    if spec.shape[1] < full_freq_bins:
+        padded_f = np.zeros((spec.shape[0], full_freq_bins, spec.shape[2]), dtype=np.complex128)
+        padded_f[:, : spec.shape[1], :] = spec
+        spec = padded_f
+    elif spec.shape[1] > full_freq_bins:
+        spec = spec[:, :full_freq_bins, :]
+
+    if spec.shape[2] > orig_time_frames:
+        spec = spec[:, :, :orig_time_frames]
+    elif spec.shape[2] < orig_time_frames:
+        padded_t = np.zeros((spec.shape[0], full_freq_bins, orig_time_frames), dtype=np.complex128)
+        padded_t[:, :, : spec.shape[2]] = spec
+        spec = padded_t
+    return spec
+
+
+def _run_static_onnx_stft_post_stage(
+    handle: OnnxSessionHandle,
+    work_2d: NDArray[np.float64],
+    *,
+    stage_name: str,
+    input_name: str,
+    is_complex_stacked: bool,
+    n_fft: int,
+    hop_length: int,
+    dim_f: int | None,
+    dim_t: int | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Run static-shape 4D MDX-Net ONNX post-stage with Hann overlap-add chunking."""
+    session = handle.session
+    num_frames, num_channels = work_2d.shape
+    seg_frames = (
+        max(1, (dim_t - 1) * hop_length)
+        if (dim_t is not None and dim_t > 1)
+        else (max(1, hop_length // 2) if dim_t == 1 else num_frames)
+    )
+    hop_seg = max(1, seg_frames // 2)
+    if num_frames <= seg_frames:
+        starts = [0]
+    else:
+        starts = list(range(0, num_frames - seg_frames + 1, hop_seg))
+        if starts[-1] + seg_frames < num_frames:
+            starts.append(num_frames - seg_frames)
+
+    idx_arr = np.arange(seg_frames, dtype=np.float64)
+    win_1d = 0.5 * (1.0 - np.cos(2.0 * math.pi * (idx_arr + 0.5) / float(seg_frames)))
+    win_2d = win_1d[:, np.newaxis]
+
+    target_acc = np.zeros((num_frames, num_channels), dtype=np.float64)
+    resid_acc: NDArray[np.float64] | None = None
+    weight_acc = np.zeros(num_frames, dtype=np.float64)
+
+    for start in starts:
+        valid_len = min(seg_frames, num_frames - start)
+        if valid_len == seg_frames:
+            seg = work_2d[start : start + seg_frames]
+        else:
+            seg = np.zeros((seg_frames, num_channels), dtype=np.float64)
+            seg[:valid_len] = work_2d[start : start + valid_len]
+
+        spec = _centered_hann_stft_2d(seg, n_fft=n_fft, hop_length=hop_length)
+        full_freq_bins = int(spec.shape[1])
+        orig_time_frames = int(spec.shape[2])
+
+        spec_in = spec
+        if dim_f is not None:
+            if full_freq_bins >= dim_f:
+                spec_in = spec_in[:, :dim_f, :]
+            else:
+                padded_f = np.zeros((num_channels, dim_f, spec_in.shape[2]), dtype=np.complex128)
+                padded_f[:, :full_freq_bins, :] = spec_in
+                spec_in = padded_f
+        if dim_t is not None and spec_in.shape[2] != dim_t:
+            if spec_in.shape[2] > dim_t:
+                spec_in = spec_in[:, :, :dim_t]
+            else:
+                padded_t = np.zeros((num_channels, spec_in.shape[1], dim_t), dtype=np.complex128)
+                padded_t[:, :, : spec_in.shape[2]] = spec_in
+                spec_in = padded_t
+
+        if is_complex_stacked:
+            parts: list[NDArray[np.float32]] = []
+            for ch in range(num_channels):
+                parts.append(np.real(spec_in[ch]).astype(np.float32))
+                parts.append(np.imag(spec_in[ch]).astype(np.float32))
+            feed = np.ascontiguousarray(
+                np.stack(parts, axis=0)[np.newaxis, :, :, :], dtype=np.float32
+            )
+        else:
+            feed = np.ascontiguousarray(
+                np.abs(spec_in).astype(np.float32)[np.newaxis, :, :, :], dtype=np.float32
+            )
+
+        try:
+            raw_outputs = session.run(None, {input_name: feed})
+        except Exception as err:
+            raise AudioProcessingError(
+                f"ONNX {stage_name} spectrogram inference failed: {err}"
+            ) from err
+        if not raw_outputs:
+            raise AudioProcessingError(f"ONNX {stage_name} model returned zero outputs.")
+
+        target_tensor = np.asarray(raw_outputs[0], dtype=np.float64)
+        if target_tensor.ndim != 4 or target_tensor.shape[0] != 1:
+            raise AudioProcessingError(
+                f"ONNX {stage_name} output must have shape (1, C, F, T), got {target_tensor.shape}."
+            )
+        target_spec = _reconstruct_stage_spec_from_tensor(
+            target_tensor[0],
+            source_spec=spec_in,
+            is_complex_stacked=is_complex_stacked,
+            stage_name=stage_name,
+        )
+        target_spec = _pad_or_trim_stage_spec(
+            target_spec, full_freq_bins=full_freq_bins, orig_time_frames=orig_time_frames
+        )
+        target_seg = _centered_hann_istft_2d(
+            target_spec, target_frames=seg_frames, n_fft=n_fft, hop_length=hop_length
+        )
+
+        w1 = win_1d[:valid_len]
+        w2 = win_2d[:valid_len]
+        weight_acc[start : start + valid_len] += w1
+        target_acc[start : start + valid_len] += target_seg[:valid_len] * w2
+
+        if len(raw_outputs) >= 2:
+            resid_tensor = np.asarray(raw_outputs[1], dtype=np.float64)
+            if resid_tensor.ndim != 4 or resid_tensor.shape[0] != 1:
+                raise AudioProcessingError(
+                    f"ONNX {stage_name} residual output must have shape (1, C, F, T), "
+                    f"got {resid_tensor.shape}."
+                )
+            resid_spec = _reconstruct_stage_spec_from_tensor(
+                resid_tensor[0],
+                source_spec=spec_in,
+                is_complex_stacked=is_complex_stacked,
+                stage_name=stage_name,
+            )
+            resid_spec = _pad_or_trim_stage_spec(
+                resid_spec, full_freq_bins=full_freq_bins, orig_time_frames=orig_time_frames
+            )
+            resid_seg = _centered_hann_istft_2d(
+                resid_spec, target_frames=seg_frames, n_fft=n_fft, hop_length=hop_length
+            )
+            if resid_acc is None:
+                resid_acc = np.zeros((num_frames, num_channels), dtype=np.float64)
+            resid_acc[start : start + valid_len] += resid_seg[:valid_len] * w2
+
+    inv_w = (1.0 / np.maximum(weight_acc, 1e-12))[:, np.newaxis]
+    target_2d = target_acc * inv_w
+    residual_2d = (resid_acc * inv_w) if resid_acc is not None else None
+    return target_2d, residual_2d
+
+
 def _run_onnx_post_stage(
     handle: OnnxSessionHandle,
     audio_2d: NDArray[np.float64],
@@ -731,14 +998,54 @@ def _run_onnx_post_stage(
     num_frames, num_channels = audio_2d.shape
 
     if len(input_shape) == 4:
-        # Spectrogram model: run pure-NumPy STFT outside ONNX Runtime.
-        spec = _stft_2d(audio_2d, n_fft=n_fft, hop_length=hop_length)  # (C, F, T)
         expected_ch = input_shape[1]
-        is_complex_stacked = isinstance(expected_ch, int) and expected_ch == (2 * num_channels)
+        promoted_mono = (
+            num_channels == 1
+            and isinstance(expected_ch, int)
+            and not isinstance(expected_ch, bool)
+            and expected_ch in (2, 4)
+        )
+        work_2d = np.repeat(audio_2d, 2, axis=1) if promoted_mono else audio_2d
+        work_channels = int(work_2d.shape[1])
+        is_complex_stacked = (
+            isinstance(expected_ch, int)
+            and not isinstance(expected_ch, bool)
+            and expected_ch == (2 * work_channels)
+        )
+        eff_n_fft, eff_hop, dim_f, dim_t = _resolve_static_stft_spec(
+            input_shape, n_fft=n_fft, hop_length=hop_length
+        )
+
+        if dim_f is not None or dim_t is not None:
+            target_work, resid_work = _run_static_onnx_stft_post_stage(
+                handle,
+                work_2d,
+                stage_name=stage_name,
+                input_name=input_meta.name,
+                is_complex_stacked=is_complex_stacked,
+                n_fft=eff_n_fft,
+                hop_length=eff_hop,
+                dim_f=dim_f,
+                dim_t=dim_t,
+            )
+            if promoted_mono:
+                target_2d = np.mean(target_work, axis=1, keepdims=True)
+                residual_2d = (
+                    np.mean(resid_work, axis=1, keepdims=True)
+                    if resid_work is not None
+                    else (audio_2d - target_2d)
+                )
+            else:
+                target_2d = target_work
+                residual_2d = resid_work if resid_work is not None else (audio_2d - target_2d)
+            return target_2d, residual_2d
+
+        # Dynamic spectrogram model: run pure-NumPy STFT outside ONNX Runtime.
+        spec = _stft_2d(work_2d, n_fft=eff_n_fft, hop_length=eff_hop)  # (C, F, T)
 
         if is_complex_stacked:
             parts: list[NDArray[np.float32]] = []
-            for ch in range(num_channels):
+            for ch in range(work_channels):
                 parts.append(np.real(spec[ch]).astype(np.float32))
                 parts.append(np.imag(spec[ch]).astype(np.float32))
             stacked = np.stack(parts, axis=0)[np.newaxis, :, :, :]
@@ -769,8 +1076,8 @@ def _run_onnx_post_stage(
             is_complex_stacked=is_complex_stacked,
             stage_name=stage_name,
         )
-        target_2d = _istft_2d(
-            target_spec, target_frames=num_frames, n_fft=n_fft, hop_length=hop_length
+        target_work = _istft_2d(
+            target_spec, target_frames=num_frames, n_fft=eff_n_fft, hop_length=eff_hop
         )
 
         if len(raw_outputs) >= 2:
@@ -786,12 +1093,17 @@ def _run_onnx_post_stage(
                 is_complex_stacked=is_complex_stacked,
                 stage_name=stage_name,
             )
-            residual_2d = _istft_2d(
-                resid_spec, target_frames=num_frames, n_fft=n_fft, hop_length=hop_length
+            resid_work = _istft_2d(
+                resid_spec, target_frames=num_frames, n_fft=eff_n_fft, hop_length=eff_hop
             )
         else:
-            residual_2d = audio_2d - target_2d
-        return target_2d, residual_2d
+            resid_work = work_2d - target_work
+
+        if promoted_mono:
+            target_2d = np.mean(target_work, axis=1, keepdims=True)
+            residual_2d = np.mean(resid_work, axis=1, keepdims=True)
+            return target_2d, residual_2d
+        return target_work, resid_work
 
     if len(input_shape) == 3:
         # Waveform model: (1, C, T) or (1, T, C)

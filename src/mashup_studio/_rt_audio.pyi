@@ -109,7 +109,7 @@ class RealtimeMixerEngine:
         sample_rate_hz: int = 48000,
         ring_buffer_frames: int = 4096,
         smoothing_ms: float = 7.5,
-        max_lanes: int = 16,
+        max_lanes: int = 32,
     ) -> None: ...
     def configure_lane(
         self,

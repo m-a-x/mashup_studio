@@ -445,3 +445,32 @@ def test_hot_unclipped_float32_audio_measure_match_and_master(
     assert measure_true_peak_dbtp(mastered, sr, oversample_factor=4) <= (
         DEFAULT_TRUE_PEAK_CEILING_DBTP + 1e-5
     )
+
+
+def test_chunked_overlap_save_true_peak_matches_full_resample_poly_across_boundary() -> None:
+    """P2-3: Chunked 4x oversampling matches full-buffer resample_poly < 0.01 dB across 65536."""
+    from scipy.signal import resample_poly
+
+    sr = 48_000
+    # Span > 2 chunks (150_000 frames) with an inter-sample true peak right at 65_536 boundary
+    n_frames = 150_000
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    base = 0.25 * np.sin(2.0 * np.pi * 1_000.0 * t)
+    # Place an fs/4 (+0.9, +0.9, -0.9, -0.9) inter-sample overshoot burst right across 65_536
+    burst = np.array([0.9, 0.9, -0.9, -0.9] * 8, dtype=np.float64)
+    base[65_520 : 65_520 + burst.size] = burst
+    stereo = np.ascontiguousarray(np.column_stack([base, -base]), dtype=np.float32)
+
+    chunked_tp_db = measure_true_peak_dbtp(stereo, sr, oversample_factor=4)
+
+    full_up = resample_poly(stereo.astype(np.float64), up=4, down=1, axis=0)
+    full_tp_lin = float(np.max(np.abs(full_up)))
+    full_tp_db = 20.0 * math.log10(full_tp_lin)
+
+    assert chunked_tp_db == pytest.approx(full_tp_db, abs=0.01)
+
+    # Also verify mastering uses public SciPy BS.1770-4 K-weighting (no private meter._filters)
+    assert not hasattr(PyloudnormMasterer, "_filters")
+    mastered, report = master_two_pass(stereo, sr, config=MasteringConfig())
+    assert report.output_measurement.true_peak_dbtp <= DEFAULT_TRUE_PEAK_CEILING_DBTP + 1e-4
+    assert np.all(np.isfinite(mastered))

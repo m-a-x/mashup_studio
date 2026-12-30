@@ -8,9 +8,8 @@
 ; 2. Model weights (.onnx/.ckpt/.pth) are NOT bundled in this installer; Mashup Studio
 ;    downloads SHA-256 verified weights into platformdirs user_data_dir on first launch.
 ; 3. Portable drive relocation: Mashup Studio uses `platformdirs` and automatically
-;    honors `WIN_PD_OVERRIDE_*` environment variables (for example
-;    `WIN_PD_OVERRIDE_DATA_DIR`, `WIN_PD_OVERRIDE_CACHE_DIR`, and
-;    `WIN_PD_OVERRIDE_CONFIG_DIR`) when Windows DJs relocate multi-gigabyte model
+;    honors `WIN_PD_OVERRIDE_*` environment variables (`WIN_PD_OVERRIDE_LOCAL_APPDATA`
+;    and `WIN_PD_OVERRIDE_APPDATA`) when Windows DJs relocate multi-gigabyte model
 ;    checkpoints and separated 32-bit float stem caches onto secondary drives.
 ;
 ; Code signing:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import math
 import sqlite3
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -1132,3 +1133,114 @@ def test_storage_transaction_recovers_after_begin_immediate_lock_contention(
             blocker.close()
 
         assert store.get_track(track.audio_sha256) == track
+
+
+def test_storage_v1_to_v2_migration_source_path_lufs_and_strict_camelot_filter(
+    tmp_path: Path,
+) -> None:
+    # Build a synthetic v1 schema SQLite database (no source_path column)
+    db_file = tmp_path / "v1_library.sqlite3"
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_utc TEXT NOT NULL,
+                description TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations (version, applied_at_utc, description)
+            VALUES (1, '2026-01-01T00:00:00+00:00', 'initial v1');
+            CREATE TABLE track_analyses (
+                audio_sha256 TEXT PRIMARY KEY,
+                track_id TEXT NOT NULL,
+                original_filename TEXT NOT NULL,
+                duration_frames INTEGER NOT NULL,
+                sample_rate_hz INTEGER NOT NULL,
+                channels INTEGER NOT NULL,
+                integrated_lufs REAL NOT NULL,
+                loudness_range_lu REAL NOT NULL,
+                nominal_bpm REAL,
+                camelot_number INTEGER,
+                camelot_ring TEXT,
+                camelot_code TEXT,
+                tuning_frequency_hz REAL,
+                tuning_offset_cents REAL,
+                key_confidence REAL,
+                beat_grid_json TEXT,
+                phrases_json TEXT NOT NULL,
+                key_analysis_json TEXT,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+            """
+        )
+        legacy_sha = "1" * 64
+        conn.execute(
+            """
+            INSERT INTO track_analyses (
+                audio_sha256, track_id, original_filename, duration_frames,
+                sample_rate_hz, channels, integrated_lufs, loudness_range_lu,
+                phrases_json, created_at_utc, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                legacy_sha,
+                "legacy-1",
+                "legacy.wav",
+                48_000,
+                48_000,
+                2,
+                -14.0,
+                5.0,
+                "[]",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with TrackAnalysisStore(db_path=db_file) as store:
+        assert store.schema_version == STORAGE_SCHEMA_VERSION
+        legacy = store.get_track("1" * 64)
+        assert legacy is not None
+        assert legacy.original_filename == "legacy.wav"
+        assert legacy.source_path is None
+
+        # P0-3 & P2-4: source_path + -inf & positive LUFS round-trip cleanly
+        t_silent = replace(
+            _make_sample_track(tag="silent", bpm=128.0, camelot_code="8A"),
+            integrated_lufs=-math.inf,
+            source_path="/audio/silent_8A.wav",
+        )
+        t_loud = replace(
+            _make_sample_track(tag="loud", bpm=128.0, camelot_code="7A"),
+            integrated_lufs=2.5,
+            source_path="/audio/loud_7A.wav",
+        )
+        t_8b = _make_sample_track(tag="rel", bpm=128.0, camelot_code="8B")
+        t_9a = _make_sample_track(tag="plus1", bpm=128.0, camelot_code="9A")
+        t_7b = _make_sample_track(tag="diag-minus", bpm=128.0, camelot_code="7B")
+        t_9b = _make_sample_track(tag="diag-plus", bpm=128.0, camelot_code="9B")
+        for trk in (t_silent, t_loud, t_8b, t_9a, t_7b, t_9b):
+            store.upsert_track(trk)
+
+        reloaded_silent = store.get_track(t_silent.audio_sha256)
+        assert reloaded_silent is not None
+        assert reloaded_silent.source_path == "/audio/silent_8A.wav"
+        assert math.isinf(reloaded_silent.integrated_lufs)
+        assert reloaded_silent.integrated_lufs < 0.0
+
+        reloaded_loud = store.get_track(t_loud.audio_sha256)
+        assert reloaded_loud is not None
+        assert reloaded_loud.source_path == "/audio/loud_7A.wav"
+        assert reloaded_loud.integrated_lufs == pytest.approx(2.5)
+
+        # P1-13: SQLite compatible_with strictly matches CamelotKey.is_harmonically_compatible()
+        matches = store.find_tracks(compatible_with="8A")
+        matched_codes = {r.key_analysis.camelot.code for r in matches if r.key_analysis is not None}
+        assert matched_codes == {"7A", "8A", "8B", "9A"}
+        assert "7B" not in matched_codes
+        assert "9B" not in matched_codes

@@ -860,6 +860,8 @@ struct alignas(kCacheLineSize) LaneSlot {
     std::int64_t pending_lead_in_frames{0};
     std::int64_t pending_skip_frames{0};
     bool dsp_initialized{false};
+    bool consumer_active{false};
+    bool consumer_is_vocal_sidechain{false};
 
     VocalHighPass4 hpf;
     Isolator3BandLR4 isolator;
@@ -1012,7 +1014,7 @@ public:
         int sample_rate_hz = 48000,
         std::uint64_t ring_buffer_frames = 4096,
         double smoothing_ms = 7.5,
-        int max_lanes = 16
+        int max_lanes = 32
     )
         : sample_rate_hz_(sample_rate_hz),
           ring_buffer_frames_(ring_buffer_frames),
@@ -1620,7 +1622,12 @@ public:
                     }
                     if (realtime_pacing) {
                         next_wakeup += period;
-                        std::this_thread::sleep_until(next_wakeup);
+                        const auto now = std::chrono::steady_clock::now();
+                        if (next_wakeup < now) {
+                            next_wakeup = now;
+                        } else {
+                            std::this_thread::sleep_until(next_wakeup);
+                        }
                     } else {
                         std::this_thread::yield();
                     }
@@ -1912,7 +1919,8 @@ private:
         const RingSourceView* src,
         std::uint32_t frames,
         bool consume_audio,
-        bool is_new_lane
+        bool is_new_lane,
+        bool suppress_underrun = false
     ) noexcept {
         bool stale_for_current_seek = false;
 
@@ -2007,6 +2015,7 @@ private:
         // Drain any remaining skip debt before reading so ring cursor stays sample-exact with
         // audio_playhead_ even if delta originally exceeded the prefilled frame count.
         bool skip_underrun = false;
+        std::uint32_t primary_offset = 0;
         if (slot.pending_skip_frames > 0) {
             const std::size_t skipped = primary.skip_frames(
                 static_cast<std::size_t>(slot.pending_skip_frames)
@@ -2015,20 +2024,21 @@ private:
             if (slot.pending_skip_frames > 0) {
                 // Ring is empty and still behind audio_playhead_; output silence for primary
                 // and carry forward the slice duration so the next push aligns sample-exactly.
-                slot.pending_skip_frames += static_cast<std::int64_t>(frames);
+                if (!suppress_underrun) {
+                    slot.pending_skip_frames += static_cast<std::int64_t>(frames);
+                    underrun_count_.fetch_add(1, std::memory_order_relaxed);
+                }
                 std::memset(
                     scratch_lane_in_.data(),
                     0,
                     static_cast<std::size_t>(frames) * kStereoChannels * sizeof(float)
                 );
-                underrun_count_.fetch_add(1, std::memory_order_relaxed);
                 skip_underrun = true;
             }
         }
 
         if (!skip_underrun) {
             // Read primary ring (respecting any lead-in frames before start_timeline_frame).
-            std::uint32_t primary_offset = 0;
             if (slot.pending_lead_in_frames > 0) {
                 const std::uint32_t zeros = static_cast<std::uint32_t>(
                     std::min<std::int64_t>(
@@ -2058,42 +2068,66 @@ private:
                         0,
                         (static_cast<std::size_t>(need) - got) * kStereoChannels * sizeof(float)
                     );
-                    underrun_count_.fetch_add(1, std::memory_order_relaxed);
+                    if (!suppress_underrun) {
+                        slot.pending_skip_frames += static_cast<std::int64_t>(need - got);
+                        underrun_count_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         }
 
         // If an atomic ring-buffer swap crossfade (5-10 ms) is active, blend old ring -> new ring.
+        // Delay swap_crossfade_remaining countdown until pending_lead_in_frames == 0 so swaps
+        // whose start_timeline_frame is in the future keep playing old_ring smoothly during
+        // lead-in and crossfade cleanly at the exact start_timeline_frame boundary.
         if (slot.swap_crossfade_remaining > 0 && slot.consumer_fadeout_ring >= 0) {
+            const std::uint32_t lead_in_frames = skip_underrun ? 0u : primary_offset;
+            const std::uint32_t active_after_lead = frames - lead_in_frames;
             const std::uint32_t xf_count = std::min<std::uint32_t>(
-                frames, static_cast<std::uint32_t>(slot.swap_crossfade_remaining)
+                active_after_lead, static_cast<std::uint32_t>(slot.swap_crossfade_remaining)
             );
-            SpscRingBuffer& old_ring =
-                slot.rings[static_cast<std::size_t>(slot.consumer_fadeout_ring)];
-            const std::size_t old_got = old_ring.read_frames(scratch_lane_old_.data(), xf_count);
-            if (old_got < xf_count) {
-                std::memset(
-                    scratch_lane_old_.data() + old_got * kStereoChannels,
-                    0,
-                    (static_cast<std::size_t>(xf_count) - old_got) * kStereoChannels * sizeof(float)
-                );
-            }
+            const std::uint32_t old_read_count = lead_in_frames + xf_count;
+            if (old_read_count > 0) {
+                SpscRingBuffer& old_ring =
+                    slot.rings[static_cast<std::size_t>(slot.consumer_fadeout_ring)];
+                const std::size_t old_got =
+                    old_ring.read_frames(scratch_lane_old_.data(), old_read_count);
+                if (old_got < old_read_count) {
+                    std::memset(
+                        scratch_lane_old_.data() + old_got * kStereoChannels,
+                        0,
+                        (static_cast<std::size_t>(old_read_count) - old_got)
+                            * kStereoChannels * sizeof(float)
+                    );
+                }
 
-            const double inv_total = 1.0 / static_cast<double>(std::max(1, slot.swap_crossfade_total));
-            for (std::uint32_t i = 0; i < xf_count; ++i) {
-                const int done_before = slot.swap_crossfade_total - slot.swap_crossfade_remaining;
-                const double alpha = static_cast<double>(done_before + 1) * inv_total;
-                const double old_w = 1.0 - alpha;
-                const std::size_t idx = static_cast<std::size_t>(i) * kStereoChannels;
-                scratch_lane_in_[idx] = static_cast<float>(
-                    alpha * static_cast<double>(scratch_lane_in_[idx])
-                    + old_w * static_cast<double>(scratch_lane_old_[idx])
-                );
-                scratch_lane_in_[idx + 1] = static_cast<float>(
-                    alpha * static_cast<double>(scratch_lane_in_[idx + 1])
-                    + old_w * static_cast<double>(scratch_lane_old_[idx + 1])
-                );
-                --slot.swap_crossfade_remaining;
+                if (lead_in_frames > 0) {
+                    std::memcpy(
+                        scratch_lane_in_.data(),
+                        scratch_lane_old_.data(),
+                        static_cast<std::size_t>(lead_in_frames)
+                            * kStereoChannels * sizeof(float)
+                    );
+                }
+
+                const double inv_total =
+                    1.0 / static_cast<double>(std::max(1, slot.swap_crossfade_total));
+                for (std::uint32_t j = 0; j < xf_count; ++j) {
+                    const std::uint32_t i = lead_in_frames + j;
+                    const int done_before = slot.swap_crossfade_total - slot.swap_crossfade_remaining;
+                    const double alpha = static_cast<double>(done_before + 1) * inv_total;
+                    const double old_w = 1.0 - alpha;
+                    const std::size_t idx = static_cast<std::size_t>(i) * kStereoChannels;
+                    scratch_lane_in_[idx] = static_cast<float>(
+                        alpha * static_cast<double>(scratch_lane_in_[idx])
+                        + old_w * static_cast<double>(scratch_lane_old_[idx])
+                    );
+                    scratch_lane_in_[idx + 1] = static_cast<float>(
+                        alpha * static_cast<double>(scratch_lane_in_[idx + 1])
+                        + old_w * static_cast<double>(scratch_lane_old_[idx + 1])
+                    );
+                    --slot.swap_crossfade_remaining;
+                }
             }
 
             if (slot.swap_crossfade_remaining == 0) {
@@ -2113,72 +2147,113 @@ private:
         bool playing,
         std::uint32_t frames,
         bool accumulate_vocal_sidechain,
-        bool apply_vocal_pocket_carve
+        bool apply_vocal_pocket_carve,
+        bool deactivating = false
     ) noexcept {
         const RingSourceView* src = slot.active_source.load(std::memory_order_seq_cst);
+        bool is_new_lane = false;
 
-        // Initialize or reset lane DSP state when lane_generation advances.
-        const bool is_new_lane = (!slot.dsp_initialized || lp.lane_generation != slot.consumer_lane_gen);
-        if (is_new_lane && src != nullptr && src->source_generation > 0
-            && src->seek_generation != audio_seek_generation_) {
-            // A seek raced with new-lane activation so active_source does not yet match
-            // audio_seek_generation_. Reset stale filter/crossfade state and output silence
-            // without committing consumer_lane_gen or burning the 5-10 ms fade-in ramp;
-            // the lane will cleanly initialize and fade in once its seek-aligned ring lands.
-            slot.hpf.reset_state();
-            slot.isolator.reset_state();
-            slot.pocket_carve.reset_state();
-            slot.lane_gain_smoother.snap(0.0);
-            slot.consumer_fadeout_ring = -1;
-            slot.swap_crossfade_remaining = 0;
-            slot.pending_lead_in_frames = 0;
-            slot.pending_skip_frames = 0;
-            slot.consumer_busy_mask.store(
-                (1u << slot.consumer_primary_ring), std::memory_order_release
-            );
-            return;
-        }
-
-        const double target_lane_gain =
-            (!lp.muted && (!any_solo || lp.solo)) ? lp.gain_linear : 0.0;
-        const double target_hpf_mix = lp.hpf_enabled ? 1.0 : 0.0;
-
-        if (is_new_lane) {
-            slot.hpf.reset_state();
-            slot.isolator.reset_state();
-            slot.pocket_carve.reset_state();
-            slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), lp.hpf_hz);
-            slot.isolator.update_if_changed(
-                static_cast<double>(sample_rate_hz_), lp.low_crossover_hz, lp.high_crossover_hz
-            );
-            slot.hpf_mix_smoother.snap(target_hpf_mix);
-            slot.low_gain_smoother.snap(lp.low_gain_linear);
-            slot.mid_gain_smoother.snap(lp.mid_gain_linear);
-            slot.high_gain_smoother.snap(lp.high_gain_linear);
-            slot.pocket_carve_db_smoother.snap(lp.vocal_pocket_carve_db);
-            if (!audio_has_rendered_ || !playing) {
-                slot.lane_gain_smoother.snap(target_lane_gain);
-            } else {
-                // Click-free fade-in when adding a lane mid-playback.
+        if (deactivating) {
+            if (lp.lane_generation != slot.consumer_lane_gen) {
+                // Slot was explicitly cleared/reassigned (reset_dsp=True with active=False):
+                // drop immediately so a recycled deferred slot never leaks stale audio.
+                slot.hpf.reset_state();
+                slot.isolator.reset_state();
+                slot.pocket_carve.reset_state();
                 slot.lane_gain_smoother.snap(0.0);
+                slot.consumer_active = false;
+                slot.dsp_initialized = false;
+                slot.consumer_lane_gen = lp.lane_generation;
+                slot.consumer_fadeout_ring = -1;
+                slot.swap_crossfade_remaining = 0;
+                slot.pending_lead_in_frames = 0;
+                slot.pending_skip_frames = 0;
+                slot.consumer_busy_mask.store(
+                    (1u << slot.consumer_primary_ring), std::memory_order_release
+                );
+                return;
+            }
+            slot.lane_gain_smoother.set_target(0.0);
+            if (slot.lane_gain_smoother.current <= 1e-7
+                && slot.lane_gain_smoother.remaining == 0) {
+                slot.consumer_active = false;
+                slot.dsp_initialized = false;
+                slot.consumer_fadeout_ring = -1;
+                slot.swap_crossfade_remaining = 0;
+                slot.pending_lead_in_frames = 0;
+                slot.pending_skip_frames = 0;
+                slot.consumer_busy_mask.store(
+                    (1u << slot.consumer_primary_ring), std::memory_order_release
+                );
+                return;
+            }
+        } else {
+            // Initialize or reset lane DSP state when lane_generation advances.
+            is_new_lane = (!slot.dsp_initialized || lp.lane_generation != slot.consumer_lane_gen);
+            if (is_new_lane && src != nullptr && src->source_generation > 0
+                && src->seek_generation != audio_seek_generation_) {
+                // A seek raced with new-lane activation so active_source does not yet match
+                // audio_seek_generation_. Reset stale filter/crossfade state and output silence
+                // without committing consumer_lane_gen or burning the 5-10 ms fade-in ramp;
+                // the lane will cleanly initialize and fade in once its seek-aligned ring lands.
+                slot.hpf.reset_state();
+                slot.isolator.reset_state();
+                slot.pocket_carve.reset_state();
+                slot.lane_gain_smoother.snap(0.0);
+                slot.consumer_fadeout_ring = -1;
+                slot.swap_crossfade_remaining = 0;
+                slot.pending_lead_in_frames = 0;
+                slot.pending_skip_frames = 0;
+                slot.consumer_active = false;
+                slot.consumer_busy_mask.store(
+                    (1u << slot.consumer_primary_ring), std::memory_order_release
+                );
+                return;
+            }
+
+            const double target_lane_gain =
+                (!lp.muted && (!any_solo || lp.solo)) ? lp.gain_linear : 0.0;
+            const double target_hpf_mix = lp.hpf_enabled ? 1.0 : 0.0;
+
+            if (is_new_lane) {
+                slot.hpf.reset_state();
+                slot.isolator.reset_state();
+                slot.pocket_carve.reset_state();
+                slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), lp.hpf_hz);
+                slot.isolator.update_if_changed(
+                    static_cast<double>(sample_rate_hz_), lp.low_crossover_hz, lp.high_crossover_hz
+                );
+                slot.hpf_mix_smoother.snap(target_hpf_mix);
+                slot.low_gain_smoother.snap(lp.low_gain_linear);
+                slot.mid_gain_smoother.snap(lp.mid_gain_linear);
+                slot.high_gain_smoother.snap(lp.high_gain_linear);
+                slot.pocket_carve_db_smoother.snap(lp.vocal_pocket_carve_db);
+                if (!audio_has_rendered_ || !playing) {
+                    slot.lane_gain_smoother.snap(target_lane_gain);
+                } else {
+                    // Click-free fade-in when adding a lane mid-playback.
+                    slot.lane_gain_smoother.snap(0.0);
+                    slot.lane_gain_smoother.set_target(target_lane_gain);
+                }
+                slot.consumer_lane_gen = lp.lane_generation;
+                slot.dsp_initialized = true;
+            } else {
+                slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), lp.hpf_hz);
+                slot.isolator.update_if_changed(
+                    static_cast<double>(sample_rate_hz_), lp.low_crossover_hz, lp.high_crossover_hz
+                );
+                slot.hpf_mix_smoother.set_target(target_hpf_mix);
+                slot.low_gain_smoother.set_target(lp.low_gain_linear);
+                slot.mid_gain_smoother.set_target(lp.mid_gain_linear);
+                slot.high_gain_smoother.set_target(lp.high_gain_linear);
+                slot.pocket_carve_db_smoother.set_target(lp.vocal_pocket_carve_db);
                 slot.lane_gain_smoother.set_target(target_lane_gain);
             }
-            slot.consumer_lane_gen = lp.lane_generation;
-            slot.dsp_initialized = true;
-        } else {
-            slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), lp.hpf_hz);
-            slot.isolator.update_if_changed(
-                static_cast<double>(sample_rate_hz_), lp.low_crossover_hz, lp.high_crossover_hz
-            );
-            slot.hpf_mix_smoother.set_target(target_hpf_mix);
-            slot.low_gain_smoother.set_target(lp.low_gain_linear);
-            slot.mid_gain_smoother.set_target(lp.mid_gain_linear);
-            slot.high_gain_smoother.set_target(lp.high_gain_linear);
-            slot.pocket_carve_db_smoother.set_target(lp.vocal_pocket_carve_db);
-            slot.lane_gain_smoother.set_target(target_lane_gain);
+            slot.consumer_active = true;
+            slot.consumer_is_vocal_sidechain = lp.is_vocal_sidechain;
         }
 
-        pull_lane_samples_rt(slot, src, frames, playing, is_new_lane);
+        pull_lane_samples_rt(slot, src, frames, playing, is_new_lane, deactivating);
 
         for (std::uint32_t i = 0; i < frames; ++i) {
             const std::size_t idx = static_cast<std::size_t>(i) * kStereoChannels;
@@ -2233,6 +2308,20 @@ private:
                 scratch_vocal_r_[i] += y_r;
             }
         }
+
+        if (deactivating
+            && slot.lane_gain_smoother.remaining == 0
+            && slot.lane_gain_smoother.current <= 1e-7) {
+            slot.consumer_active = false;
+            slot.dsp_initialized = false;
+            slot.consumer_fadeout_ring = -1;
+            slot.swap_crossfade_remaining = 0;
+            slot.pending_lead_in_frames = 0;
+            slot.pending_skip_frames = 0;
+            slot.consumer_busy_mask.store(
+                (1u << slot.consumer_primary_ring), std::memory_order_release
+            );
+        }
     }
 
     void render_slice_rt(float* out_interleaved, std::uint32_t frames) noexcept {
@@ -2262,6 +2351,11 @@ private:
                 slot.swap_crossfade_remaining = 0;
                 slot.pending_lead_in_frames = 0;
                 slot.pending_skip_frames = 0;
+                if (!snap->lanes[static_cast<std::size_t>(i)].active) {
+                    slot.consumer_active = false;
+                    slot.dsp_initialized = false;
+                    slot.lane_gain_smoother.snap(0.0);
+                }
                 slot.consumer_busy_mask.store(
                     (1u << slot.consumer_primary_ring), std::memory_order_release
                 );
@@ -2287,7 +2381,23 @@ private:
             playing || master_gain_smoother_.current > 0.0 || master_gain_smoother_.remaining > 0;
 
         if (!consume_audio) {
-            // Fully paused: output silence and freeze lane IIR states & playhead so resume is clean.
+            // Fully paused: output silence, drop any deactivated lane tails immediately,
+            // and freeze active lane IIR states & playhead so resume is clean.
+            for (int i = 0; i < max_lanes_; ++i) {
+                LaneSlot& slot = lanes_[i];
+                if (!snap->lanes[static_cast<std::size_t>(i)].active && slot.consumer_active) {
+                    slot.consumer_active = false;
+                    slot.dsp_initialized = false;
+                    slot.lane_gain_smoother.snap(0.0);
+                    slot.consumer_fadeout_ring = -1;
+                    slot.swap_crossfade_remaining = 0;
+                    slot.pending_lead_in_frames = 0;
+                    slot.pending_skip_frames = 0;
+                    slot.consumer_busy_mask.store(
+                        (1u << slot.consumer_primary_ring), std::memory_order_release
+                    );
+                }
+            }
             std::memset(
                 out_interleaved,
                 0,
@@ -2312,21 +2422,26 @@ private:
             }
         }
 
-        // Pass 1: Process all vocal sidechain lanes first so their post-fader energy drives
-        // the real-time vocal presence envelope for non-vocal Vocal Pocket Carve lanes.
+        // Pass 1: Process all vocal sidechain lanes first (including smooth deactivation tails)
+        // so their post-fader energy drives the real-time vocal presence envelope.
         for (int i = 0; i < max_lanes_; ++i) {
             const LaneControlParams& lp = snap->lanes[static_cast<std::size_t>(i)];
-            if (!lp.active || !lp.is_vocal_sidechain) {
+            LaneSlot& slot = lanes_[i];
+            const bool active_vocal = lp.active && lp.is_vocal_sidechain;
+            const bool deactivating_vocal =
+                !lp.active && slot.consumer_active && slot.consumer_is_vocal_sidechain;
+            if (!active_vocal && !deactivating_vocal) {
                 continue;
             }
             process_lane_dsp_rt(
-                lanes_[i],
+                slot,
                 lp,
                 any_solo,
                 consume_audio,
                 frames,
                 /*accumulate_vocal_sidechain=*/true,
-                /*apply_vocal_pocket_carve=*/false
+                /*apply_vocal_pocket_carve=*/false,
+                /*deactivating=*/deactivating_vocal
             );
         }
 
@@ -2351,20 +2466,26 @@ private:
         }
         vocal_presence_meter_.store(last_presence, std::memory_order_relaxed);
 
-        // Pass 2: Process all non-vocal lanes (applying Vocal Pocket Carve keyed to vocal presence).
+        // Pass 2: Process all non-vocal lanes (including smooth deactivation tails, applying
+        // Vocal Pocket Carve keyed to vocal presence).
         for (int i = 0; i < max_lanes_; ++i) {
             const LaneControlParams& lp = snap->lanes[static_cast<std::size_t>(i)];
-            if (!lp.active || lp.is_vocal_sidechain) {
+            LaneSlot& slot = lanes_[i];
+            const bool active_non_vocal = lp.active && !lp.is_vocal_sidechain;
+            const bool deactivating_non_vocal =
+                !lp.active && slot.consumer_active && !slot.consumer_is_vocal_sidechain;
+            if (!active_non_vocal && !deactivating_non_vocal) {
                 continue;
             }
             process_lane_dsp_rt(
-                lanes_[i],
+                slot,
                 lp,
                 any_solo,
                 consume_audio,
                 frames,
                 /*accumulate_vocal_sidechain=*/false,
-                /*apply_vocal_pocket_carve=*/true
+                /*apply_vocal_pocket_carve=*/true,
+                /*deactivating=*/deactivating_non_vocal
             );
         }
 
@@ -2398,7 +2519,7 @@ private:
     std::uint64_t ring_buffer_frames_{4096};
     double smoothing_ms_{7.5};
     int smooth_samples_{360};
-    int max_lanes_{16};
+    int max_lanes_{32};
     double vocal_attack_coeff_{0.0};
     double vocal_release_coeff_{0.0};
 
@@ -2518,7 +2639,7 @@ NB_MODULE(_rt_audio, m) {
             nb::arg("sample_rate_hz") = 48000,
             nb::arg("ring_buffer_frames") = 4096,
             nb::arg("smoothing_ms") = 7.5,
-            nb::arg("max_lanes") = 16
+            nb::arg("max_lanes") = 32
         )
         .def(
             "configure_lane",

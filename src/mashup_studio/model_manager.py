@@ -23,10 +23,13 @@ automatic cleanup or quarantine of corrupted files.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import os
 import re
 import shutil
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -35,12 +38,14 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from mashup_studio import __version__
 from mashup_studio.app import PlatformDirectoryProvider
 from mashup_studio.contracts import (
     AppDirectoryLayout,
     CacheIntegrityError,
     ContractValidationError,
     LicenseComplianceError,
+    MashupStudioError,
     ModelCheckpointRef,
     ModelLicenseTier,
     StemKind,
@@ -93,6 +98,12 @@ DEFAULT_ALLOWED_TIERS: Final[frozenset[ModelLicenseTier]] = frozenset(
 
 _SAFE_FILENAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
 _HASH_CHUNK_BYTES: Final[int] = 1_048_576
+_DOWNLOAD_CHUNK_BYTES: Final[int] = 262_144
+_CUSTOM_REGISTRY_FILENAME: Final[str] = "custom_models.json"
+
+
+class ModelDownloadCancelledError(MashupStudioError):
+    """Raised when a model checkpoint download is cancelled cooperatively."""
 
 
 class ModelTask(StrEnum):
@@ -157,6 +168,26 @@ class ModelCatalogEntry:
     @property
     def attribution(self) -> str | None:
         return self.checkpoint.attribution
+
+    @property
+    def is_onnx_runtime_ready(self) -> bool:
+        """Return True if this checkpoint is a native ``.onnx`` graph executable by ONNX Runtime."""
+        return Path(self.filename).suffix.lower() == ".onnx"
+
+    @property
+    def runtime_compatibility(self) -> str:
+        """Human-readable runtime execution status for UI display."""
+        suffix = Path(self.filename).suffix.lower()
+        if suffix == ".onnx":
+            return "ONNX Runtime Ready"
+        if suffix in {".ckpt", ".pth", ".pt", ".th"}:
+            return "Requires ONNX Conversion (.onnx)"
+        return f"External Format ({suffix or 'unknown'})"
+
+    @property
+    def has_download_url(self) -> bool:
+        """Return True if an upstream HTTPS download URL is configured."""
+        return bool(self.download_url and self.download_url.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -708,6 +739,100 @@ class ModelManager:
         if include_builtin_catalog:
             for entry in BUILTIN_MODEL_CATALOG:
                 self._catalog[entry.model_id] = entry
+        self._load_persisted_custom_models()
+
+    @property
+    def custom_registry_path(self) -> Path:
+        return self._models_dir / _CUSTOM_REGISTRY_FILENAME
+
+    def _load_persisted_custom_models(self) -> None:
+        reg_path = self.custom_registry_path
+        if not reg_path.is_file():
+            return
+        try:
+            raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, list):
+            return
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ref = ModelCheckpointRef(
+                    model_id=str(item["model_id"]),
+                    filename=str(item["filename"]),
+                    sha256=str(item["sha256"]),
+                    code_license=str(item.get("code_license", "MIT")),
+                    weights_tier=ModelLicenseTier(str(item.get("weights_tier", "mit"))),
+                    attribution=(
+                        str(item["attribution"]) if item.get("attribution") is not None else None
+                    ),
+                )
+                stems = tuple(StemKind(str(s)) for s in item.get("output_stems", ()))
+                entry = ModelCatalogEntry(
+                    checkpoint=ref,
+                    display_name=str(item.get("display_name", ref.model_id)),
+                    family=str(item.get("family", "custom_onnx")),
+                    task=ModelTask(str(item.get("task", ModelTask.VOCAL_SEPARATION.value))),
+                    output_stems=stems,
+                    download_url=(
+                        str(item["download_url"]) if item.get("download_url") is not None else None
+                    ),
+                    compliance_note=str(item.get("compliance_note", "")),
+                    license_notice=(
+                        str(item["license_notice"])
+                        if item.get("license_notice") is not None
+                        else None
+                    ),
+                    approx_size_mb=(
+                        float(item["approx_size_mb"])
+                        if item.get("approx_size_mb") is not None
+                        else None
+                    ),
+                )
+                self._assert_entry_permitted(entry)
+                self._catalog[entry.model_id] = entry
+            except (KeyError, TypeError, ValueError, MashupStudioError):
+                continue
+
+    def _save_persisted_custom_models(self) -> None:
+        builtin_ids = {entry.model_id for entry in BUILTIN_MODEL_CATALOG}
+        custom_entries = [
+            entry
+            for entry in self._catalog.values()
+            if entry.model_id not in builtin_ids and entry.family == "custom_onnx"
+        ]
+        if not custom_entries:
+            return
+        self._models_dir.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "model_id": e.model_id,
+                "filename": e.filename,
+                "sha256": e.sha256,
+                "code_license": e.checkpoint.code_license,
+                "weights_tier": e.weights_tier.value,
+                "attribution": e.attribution,
+                "display_name": e.display_name,
+                "family": e.family,
+                "task": e.task.value,
+                "output_stems": [s.value for s in e.output_stems],
+                "download_url": e.download_url,
+                "compliance_note": e.compliance_note,
+                "license_notice": e.license_notice,
+                "approx_size_mb": e.approx_size_mb,
+            }
+            for e in custom_entries
+        ]
+        reg_path = self.custom_registry_path
+        tmp_path = reg_path.with_name(f".{reg_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, reg_path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
     @property
     def models_dir(self) -> Path:
@@ -903,6 +1028,8 @@ class ModelManager:
         tmp_dest: Path,
         *,
         allow_insecure_schemes: bool = False,
+        progress_callback: Callable[[int, int | None], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         url = entry.download_url
         if not url:
@@ -918,8 +1045,181 @@ class ModelManager:
                 f"{entry.model_id!r}; only {sorted(allowed_schemes)} permitted "
                 "(use install_from_file for local paths or pass allow_insecure_schemes=True)."
             )
-        with urllib.request.urlopen(url, timeout=30.0) as response, tmp_dest.open("wb") as out_fh:
-            shutil.copyfileobj(response, out_fh, length=_HASH_CHUNK_BYTES)
+        if cancel_check is not None and cancel_check():
+            raise ModelDownloadCancelledError(
+                f"Download cancelled for model {entry.model_id!r} before transfer started."
+            )
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": f"MashupStudio/{__version__}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as response, tmp_dest.open("wb") as fh:
+                raw_len = response.headers.get("Content-Length") if response.headers else None
+                total_bytes: int | None = None
+                if raw_len is not None:
+                    with contextlib.suppress(ValueError):
+                        parsed_len = int(raw_len)
+                        if parsed_len > 0:
+                            total_bytes = parsed_len
+                downloaded = 0
+                while True:
+                    if cancel_check is not None and cancel_check():
+                        raise ModelDownloadCancelledError(
+                            f"Download cancelled for model {entry.model_id!r} "
+                            f"at {downloaded} bytes."
+                        )
+                    chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_callback is not None:
+                        progress_callback(downloaded, total_bytes)
+        except MashupStudioError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            raise MashupStudioError(
+                f"Failed to download model {entry.model_id!r} from {url}: {err}"
+            ) from err
+
+    @staticmethod
+    def _infer_task_from_filename(filename: str) -> ModelTask:
+        """Infer the default :class:`ModelTask` from a local ONNX checkpoint filename."""
+        lower = filename.lower()
+        if "kara" in lower:
+            return ModelTask.KARAOKE_LEAD_BACKING
+        if "dereverb" in lower or "deecho" in lower or "reverb" in lower:
+            return ModelTask.DEREVERB
+        if "beat_this" in lower or "beat-this" in lower or "beatthis" in lower:
+            return ModelTask.BEAT_TRACKING
+        if "6stem" in lower or "6_stem" in lower or "6-stem" in lower:
+            return ModelTask.MULTI_STEM_6
+        if "4stem" in lower or "4_stem" in lower or "4-stem" in lower:
+            return ModelTask.MULTI_STEM_4
+        if "inst" in lower and "vocal" not in lower:
+            return ModelTask.INSTRUMENTAL_SEPARATION
+        return ModelTask.VOCAL_SEPARATION
+
+    def install_custom_onnx(
+        self,
+        source_path: Path | str,
+        *,
+        model_id: str | None = None,
+        display_name: str | None = None,
+        task: ModelTask | None = None,
+        output_stems: Sequence[StemKind] | None = None,
+        code_license: str = "MIT",
+        weights_tier: ModelLicenseTier = ModelLicenseTier.MIT,
+        attribution: str | None = None,
+        overwrite: bool = True,
+        persist: bool = True,
+    ) -> InstalledModel:
+        """Register and verify a user-supplied local ``.onnx`` checkpoint under Track B."""
+        src = Path(source_path)
+        if not src.is_file():
+            raise CacheIntegrityError(f"Local ONNX checkpoint does not exist: {src}")
+        if src.suffix.lower() != ".onnx":
+            raise ContractValidationError(
+                f"Custom ONNX installation requires a '.onnx' file, got {src.name!r}."
+            )
+        size_bytes = src.stat().st_size
+        if size_bytes <= 0:
+            raise CacheIntegrityError(f"Local ONNX checkpoint {src} is empty (0 bytes).")
+
+        safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", src.name).strip("._") or "custom.onnx"
+        if not safe_filename.lower().endswith(".onnx"):
+            safe_filename = f"{safe_filename}.onnx"
+        _validate_safe_filename(safe_filename)
+
+        if model_id is None:
+            stem_slug = re.sub(r"[^a-z0-9]+", "-", src.stem.lower()).strip("-") or "custom"
+            resolved_id = f"custom-{stem_slug}"
+        else:
+            resolved_id = model_id.strip()
+
+        validate_model_identifier(resolved_id, safe_filename)
+
+        # Prevent custom ONNX checkpoints from colliding on disk with any other catalog entry's
+        # filename (e.g. a built-in placeholder entry with the same basename), which would cause
+        # verify_all_installed() to flag/quarantine the user's real model!
+        colliding_filenames = {
+            e.filename.lower() for mid, e in self._catalog.items() if mid != resolved_id
+        }
+        stored_filename = safe_filename
+        if stored_filename.lower() in colliding_filenames:
+            id_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved_id).strip("._") or "custom"
+            stored_filename = f"{id_prefix}__{safe_filename}"
+            suffix_idx = 2
+            while stored_filename.lower() in colliding_filenames:
+                stored_filename = f"{id_prefix}_{suffix_idx}__{safe_filename}"
+                suffix_idx += 1
+            _validate_safe_filename(stored_filename)
+
+        resolved_task = self._infer_task_from_filename(src.name) if task is None else task
+        digest = compute_streaming_sha256(src)
+
+        if output_stems is None:
+            if resolved_task is ModelTask.MULTI_STEM_6:
+                resolved_stems: tuple[StemKind, ...] = (
+                    StemKind.VOCALS,
+                    StemKind.DRUMS,
+                    StemKind.BASS,
+                    StemKind.OTHER,
+                    StemKind.GUITAR,
+                    StemKind.KEYS,
+                )
+            elif resolved_task is ModelTask.MULTI_STEM_4:
+                resolved_stems = (
+                    StemKind.VOCALS,
+                    StemKind.DRUMS,
+                    StemKind.BASS,
+                    StemKind.OTHER,
+                )
+            elif resolved_task is ModelTask.KARAOKE_LEAD_BACKING:
+                resolved_stems = (StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS)
+            elif resolved_task is ModelTask.DEREVERB:
+                resolved_stems = (StemKind.LEAD_VOCALS,)
+            elif resolved_task is ModelTask.INSTRUMENTAL_SEPARATION:
+                resolved_stems = (StemKind.INSTRUMENTAL, StemKind.VOCALS)
+            elif resolved_task is ModelTask.BEAT_TRACKING:
+                resolved_stems = ()
+            else:
+                resolved_stems = (StemKind.VOCALS, StemKind.INSTRUMENTAL)
+        else:
+            resolved_stems = tuple(output_stems)
+
+        resolved_attribution = (
+            attribution
+            if attribution is not None
+            else (
+                UVR_MANDATORY_CREDIT
+                if weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+                else "Local User ONNX Checkpoint"
+            )
+        )
+        checkpoint = ModelCheckpointRef(
+            model_id=resolved_id,
+            filename=stored_filename,
+            sha256=digest,
+            code_license=code_license,
+            weights_tier=weights_tier,
+            attribution=resolved_attribution,
+        )
+        entry = ModelCatalogEntry(
+            checkpoint=checkpoint,
+            display_name=display_name or f"{src.stem} (Local ONNX)",
+            family="custom_onnx",
+            task=resolved_task,
+            output_stems=resolved_stems,
+            compliance_note="User-installed local ONNX checkpoint verified by SHA-256.",
+            approx_size_mb=max(0.01, round(size_bytes / (1024.0 * 1024.0), 2)),
+        )
+        self.register_model(entry, overwrite=overwrite)
+        installed = self.install_from_file(resolved_id, src, overwrite=overwrite)
+        if persist:
+            self._save_persisted_custom_models()
+        return installed
 
     def install_from_file(
         self,
@@ -954,6 +1254,8 @@ class ModelManager:
         overwrite: bool = False,
         quarantine_corrupted: bool = False,
         allow_insecure_schemes: bool | None = None,
+        progress_callback: Callable[[int, int | None], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> InstalledModel:
         """Atomically download/install a Track-B checkpoint with streaming SHA-256 verification."""
         if downloader is not None and source_path is not None:
@@ -1004,7 +1306,15 @@ class ModelManager:
             else bool(allow_insecure_schemes)
         )
         fetch: ModelDownloader = (
-            (lambda e, dst: self._default_url_download(e, dst, allow_insecure_schemes=insecure_ok))
+            (
+                lambda e, dst: self._default_url_download(
+                    e,
+                    dst,
+                    allow_insecure_schemes=insecure_ok,
+                    progress_callback=progress_callback,
+                    cancel_check=cancel_check,
+                )
+            )
             if downloader is None
             else downloader
         )
@@ -1271,6 +1581,7 @@ __all__ = [
     "UVR_MANDATORY_CREDIT",
     "InstalledModel",
     "ModelCatalogEntry",
+    "ModelDownloadCancelledError",
     "ModelDownloader",
     "ModelManager",
     "ModelTask",

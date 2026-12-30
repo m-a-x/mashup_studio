@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 import soundfile
 
+from mashup_studio.app import find_bundled_executable
 from mashup_studio.contracts import (
     DEFAULT_NI_STEM_SPECS,
     AudioProcessingError,
@@ -683,12 +684,13 @@ def _resolve_ffmpeg(ffmpeg_path: str | Path | None = None) -> str:
         if not resolved.is_file():
             raise AudioProcessingError(f"Specified ffmpeg executable not found: {resolved}")
         return str(resolved)
-    found = shutil.which("ffmpeg")
+    found = find_bundled_executable("ffmpeg") or shutil.which("ffmpeg")
     if found is None:
         raise AudioProcessingError(
-            "LGPL 'ffmpeg' executable was not found on PATH; cannot mux .stem container."
+            "LGPL 'ffmpeg' executable was not found in app bundle or on PATH; "
+            "cannot mux .stem container."
         )
-    return found
+    return str(found)
 
 
 def mux_stems(

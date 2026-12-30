@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 import threading
 import time
 import tracemalloc
 import warnings
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -38,8 +40,6 @@ from mashup_studio.mixer import (
 from mashup_studio.stretch import build_constant_tempo_time_map
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from numpy.typing import NDArray
 
     from mashup_studio.mixer import _ManagedLane
@@ -1097,11 +1097,13 @@ def test_solo_mute_routing_and_error_paths(tmp_path: Path) -> None:
         out_restored = mixer.render_block(n_smooth + 128)
         assert np.allclose(out_restored[n_smooth:], 0.75, atol=1e-4)
 
-        # Remove lane B -> only A remains (0.25)
+        # Remove lane B -> lane B fades out smoothly over n_smooth samples -> only A remains (0.25)
         mixer.remove_lane("b")
         mixer.step_feeder(max_chunks_per_lane=8)
-        out_after_remove = mixer.render_block(256)
-        assert np.allclose(out_after_remove, 0.25, atol=1e-4)
+        out_after_remove = mixer.render_block(n_smooth + 128)
+        max_step = float(np.max(np.abs(np.diff(out_after_remove[:, 0]))))
+        assert max_step < 0.01, f"Audible click on lane removal: max_step={max_step:.4f}"
+        assert np.allclose(out_after_remove[n_smooth:], 0.25, atol=1e-4)
 
         # Mono 1D memmap stem file loads cleanly and duplicates to stereo
         mono_tone = np.full(sr // 2, 0.2, dtype=np.float32)
@@ -2496,3 +2498,732 @@ def test_faulted_lane_lifecycle_readd_vocal_sidechain_release_and_step_feeder_os
             m2.step_feeder(max_chunks_per_lane=4)
         # Sibling lane "b" was still refilled despite lane "a" hitting OSError!
         assert m2.lane_state("b").ring_available_frames > b_avail_before
+
+
+def test_update_lane_offset_preserves_pending_stretch_swap_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repositioning a lane while a stretch source-reset is queued must preserve swap_count."""
+
+    class _DeferSwapProxy:
+        def __init__(self, real: _rt_audio.RealtimeMixerEngine) -> None:
+            self._real = real
+            self.defer = True
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._real, name)
+
+        def swap_lane_ring_source(
+            self,
+            lane_index: int,
+            prefill_audio: NDArray[np.float32],
+            start_timeline_frame: int,
+            is_offline_master: bool = True,
+            expected_seek_generation: int | None = None,
+        ) -> tuple[bool, int, int]:
+            if self.defer:
+                gen = self._real.lane_source_info(lane_index)["producer_source_generation"]
+                return (False, 0, gen)
+            return self._real.swap_lane_ring_source(
+                lane_index,
+                prefill_audio,
+                start_timeline_frame,
+                is_offline_master,
+                expected_seek_generation,
+            )
+
+    sr = 48_000
+    audio = np.full((sr, 2), 0.2, dtype=np.float32)
+    with MashupMixer(sample_rate_hz=sr, ring_buffer_frames=4_096, feeder_chunk_frames=512) as mixer:
+        mixer.add_lane("lane-1", audio, stem_kind=StemKind.OTHER, auto_offline_render=False)
+        before_swaps = mixer.lane_state("lane-1").swap_count
+
+        proxy = _DeferSwapProxy(mixer._engine)
+        monkeypatch.setattr(mixer, "_engine", proxy)
+        mixer.update_lane_stretch(
+            "lane-1",
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+            trigger_offline_render=False,
+        )
+        lane = mixer._lanes["lane-1"]
+        assert lane.pending_source_reset is True
+        assert lane.pending_source_reset_counts_swap is True
+
+        # Moving the lane before the feeder retries MUST NOT clear pending_source_reset_counts_swap
+        mixer.update_lane_offset("lane-1", 4_096)
+        assert lane.timeline_offset_frames == 4_096
+        assert lane.pending_source_reset is True
+        assert lane.pending_source_reset_counts_swap is True
+
+        # Once the C++ ring accepts the swap, swap_count increments cleanly
+        proxy.defer = False
+        mixer.step_feeder(max_chunks_per_lane=2)
+        updated_lane = mixer._lanes["lane-1"]
+        assert updated_lane.pending_source_reset is False
+        assert updated_lane.pending_source_reset_counts_swap is False
+        assert mixer.lane_state("lane-1").swap_count == before_swaps + 1
+
+
+def test_cpp_underrun_skips_missed_frames_preserving_inter_stem_sample_alignment() -> None:
+    """P1-2: After a ring underrun, missed frames are skipped so sibling stems stay phase-locked."""
+    sr = 48_000
+    block = 256
+    engine = _rt_audio.RealtimeMixerEngine(
+        sample_rate_hz=sr,
+        max_lanes=4,
+        ring_buffer_frames=4_096,
+    )
+    engine.configure_lane(0, active=True, gain_db=0.0, is_vocal_sidechain=False)
+    engine.configure_lane(1, active=True, gain_db=0.0, is_vocal_sidechain=False)
+
+    # Identical linear ramp signal on both lanes; lane 1 has inverted sign so perfect alignment
+    # cancels to 0.0 when summed (whereas a 256-frame drift leaves a permanent ~0.05 DC offset!).
+    total = block * 16
+    ramp = np.linspace(0.1, 0.9, total, dtype=np.float32)
+    sig_a = np.ascontiguousarray(np.column_stack([ramp, ramp]), dtype=np.float32)
+    sig_b = -sig_a
+
+    # Prefill lane 0 with all 16 blocks, but starve lane 1 to only 1 block so block 1 underruns!
+    assert engine.push_lane_frames(0, sig_a) == total
+    assert engine.push_lane_frames(1, sig_b[:block]) == block
+    engine.set_playing(True)
+
+    # Block 0: both lanes aligned -> cancels to 0
+    out0 = engine.render_callback_block(block)
+    np.testing.assert_allclose(out0, 0.0, atol=1e-5)
+
+    # Block 1: lane 1 underruns (misses `block` frames)
+    out1 = engine.render_callback_block(block)
+    assert engine.telemetry()["underrun_count"] >= 1
+    assert float(np.max(np.abs(out1))) > 0.05
+
+    # Now feed remaining frames of lane 1 starting right after block 0 (frames [block : total]).
+    # Because _rt_audio.cpp recorded `pending_skip_frames += block`, block 1 of sig_b is skipped
+    # and block 2+ align sample-exactly with lane 0; after the LR4 crossover transient settles,
+    # the two opposite-phase ramps cancel back to < 1e-4 (no permanent 0.05 drift!).
+    assert engine.push_lane_frames(1, sig_b[block:]) == total - block
+    blocks_after = [engine.render_callback_block(block) for _ in range(10)]
+    np.testing.assert_allclose(blocks_after[-1], 0.0, atol=1e-4)
+
+
+def test_cpp_swap_crossfade_waits_for_pending_lead_in_without_silence_dip() -> None:
+    """P1-2: Swapping with a future start_timeline_frame must play old ring until lead-in ends."""
+    sr = 48_000
+    block = 256
+    engine = _rt_audio.RealtimeMixerEngine(
+        sample_rate_hz=sr,
+        max_lanes=2,
+        ring_buffer_frames=8_192,
+    )
+    engine.configure_lane(0, active=True, gain_db=0.0, is_vocal_sidechain=False)
+    old_audio = np.full((block * 20, 2), 0.5, dtype=np.float32)
+    new_audio = np.full((block * 12, 2), 0.5, dtype=np.float32)
+    assert engine.push_lane_frames(0, old_audio) == block * 20
+    engine.set_playing(True)
+
+    # Warm up the LR4 3-band crossover to steady-state DC (8 blocks = 2048 frames)
+    warmup = np.vstack([engine.render_callback_block(block) for _ in range(8)])
+    np.testing.assert_allclose(warmup[-64:], 0.5, atol=5e-4)
+
+    # Schedule swap starting 2 blocks in the future (start_timeline_frame = block * 10)
+    swapped, _, _ = engine.swap_lane_ring_source(0, new_audio, block * 10, True, None)
+    assert swapped is True
+
+    # Render 5 blocks across the lead-in boundary and crossfade window.
+    # Because old_audio == new_audio == 0.5, ANY premature crossfade to silence during lead-in
+    # would dip toward 0.0 and then hard-step back to 0.5!
+    rendered = np.vstack([engine.render_callback_block(block) for _ in range(5)])
+    assert float(np.min(rendered)) > 0.498
+    assert float(np.max(rendered)) < 0.502
+
+
+def test_mixer_32_lanes_mmap_cleanup_cache_reuse_and_offline_error_surfacing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6 & P1-14: 32-lane cap, safe mmap close, cache cleanup/reuse, and error surfacing."""
+    import mashup_studio.mixer as mixer_mod
+
+    sr = 48_000
+    tone = np.full((sr // 2, 2), 0.05, dtype=np.float32)
+
+    # 1. Default max_lanes == 32 supports > 16 concurrent lanes
+    with MashupMixer(sample_rate_hz=sr) as m32:
+        assert m32.max_lanes == 32
+        for idx in range(20):
+            m32.add_lane(
+                f"lane-{idx}",
+                tone,
+                stem_kind=StemKind.OTHER,
+                auto_offline_render=False,
+            )
+        assert len(m32.lane_ids) == 20
+
+    # 2. Ephemeral cache cleanup on close() vs deterministic persistent_cache reuse
+    ephemeral_dir = tmp_path / "ephemeral_cache"
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=ephemeral_dir,
+        persistent_cache=False,
+    ) as m_eph:
+        m_eph.add_lane(
+            "stretch-eph",
+            tone,
+            stem_kind=StemKind.OTHER,
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+            auto_offline_render=True,
+        )
+        assert m_eph.wait_for_offline_render("stretch-eph", timeout_s=15.0) is True
+        assert list(ephemeral_dir.glob("*.f32"))
+    assert list(ephemeral_dir.glob("*.f32")) == []
+
+    persist_dir = tmp_path / "persist_cache"
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=persist_dir,
+        persistent_cache=True,
+    ) as m_p1:
+        m_p1.add_lane(
+            "stretch-p1",
+            tone,
+            stem_kind=StemKind.OTHER,
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+            auto_offline_render=True,
+        )
+        assert m_p1.wait_for_offline_render("stretch-p1", timeout_s=15.0) is True
+        cached_files = list(persist_dir.glob("*.f32"))
+        assert len(cached_files) == 1
+        mtime_before = cached_files[0].stat().st_mtime_ns
+
+    # Second mixer reuses the deterministic cache file without overwriting it
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=persist_dir,
+        persistent_cache=True,
+    ) as m_p2:
+        m_p2.add_lane(
+            "stretch-p2",
+            tone,
+            stem_kind=StemKind.OTHER,
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+            auto_offline_render=True,
+        )
+        assert m_p2.wait_for_offline_render("stretch-p2", timeout_s=15.0) is True
+        assert list(persist_dir.glob("*.f32")) == cached_files
+        assert cached_files[0].stat().st_mtime_ns == mtime_before
+
+    # 3. Safe deferred source_audio._mmap close when remove_lane() races in-flight offline stretch
+    src_f32 = tmp_path / "memmap_src.f32"
+    write_stem_memmap(src_f32, tone)
+    release_evt = threading.Event()
+    entered_evt = threading.Event()
+
+    class _SlowStretcher:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_offline(
+            self,
+            audio: NDArray[np.float32],
+            sample_rate_hz: int,
+            *,
+            time_map: tuple[WarpAnchor, ...],
+            pitch_shift: PitchShiftSpec,
+        ) -> NDArray[np.float32]:
+            del sample_rate_hz, time_map, pitch_shift
+            entered_evt.set()
+            release_evt.wait(timeout=5.0)
+            # Touch source audio after remove_lane() was called — must NOT crash on closed mmap!
+            return np.ascontiguousarray(audio * 0.5, dtype=np.float32)
+
+    monkeypatch.setattr(mixer_mod, "SignalsmithStretcher", _SlowStretcher)
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=tmp_path / "mmap_race_cache",
+    ) as m_race:
+        m_race.add_lane(
+            "race-lane",
+            src_f32,
+            stem_kind=StemKind.OTHER,
+            pitch_shift=PitchShiftSpec(semitone_interval=1),
+            auto_offline_render=True,
+        )
+        raw_mmap = getattr(m_race._lanes["race-lane"].source_audio, "_mmap", None)
+        assert raw_mmap is not None
+        assert entered_evt.wait(timeout=5.0)
+        fut = m_race._lanes["race-lane"].offline_future
+        assert fut is not None
+        # Remove lane mid-stretch: mmap must stay open until worker finishes, then close!
+        m_race.remove_lane("race-lane")
+        assert not raw_mmap.closed
+        release_evt.set()
+        fut.result(timeout=5.0)
+        deadline = time.monotonic() + 2.0
+        while not raw_mmap.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert raw_mmap.closed is True
+
+    # 4. Offline stretch worker exception is recorded & surfaced via callback + telemetry
+    class _FailingStretcher:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_offline(
+            self,
+            audio: NDArray[np.float32],
+            sample_rate_hz: int,
+            *,
+            time_map: tuple[WarpAnchor, ...],
+            pitch_shift: PitchShiftSpec,
+        ) -> NDArray[np.float32]:
+            del audio, sample_rate_hz, time_map, pitch_shift
+            raise AudioProcessingError("synthetic offline stretch failure")
+
+    monkeypatch.setattr(mixer_mod, "SignalsmithStretcher", _FailingStretcher)
+    reported_errors: list[tuple[str, AudioProcessingError]] = []
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=tmp_path / "fail_cache",
+        on_offline_render_error=lambda cid, err: reported_errors.append((cid, err)),
+    ) as m_fail:
+        m_fail.add_lane(
+            "bad-lane",
+            tone,
+            stem_kind=StemKind.OTHER,
+            pitch_shift=PitchShiftSpec(semitone_interval=3),
+            auto_offline_render=True,
+        )
+        assert m_fail.wait_for_offline_render("bad-lane", timeout_s=5.0) is False
+        st = m_fail.lane_state("bad-lane")
+        assert st.offline_render_error is not None
+        assert "synthetic offline stretch failure" in st.offline_render_error
+        assert m_fail.stats.offline_render_error_count == 1
+        assert m_fail.last_offline_render_error is not None
+        assert len(reported_errors) == 1
+        assert reported_errors[0][0] == "bad-lane"
+
+
+def test_peek_lane_window_bounded_and_remove_lane_waits_for_all_inflight_futures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """peek_lane_window returns O(1) bounded slices; remove_lane waits for ALL in-flight futures."""
+    import mashup_studio.mixer as mixer_mod
+
+    sr = 48_000
+    t = np.arange(sr, dtype=np.float64) / float(sr)
+    tone = np.column_stack(
+        [
+            (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+            (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+        ]
+    )
+    src_f32 = write_stem_memmap(tmp_path / "multi_fut.f32", tone)
+
+    # 1. peek_lane_window returns strictly bounded 256-frame slice
+    with MashupMixer(sample_rate_hz=sr) as m:
+        m.add_lane("peek-lane", tone, stem_kind=StemKind.OTHER, timeline_offset_frames=1_000)
+        assert m.peek_lane_window("peek-lane", 500, 256) is None
+        win = m.peek_lane_window("peek-lane", 1_100, 256)
+        assert win is not None
+        assert win.shape == (256, 2)
+        assert np.allclose(win, tone[100:356], atol=1e-6)
+        assert m.peek_lane_window("peek-lane", 1_000 + sr + 10, 256) is None
+
+    # 2. Two overlapping offline workers: future 1 stays blocked AFTER future 2 completes.
+    # remove_lane() MUST keep source_audio._mmap open until BOTH futures finish!
+    f1_entered = threading.Event()
+    f1_release = threading.Event()
+    f2_done = threading.Event()
+    call_counter = [0]
+    counter_lock = threading.Lock()
+
+    class _StaggeredStretcher:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_offline(
+            self,
+            audio: NDArray[np.float32],
+            sample_rate_hz: int,
+            *,
+            time_map: tuple[WarpAnchor, ...],
+            pitch_shift: PitchShiftSpec,
+        ) -> NDArray[np.float32]:
+            del sample_rate_hz, time_map, pitch_shift
+            with counter_lock:
+                call_counter[0] += 1
+                idx = call_counter[0]
+            if idx == 1:
+                f1_entered.set()
+                f1_release.wait(timeout=5.0)
+            else:
+                f2_done.set()
+            return np.ascontiguousarray(audio * 0.5, dtype=np.float32)
+
+    monkeypatch.setattr(mixer_mod, "SignalsmithStretcher", _StaggeredStretcher)
+    with MashupMixer(
+        sample_rate_hz=sr,
+        offline_workers=2,
+        cache_dir=tmp_path / "stagger_cache",
+    ) as m2:
+        m2.add_lane(
+            "stagger-lane",
+            src_f32,
+            stem_kind=StemKind.OTHER,
+            pitch_shift=PitchShiftSpec(semitone_interval=1),
+            auto_offline_render=True,
+        )
+        lane = m2._lanes["stagger-lane"]
+        raw_mmap = getattr(lane.source_audio, "_mmap", None)
+        assert raw_mmap is not None
+        assert f1_entered.wait(timeout=5.0)
+        fut1 = lane.offline_future
+        assert fut1 is not None
+
+        # Dispatch second stretch that finishes BEFORE fut1!
+        m2.update_lane_stretch(
+            "stagger-lane",
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+            trigger_offline_render=True,
+        )
+        fut2 = lane.offline_future
+        assert fut2 is not None
+        assert fut2 is not fut1
+        fut2.result(timeout=5.0)
+        assert f2_done.is_set()
+
+        # Remove lane while fut1 is STILL running: mmap MUST remain open until fut1 completes!
+        m2.remove_lane("stagger-lane")
+        assert not raw_mmap.closed
+
+        f1_release.set()
+        fut1.result(timeout=5.0)
+        deadline = time.monotonic() + 2.0
+        while not raw_mmap.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert raw_mmap.closed is True
+
+
+def test_persistent_cache_fingerprint_distinguishes_silence_padded_in_memory_buffers(
+    tmp_path: Path,
+) -> None:
+    """Full-slice fingerprinting prevents silence-padded 440 Hz vs 880 Hz cache collisions."""
+    sr = 48_000
+    n_frames = sr  # 48_000 > 16_384 (where head/mid/tail sampling collided on silence!)
+    t = np.arange(9_000, dtype=np.float64) / float(sr)
+
+    buf_a = np.zeros((n_frames, 2), dtype=np.float32)
+    tone_a = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    buf_a[1_000:10_000, 0] = tone_a
+    buf_a[1_000:10_000, 1] = tone_a
+
+    buf_b = np.zeros((n_frames, 2), dtype=np.float32)
+    tone_b = (0.5 * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
+    buf_b[1_000:10_000, 0] = tone_b
+    buf_b[1_000:10_000, 1] = tone_b
+
+    # Direct fingerprint check (contiguous + non-contiguous strided views + C vs F memmap)
+    fp_a = MashupMixer._fingerprint_source_slice(buf_a, 0, n_frames)
+    fp_b = MashupMixer._fingerprint_source_slice(buf_b, 0, n_frames)
+    assert fp_a != fp_b
+    assert MashupMixer._fingerprint_source_slice(buf_a[::2], 0, n_frames // 2) != (
+        MashupMixer._fingerprint_source_slice(buf_b[::2], 0, n_frames // 2)
+    )
+    order_file = tmp_path / "order_mm.f32"
+    np.arange(2_000, dtype=np.float32).tofile(order_file)
+    mm_c = np.memmap(order_file, dtype=np.float32, mode="r", shape=(1_000, 2), order="C")
+    mm_f = np.memmap(order_file, dtype=np.float32, mode="r", shape=(1_000, 2), order="F")
+    try:
+        assert not np.array_equal(mm_c, mm_f)
+        assert MashupMixer._fingerprint_source_slice(mm_c, 0, 1_000) != (
+            MashupMixer._fingerprint_source_slice(mm_f, 0, 1_000)
+        )
+    finally:
+        MashupMixer._close_memmap_handle(mm_c)
+        MashupMixer._close_memmap_handle(mm_f)
+
+    # End-to-end persistent_cache=True mixer check: Lane B must NOT serve Lane A's audio!
+    cache_dir = tmp_path / "persistent_collision_cache"
+    pitch = PitchShiftSpec(semitone_interval=2)
+    with MashupMixer(
+        sample_rate_hz=sr,
+        ring_buffer_frames=4_096,
+        cache_dir=cache_dir,
+        persistent_cache=True,
+    ) as mixer:
+        mixer.add_lane("lane_a", buf_a, stem_kind=StemKind.OTHER, pitch_shift=pitch)
+        assert mixer.wait_for_offline_render("lane_a", timeout_s=20.0) is True
+        mixer.add_lane("lane_b", buf_b, stem_kind=StemKind.OTHER, pitch_shift=pitch)
+        assert mixer.wait_for_offline_render("lane_b", timeout_s=20.0) is True
+
+        cached_files = list(cache_dir.glob("offline_slot*.f32"))
+        assert len(cached_files) == 2
+
+        lane_a = mixer._lanes["lane_a"]
+        lane_b = mixer._lanes["lane_b"]
+        assert lane_a.offline_audio is not None
+        assert lane_b.offline_audio is not None
+        assert lane_a.offline_memmap_path != lane_b.offline_memmap_path
+
+        expected_a = 440.0 * (2.0 ** (2.0 / 12.0))
+        expected_b = 880.0 * (2.0 ** (2.0 / 12.0))
+        measured_a = _estimate_peak_freq_hz(lane_a.offline_audio[2_000:9_000, 0], sr, expected_a)
+        measured_b = _estimate_peak_freq_hz(lane_b.offline_audio[2_000:9_000, 0], sr, expected_b)
+        assert abs(1200.0 * math.log2(measured_a / expected_a)) < 15.0
+        assert abs(1200.0 * math.log2(measured_b / expected_b)) < 15.0
+
+
+def test_ephemeral_cache_revision_scoped_toggle_and_windows_persistent_replace_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ephemeral paths are revision/nonce-scoped on (A)->(B)->(A); persistent handles replace."""
+    import mashup_studio.mixer as mixer_mod
+
+    sr = 48_000
+    tone = _make_sine_stereo(440.0, sr // 2, sr, amplitude=0.4)
+
+    # 1. Ephemeral (persistent_cache=False): toggling (A)->(B)->(A) yields distinct paths,
+    #    and a slow stale revision A1 racing behind A2 must NEVER unlink A2's active file.
+    eph_dir = tmp_path / "eph_toggle_cache"
+    a1_entered = threading.Event()
+    a1_release = threading.Event()
+    call_idx = [0]
+    call_lock = threading.Lock()
+
+    class _RaceStretcher:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_offline(
+            self,
+            audio: NDArray[np.float32],
+            sample_rate_hz: int,
+            *,
+            time_map: tuple[WarpAnchor, ...],
+            pitch_shift: PitchShiftSpec,
+        ) -> NDArray[np.float32]:
+            del sample_rate_hz, time_map
+            with call_lock:
+                call_idx[0] += 1
+                n = call_idx[0]
+            if n == 1:
+                a1_entered.set()
+                a1_release.wait(timeout=5.0)
+            scale = np.float32(0.25 * (1 + abs(pitch_shift.semitone_interval)))
+            return np.ascontiguousarray(audio * scale, dtype=np.float32)
+
+    monkeypatch.setattr(mixer_mod, "SignalsmithStretcher", _RaceStretcher)
+    pitch_a = PitchShiftSpec(semitone_interval=1)
+    pitch_b = PitchShiftSpec(semitone_interval=2)
+
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=eph_dir,
+        persistent_cache=False,
+        offline_workers=2,
+    ) as mixer:
+        mixer.add_lane("lead", tone, stem_kind=StemKind.OTHER, pitch_shift=pitch_a)
+        assert a1_entered.wait(timeout=5.0)
+        fut_a1 = mixer._lanes["lead"].offline_future
+        assert fut_a1 is not None
+
+        # Toggle to (B) and wait for completion
+        mixer.update_lane_stretch("lead", pitch_shift=pitch_b, trigger_offline_render=True)
+        assert mixer.wait_for_offline_render("lead", timeout_s=5.0) is True
+        path_b = mixer._lanes["lead"].offline_memmap_path
+        assert path_b is not None
+        assert path_b.is_file()
+
+        # Toggle back to (A): must get a brand-new revision/nonce path distinct from B and A1
+        mixer.update_lane_stretch("lead", pitch_shift=pitch_a, trigger_offline_render=True)
+        assert mixer.wait_for_offline_render("lead", timeout_s=5.0) is True
+        path_a2 = mixer._lanes["lead"].offline_memmap_path
+        assert path_a2 is not None
+        assert path_a2.is_file()
+        assert path_a2 != path_b
+        assert not path_b.exists()
+
+        # Release stale revision A1: it must not overwrite or unlink A2's active cache file!
+        a1_release.set()
+        fut_a1.result(timeout=5.0)
+        assert path_a2.is_file()
+        assert list(eph_dir.glob("offline_slot*.f32")) == [path_a2]
+
+        # Another full (A)->(B)->(A) round verifies A3 != A2 even sequentially
+        mixer.update_lane_stretch("lead", pitch_shift=pitch_b, trigger_offline_render=True)
+        assert mixer.wait_for_offline_render("lead", timeout_s=5.0) is True
+        mixer.update_lane_stretch("lead", pitch_shift=pitch_a, trigger_offline_render=True)
+        assert mixer.wait_for_offline_render("lead", timeout_s=5.0) is True
+        path_a3 = mixer._lanes["lead"].offline_memmap_path
+        assert path_a3 is not None
+        assert path_a3.is_file()
+        assert path_a3 != path_a2
+        assert f"_p{os.getpid()}_" in path_a3.name
+
+    # 2. Persistent (persistent_cache=True): simulated Windows os.replace PermissionError
+    #    on an already-existing valid persistent cache target reuses it cleanly without failing
+    #    or unlinking the shared cache file.
+    persist_dir = tmp_path / "persist_replace_conflict"
+    both_entered = threading.Barrier(2, timeout=5.0)
+    first_published = threading.Event()
+    race_calls = [0]
+
+    class _ConcurrentPersistentStretcher:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_offline(
+            self,
+            audio: NDArray[np.float32],
+            sample_rate_hz: int,
+            *,
+            time_map: tuple[WarpAnchor, ...],
+            pitch_shift: PitchShiftSpec,
+        ) -> NDArray[np.float32]:
+            del sample_rate_hz, time_map, pitch_shift
+            with call_lock:
+                race_calls[0] += 1
+                my_id = race_calls[0]
+            # Both workers miss the initial is_file() check simultaneously
+            both_entered.wait()
+            if my_id == 2:
+                assert first_published.wait(timeout=5.0)
+            return np.ascontiguousarray(audio * 0.5, dtype=np.float32)
+
+    orig_replace = os.replace
+    replace_hits = [0]
+
+    def _windows_conflict_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        dst_path = Path(dst)
+        if dst_path.parent == persist_dir and dst_path.name.startswith("offline_slot_"):
+            with call_lock:
+                replace_hits[0] += 1
+                hit = replace_hits[0]
+            if hit == 1:
+                orig_replace(src, dst)
+                first_published.set()
+                return
+            raise PermissionError("simulated Windows mapped target lock on os.replace")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(mixer_mod, "SignalsmithStretcher", _ConcurrentPersistentStretcher)
+    monkeypatch.setattr(os, "replace", _windows_conflict_replace)
+
+    with MashupMixer(
+        sample_rate_hz=sr,
+        cache_dir=persist_dir,
+        persistent_cache=True,
+        offline_workers=2,
+    ) as pmixer:
+        pmixer.add_lane("p1", tone, stem_kind=StemKind.OTHER, pitch_shift=pitch_a)
+        pmixer.add_lane("p2", tone, stem_kind=StemKind.OTHER, pitch_shift=pitch_a)
+        assert pmixer.wait_for_offline_render("p1", timeout_s=5.0) is True
+        assert pmixer.wait_for_offline_render("p2", timeout_s=5.0) is True
+        assert pmixer.offline_render_errors == {}
+        assert replace_hits[0] == 2
+        cached = list(persist_dir.glob("offline_slot_*.f32"))
+        assert len(cached) == 1
+        assert cached[0].is_file()
+        assert pmixer._lanes["p1"].offline_audio is not None
+        assert pmixer._lanes["p2"].offline_audio is not None
+        assert np.allclose(pmixer._lanes["p2"].offline_audio, tone * 0.5, atol=1e-5)
+    # Shared persistent file survives mixer close
+    assert len(list(persist_dir.glob("offline_slot_*.f32"))) == 1
+
+    # 3. Persistent cache rejects truncated (wrong-length) or NaN-corrupted pre-existing
+    #    files and re-renders cleanly; when os.replace raises PermissionError on a corrupt
+    #    file, it propagates an error without unlinking the file or leaking temp files.
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    class _SimpleScaleStretcher:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_offline(
+            self,
+            audio: NDArray[np.float32],
+            sample_rate_hz: int,
+            *,
+            time_map: tuple[WarpAnchor, ...],
+            pitch_shift: PitchShiftSpec,
+        ) -> NDArray[np.float32]:
+            del sample_rate_hz, time_map, pitch_shift
+            return np.ascontiguousarray(audio * 0.5, dtype=np.float32)
+
+    monkeypatch.setattr(mixer_mod, "SignalsmithStretcher", _SimpleScaleStretcher)
+
+    trunc_dir = tmp_path / "persist_truncated_recovery"
+    with MashupMixer(sample_rate_hz=sr, cache_dir=trunc_dir, persistent_cache=True) as tmixer:
+        fp = tmixer._fingerprint_source_slice(tone, 0, tone.shape[0])
+        target_p = tmixer._compute_offline_cache_path(
+            slot_index=0,
+            revision=1,
+            source_fingerprint=fp,
+            source_in=0,
+            source_out=tone.shape[0],
+            sample_rate_hz=sr,
+            time_map=(),
+            pitch_shift=pitch_a,
+        )
+        assert target_p is not None
+        trunc_dir.mkdir(parents=True, exist_ok=True)
+        # Valid multiple of 8 bytes (2 frames), but wrong frame count for tone (sr // 2)!
+        target_p.write_bytes(np.zeros((2, 2), dtype=np.float32).tobytes())
+        tmixer.add_lane("t1", tone, stem_kind=StemKind.OTHER, pitch_shift=pitch_a)
+        assert tmixer.wait_for_offline_render("t1", timeout_s=5.0) is True
+        assert tmixer._lanes["t1"].offline_audio is not None
+        assert tmixer._lanes["t1"].offline_audio.shape == tone.shape
+        assert np.allclose(tmixer._lanes["t1"].offline_audio, tone * 0.5, atol=1e-5)
+
+    nan_dir = tmp_path / "persist_nan_recovery"
+    with MashupMixer(sample_rate_hz=sr, cache_dir=nan_dir, persistent_cache=True) as nmixer:
+        fp = nmixer._fingerprint_source_slice(tone, 0, tone.shape[0])
+        target_p = nmixer._compute_offline_cache_path(
+            slot_index=0,
+            revision=1,
+            source_fingerprint=fp,
+            source_in=0,
+            source_out=tone.shape[0],
+            sample_rate_hz=sr,
+            time_map=(),
+            pitch_shift=pitch_a,
+        )
+        assert target_p is not None
+        nan_dir.mkdir(parents=True, exist_ok=True)
+        target_p.write_bytes(np.full(tone.shape, np.nan, dtype=np.float32).tobytes())
+        nmixer.add_lane("n1", tone, stem_kind=StemKind.OTHER, pitch_shift=pitch_a)
+        assert nmixer.wait_for_offline_render("n1", timeout_s=5.0) is True
+        assert nmixer._lanes["n1"].offline_audio is not None
+        assert bool(np.all(np.isfinite(nmixer._lanes["n1"].offline_audio)))
+        assert np.allclose(nmixer._lanes["n1"].offline_audio, tone * 0.5, atol=1e-5)
+
+    corrupt_lock_dir = tmp_path / "persist_corrupt_perm"
+    with MashupMixer(sample_rate_hz=sr, cache_dir=corrupt_lock_dir, persistent_cache=True) as cmix:
+        fp = cmix._fingerprint_source_slice(tone, 0, tone.shape[0])
+        target_p = cmix._compute_offline_cache_path(
+            slot_index=0,
+            revision=1,
+            source_fingerprint=fp,
+            source_in=0,
+            source_out=tone.shape[0],
+            sample_rate_hz=sr,
+            time_map=(),
+            pitch_shift=pitch_a,
+        )
+        assert target_p is not None
+        corrupt_lock_dir.mkdir(parents=True, exist_ok=True)
+        target_p.write_bytes(np.full(tone.shape, np.nan, dtype=np.float32).tobytes())
+
+        def _always_perm_err(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst) == target_p:
+                raise PermissionError("locked corrupt persistent target")
+            orig_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", _always_perm_err)
+        cmix.add_lane("c1", tone, stem_kind=StemKind.OTHER, pitch_shift=pitch_a)
+        assert cmix.wait_for_offline_render("c1", timeout_s=5.0) is False
+        assert "c1" in cmix.offline_render_errors
+        assert target_p.is_file()
+        assert list(corrupt_lock_dir.glob("*.tmp")) == []

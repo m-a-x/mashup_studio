@@ -61,6 +61,8 @@ from mashup_studio.timeline_state import (
 from mashup_studio.timeline_wgpu import (
     OffscreenTimelineRenderer,
     WaveformTimelineWidget,
+    _glyph_uv_rect,
+    _short_track_display_name,
     create_wgpu_device,
     save_rgba_png,
 )
@@ -1834,3 +1836,461 @@ class TestWaveformTimelineWidget:
         assert mm.is_closed is False
         mm.close()
         assert mm.is_closed is True
+
+
+# ---------------------------------------------------------------------------
+# 7. GPU HUD Typography & Clip Duplicate / Delete / Context Menu Tests
+# ---------------------------------------------------------------------------
+
+
+class TestGpuHudTypographyAndClipEditing:
+    def test_gpu_hud_text_renders_labels_preserving_scissor_and_fast_path(
+        self,
+        tmp_path: Path,
+        offscreen_renderer: OffscreenTimelineRenderer,
+    ) -> None:
+        frames = SR * 8
+        grid = _make_beat_grid(frames, bpm=120.0)
+        phrases = _make_phrases_from_grid(
+            grid,
+            (
+                (PhraseLabel.INTRO, 0, 2),
+                (PhraseLabel.CHORUS, 2, 4),
+            ),
+        )
+        audio = _make_sine(1_200.0, frames, amplitude=0.8)
+        msmp_path = _build_mipmap_file(tmp_path, "hud_text", audio, digest_char="e")
+        track = SourceTrackRef(
+            track_id="t_hud",
+            audio_sha256=_digest("e"),
+            original_filename="Midnight_Club_120bpm.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+            beat_grid=grid,
+            phrases=phrases,
+        )
+        clip = StemClip(
+            clip_id="c_hud",
+            track_id="t_hud",
+            stem_kind=StemKind.DRUMS,
+            source_out_frame=frames,
+        )
+        manifest = MashupProjectManifest(
+            project_id="p_hud",
+            title="HUD Text",
+            sample_rate_hz=SR,
+            tracks=(track,),
+            clips=(clip,),
+        )
+        state = TimelineState(
+            manifest=manifest,
+            viewport=TimelineViewport(
+                sample_rate_hz=SR,
+                start_frame=0.0,
+                frames_per_pixel=750.0,
+                viewport_width_px=640.0,
+                viewport_height_px=300.0,
+                timeline_left_px=132.0,
+            ),
+            lane_modes={"t_hud": LaneDisplayMode.EXPANDED_STACKED},
+            playhead_frame=SR * 3,
+        )
+        with MemoryMappedMipmap.open(msmp_path) as mm:
+            uploads_before = offscreen_renderer.engine.bucket_upload_count
+            rgba = offscreen_renderer.render_rgba(
+                state, {("t_hud", StemKind.DRUMS): mm}, width=640, height=300
+            )
+            uploads_after_first = offscreen_renderer.engine.bucket_upload_count
+            assert uploads_after_first == uploads_before + 1
+
+            # 1. Top-left PHRASE / BARS labels rendered brightly
+            assert int(rgba[4:22, 10:56, :3].max()) > 120
+            assert int(rgba[26:44, 10:42, :3].max()) > 80
+
+            # 2. Phrase ruler INTRO label rendered inside phrase block
+            assert int(rgba[4:22, 138:192, :3].max()) > 220
+
+            # 3. Left track header + DRUMS sub-lane labels rendered crisply inside x <= 100
+            lanes = state.compute_layout().lanes
+            hdr_lane = lanes[0]
+            drums_lane = lanes[1]
+            assert int(rgba[round(hdr_lane.y) : round(hdr_lane.bottom), 14:98, :3].max()) > 200
+            assert int(rgba[round(drums_lane.y) : round(drums_lane.bottom), 14:70, :3].max()) > 170
+
+            # 4. Right edge of header gutter x in [120..131] remains strictly dark (scissor check)
+            assert int(rgba[round(drums_lane.y) : round(drums_lane.bottom), 120:131, :3].max()) < 65
+
+            # 5. Mutating playhead & EQ isolator updates HUD badge WITHOUT bucket re-upload!
+            killed_clip = StemClip(
+                clip_id="c_hud",
+                track_id="t_hud",
+                stem_kind=StemKind.DRUMS,
+                source_out_frame=frames,
+                isolator=IsolatorSettings(low_kill=True),
+            )
+            state2 = TimelineState(
+                manifest=MashupProjectManifest(
+                    project_id="p_hud",
+                    title="HUD Text",
+                    sample_rate_hz=SR,
+                    tracks=(track,),
+                    clips=(killed_clip,),
+                ),
+                viewport=state.viewport,
+                lane_modes=state.lane_modes,
+                playhead_frame=SR * 5,
+            )
+            rgba2 = offscreen_renderer.render_rgba(
+                state2, {("t_hud", StemKind.DRUMS): mm}, width=640, height=300
+            )
+            assert offscreen_renderer.engine.bucket_upload_count == uploads_after_first
+            # Red KILL L badge renders inside drums sub-lane header row 2
+            y0 = round(drums_lane.y) + 18
+            y1 = min(round(drums_lane.bottom), y0 + 20)
+            assert int(rgba2[y0:y1, 14:70, 0].max()) > 190
+
+    def test_duplicate_remove_clip_undo_redo_delete_key_and_context_menu(
+        self,
+        qt_app: QtWidgets.QApplication,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        adapter, device = wgpu_device
+        frames = SR * 4
+        track = SourceTrackRef(
+            track_id="t1",
+            audio_sha256=_digest("f"),
+            original_filename="clip_edit_test.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+        )
+        clip = StemClip(
+            clip_id="c1",
+            track_id="t1",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=frames,
+            timeline_offset_frames=0,
+        )
+        manifest = MashupProjectManifest(
+            project_id="p_edit",
+            title="Clip Edit",
+            sample_rate_hz=SR,
+            tracks=(track,),
+            clips=(clip,),
+        )
+        widget = WaveformTimelineWidget(
+            TimelineState(manifest=manifest), device=device, adapter=adapter
+        )
+        widget.resize(640, 260)
+        widget.show()
+        qt_app.processEvents()
+        try:
+            removed_ids: list[str] = []
+            ctx_events: list[tuple[object, QtCore.QPoint]] = []
+            widget.clip_removed.connect(removed_ids.append)
+            widget.context_menu_requested.connect(lambda cid, pt: ctx_events.append((cid, pt)))
+
+            def _clip_count() -> int:
+                return len(widget.manifest.clips)
+
+            # Duplicate selected clip -> placed immediately after original clip end
+            widget.controller.set_selected_clip("c1")
+            cloned = widget.duplicate_selected_clip()
+            assert cloned is not None
+            assert cloned.clip_id != "c1"
+            assert cloned.timeline_offset_frames == frames
+            assert _clip_count() == 2
+            assert widget.state.selected_clip_id == cloned.clip_id
+
+            # Undo / redo duplicate cleanly
+            assert widget.undo() is True
+            assert _clip_count() == 1
+            assert widget.redo() is True
+            assert _clip_count() == 2
+
+            # Delete key with NO selected warp anchor removes selected clip & emits clip_removed
+            widget.controller.set_selected_warp_anchor(None)
+            widget.controller.set_selected_clip(cloned.clip_id)
+            widget.keyPressEvent(
+                QtGui.QKeyEvent(
+                    QtCore.QEvent.Type.KeyPress,
+                    QtCore.Qt.Key.Key_Delete,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert _clip_count() == 1
+            assert removed_ids == [cloned.clip_id]
+
+            # Undo restores removed clip cleanly
+            assert widget.undo() is True
+            assert _clip_count() == 2
+
+            # Right-click on lane area (away from any warp anchor) emits context_menu_requested
+            lane = widget.state.compute_layout().lanes[0]
+            click_pt = QtCore.QPointF(lane.x + 25.0, lane.y + 0.5 * lane.height)
+            widget.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    click_pt,
+                    click_pt,
+                    QtCore.Qt.MouseButton.RightButton,
+                    QtCore.Qt.MouseButton.RightButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert len(ctx_events) == 1
+        finally:
+            widget.dispose()
+            widget.close()
+            qt_app.processEvents()
+
+    def test_hud_unicode_folding_empty_workspace_card_and_vertical_scroll(
+        self,
+        qt_app: QtWidgets.QApplication,
+        offscreen_renderer: OffscreenTimelineRenderer,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    ) -> None:
+        # 1. Diacritics fold cleanly to uppercase ASCII without blank holes
+        assert _short_track_display_name("Café_Nuit_東京_128.wav") == "CAFE NUIT 128"
+        assert _short_track_display_name("Über_Grün-Mix.flac") == "UBER GRUN MIX"
+
+        # 2. Empty workspace renders centered onboarding card + bright HUD typography
+        empty_state = TimelineState(
+            manifest=MashupProjectManifest(project_id="empty_hud", title="Empty"),
+            viewport=TimelineViewport(
+                sample_rate_hz=SR,
+                viewport_width_px=720.0,
+                viewport_height_px=320.0,
+            ),
+        )
+        rgba_empty = offscreen_renderer.render_rgba(empty_state, {}, width=720, height=320)
+        assert rgba_empty.shape == (320, 720, 4)
+        # Centered empty-state headline pixels exist inside lane area (x > header_w, y > rulers)
+        assert int(rgba_empty[90:230, 200:640, :3].max()) > 180
+
+        # 3. Vertical scroll sync emits metrics and updates scroll_y without bucket re-uploads
+        adapter, device = wgpu_device
+        tracks = tuple(
+            SourceTrackRef(
+                track_id=f"t{i}",
+                audio_sha256=_digest(hex(i)[-1]),
+                original_filename=f"Track_{i}.wav",
+                duration_frames=SR * 4,
+                sample_rate_hz=SR,
+            )
+            for i in range(6)
+        )
+        clips = tuple(
+            StemClip(
+                clip_id=f"c{i}",
+                track_id=f"t{i}",
+                stem_kind=StemKind.FULL_MIX,
+                source_out_frame=SR * 4,
+                timeline_offset_frames=0,
+            )
+            for i in range(6)
+        )
+        tall_manifest = MashupProjectManifest(
+            project_id="p_scroll",
+            title="Tall",
+            sample_rate_hz=SR,
+            tracks=tracks,
+            clips=clips,
+        )
+        widget = WaveformTimelineWidget(
+            TimelineState(manifest=tall_manifest), device=device, adapter=adapter
+        )
+        widget.resize(640, 240)
+        widget.show()
+        qt_app.processEvents()
+        try:
+            scroll_events: list[tuple[float, float, float]] = []
+            widget.scroll_metrics_changed.connect(
+                lambda sy, msy, ph: scroll_events.append((sy, msy, ph))
+            )
+            sy0, max_sy, page_h = widget.scroll_metrics()
+            assert sy0 == 0.0
+            assert max_sy > 100.0
+            assert page_h > 100.0
+
+            widget.set_scroll_y(80.0)
+            assert widget.state.viewport.scroll_y_px == pytest.approx(80.0)
+            assert len(scroll_events) >= 1
+            assert scroll_events[-1][0] == pytest.approx(80.0)
+        finally:
+            widget.dispose()
+            widget.close()
+            qt_app.processEvents()
+
+
+def test_two_stem_expanded_stacked_omits_blank_sublanes_and_clears_stale_selection() -> None:
+    """P2-1: 2-stem EXPANDED_STACKED emits only 2 sublanes; set_manifest clears stale selection."""
+    frames = SR * 4
+    track = SourceTrackRef(
+        track_id="trk-2stem",
+        audio_sha256=_digest("9"),
+        original_filename="two_stem.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    clip_vox = StemClip(
+        clip_id="c-vox",
+        track_id="trk-2stem",
+        stem_kind=StemKind.VOCALS,
+        source_out_frame=frames,
+    )
+    clip_inst = StemClip(
+        clip_id="c-inst",
+        track_id="trk-2stem",
+        stem_kind=StemKind.INSTRUMENTAL,
+        source_out_frame=frames,
+    )
+    m_two = MashupProjectManifest(
+        project_id="p-2stem",
+        title="Two Stem",
+        sample_rate_hz=SR,
+        tracks=(track,),
+        clips=(clip_vox, clip_inst),
+    )
+    state = TimelineState(manifest=m_two)
+    controller = TimelineController(state)
+    controller.set_track_lane_mode("trk-2stem", LaneDisplayMode.EXPANDED_STACKED)
+    layout = state.compute_layout()
+    sublane_kinds = [lane.stem_kind for lane in layout.lanes if lane.stem_kind is not None]
+    assert sublane_kinds == [StemKind.VOCALS, StemKind.INSTRUMENTAL]
+
+    # Select c-vox, then switch manifest to a project without c-vox -> selected_clip_id cleared!
+    state.selected_clip_id = "c-vox"
+    empty_manifest = MashupProjectManifest(
+        project_id="p-empty",
+        title="Empty",
+        sample_rate_hz=SR,
+    )
+    controller.set_manifest(empty_manifest)
+    assert state.selected_clip_id is None
+
+
+def test_beat_ruler_pickup_intro_labels_first_downbeat_as_bar_1(
+    offscreen_renderer: OffscreenTimelineRenderer,
+) -> None:
+    """GPU beat ruler normalizes downbeat bar numbers against bar1_index on pickup-intro tracks."""
+    bpm = 120.0
+    beat_frames = round(SR * (60.0 / bpm))  # 24_000 frames = 0.5 s
+
+    # 2 pickup beats (bar_index=0, is_downbeat=False) + 4 full bars (bar_index=1..4)
+    pickup_beats = [
+        BeatMarker(sample_frame=0, time_seconds=0.0, bar_index=0, beat_in_bar=3, is_downbeat=False),
+        BeatMarker(
+            sample_frame=beat_frames,
+            time_seconds=beat_frames / float(SR),
+            bar_index=0,
+            beat_in_bar=4,
+            is_downbeat=False,
+        ),
+    ]
+    for bar_idx in range(1, 5):
+        for beat_in_bar in range(1, 5):
+            idx = 2 + (bar_idx - 1) * 4 + (beat_in_bar - 1)
+            frame_i = idx * beat_frames
+            pickup_beats.append(
+                BeatMarker(
+                    sample_frame=frame_i,
+                    time_seconds=frame_i / float(SR),
+                    bar_index=bar_idx,
+                    beat_in_bar=beat_in_bar,
+                    is_downbeat=(beat_in_bar == 1),
+                )
+            )
+    total_frames = 20 * beat_frames
+
+    def _extract_bar_labels(beat_grid: BeatGrid) -> list[str]:
+        track = SourceTrackRef(
+            track_id="trk-ruler",
+            audio_sha256=_digest("7"),
+            original_filename="pickup_ruler.wav",
+            duration_frames=total_frames,
+            sample_rate_hz=SR,
+            beat_grid=beat_grid,
+        )
+        clip = StemClip(
+            clip_id="clip-ruler",
+            track_id="trk-ruler",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=total_frames,
+            timeline_offset_frames=0,
+        )
+        state = TimelineState(
+            manifest=MashupProjectManifest(
+                project_id="proj-ruler",
+                title="Ruler Bars",
+                sample_rate_hz=SR,
+                master_bpm=bpm,
+                tracks=(track,),
+                clips=(clip,),
+            ),
+            viewport=TimelineViewport(
+                sample_rate_hz=SR,
+                viewport_width_px=800.0,
+                viewport_height_px=300.0,
+                frames_per_pixel=float(total_frames) / 600.0,
+            ),
+            # Park playhead off-screen right so Bar 1 at 1.0 s is never occluded by playhead
+            playhead_frame=total_frames + SR,
+        )
+        layout = state.compute_layout()
+        br = layout.beat_ruler_rect
+        _, ruler_glyphs, _ = offscreen_renderer.engine._build_text_instances(
+            state, state.viewport, layout, logical_w=800.0, logical_h=300.0
+        )
+        uv_to_digit = {
+            tuple(round(v, 5) for v in _glyph_uv_rect(str(d))): str(d) for d in range(10)
+        }
+        br_chars: list[tuple[float, str]] = []
+        for g in ruler_glyphs:
+            cx, cy = float(g[0]), float(g[1])
+            if br.y <= cy <= br.bottom and br.x <= cx <= br.right:
+                uv_key = tuple(round(float(v), 5) for v in g[4:8])
+                if uv_key in uv_to_digit:
+                    br_chars.append((cx, uv_to_digit[uv_key]))
+        br_chars.sort(key=lambda item: item[0])
+        labels: list[str] = []
+        cur = ""
+        prev_x = -1e9
+        for cx, ch in br_chars:
+            if cur and (cx - prev_x) > 10.0:
+                labels.append(cur)
+                cur = ch
+            else:
+                cur += ch
+            prev_x = cx
+        if cur:
+            labels.append(cur)
+        return labels
+
+    pickup_grid = BeatGrid(
+        sample_rate_hz=SR,
+        total_frames=total_frames,
+        nominal_bpm=bpm,
+        beats=tuple(pickup_beats),
+        first_downbeat_frame=2 * beat_frames,
+    )
+    assert _extract_bar_labels(pickup_grid) == ["1", "2", "3", "4"]
+
+    # Non-pickup baseline (first downbeat has bar_index=0) must also label ["1", "2", "3", "4"]
+    normal_beats = tuple(
+        BeatMarker(
+            sample_frame=i * beat_frames,
+            time_seconds=(i * beat_frames) / float(SR),
+            bar_index=i // 4,
+            beat_in_bar=(i % 4) + 1,
+            is_downbeat=(i % 4 == 0),
+        )
+        for i in range(16)
+    )
+    normal_grid = BeatGrid(
+        sample_rate_hz=SR,
+        total_frames=total_frames,
+        nominal_bpm=bpm,
+        beats=normal_beats,
+        first_downbeat_frame=0,
+    )
+    assert _extract_bar_labels(normal_grid) == ["1", "2", "3", "4"]

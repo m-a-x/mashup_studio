@@ -45,22 +45,22 @@ Wrap the multi-file `--onedir` or `--standalone` output directory with InnoSetup
 
 ```powershell
 iscc ^
+  "/DSIGN_ENABLED" ^
   "/DSourceDistDir=..\..\dist\mashup-studio" ^
   "/Smashup_signtool=signtool.exe sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /a $f" ^
   packaging\windows\mashup_studio.iss
 ```
 
 - Registers `.mashup` non-destructive project manifests to launch `mashup-studio.exe --project "%1"`.
-- **Secondary Drive Cache Relocation (`WIN_PD_OVERRIDE_*`)**: Mashup Studio resolves data, cache, and config paths through `platformdirs` (`>= 4.16`), automatically honoring `WIN_PD_OVERRIDE_*` environment variables (e.g., `WIN_PD_OVERRIDE_DATA_DIR`, `WIN_PD_OVERRIDE_CACHE_DIR`, `WIN_PD_OVERRIDE_CONFIG_DIR`) when Windows DJs move multi-gigabyte model checkpoints and separated stem caches onto secondary drives.
+- **Secondary Drive Cache Relocation (`WIN_PD_OVERRIDE_*`)**: Mashup Studio resolves data, cache, and config paths through `platformdirs` (`>= 4.16`), automatically honoring `platformdirs`'s Windows directory override environment variables (`WIN_PD_OVERRIDE_LOCAL_APPDATA` and `WIN_PD_OVERRIDE_APPDATA`) when Windows DJs move multi-gigabyte model checkpoints and separated stem caches onto secondary drives.
 
 ## 4. macOS Apple Silicon (arm64) Code Signing & Notarization
 
-Apple Gatekeeper requires Developer ID code signing with `--options runtime` (Hardened Runtime) and `--timestamp` on every nested `.dylib`, `.so`, `.framework`, and Mach-O executable before signing the outer `.app` bundle and `.dmg`:
+Apple Gatekeeper requires Developer ID code signing with `--options runtime` (Hardened Runtime) and `--timestamp` on every nested `.dylib`, `.so`, `.framework`, and Mach-O executable before signing the outer `Mashup Studio.app` bundle (emitted at `dist/Mashup Studio.app` by both Nuitka and PyInstaller `--onedir`) and `.dmg`:
 
 - Entitlements: `packaging/macos/entitlements.plist` grants:
   - `com.apple.security.cs.allow-unsigned-executable-memory`
   - `com.apple.security.cs.allow-jit`
-  - `com.apple.security.device.audio-input`
   - `com.apple.security.cs.disable-library-validation`
 - Signing, DMG creation, `notarytool`, and `stapler` script:
 

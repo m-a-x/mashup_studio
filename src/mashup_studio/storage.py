@@ -42,7 +42,7 @@ from mashup_studio.contracts import (
 )
 from mashup_studio.mir_harmony import parse_musical_key
 
-STORAGE_SCHEMA_VERSION: Final[int] = 1
+STORAGE_SCHEMA_VERSION: Final[int] = 2
 
 
 class _UnsetType:
@@ -110,6 +110,19 @@ def _as_float(value: object, field_name: str) -> float:
     result = float(value)
     if not math.isfinite(result):
         raise CacheIntegrityError(f"{field_name} must be finite, got {value!r}.")
+    return result
+
+
+def _as_lufs(value: object, field_name: str) -> float:
+    if value is None:
+        return -math.inf
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CacheIntegrityError(f"{field_name} must be float, got {type(value).__name__}.")
+    result = float(value)
+    if result == -math.inf:
+        return result
+    if not math.isfinite(result):
+        raise CacheIntegrityError(f"{field_name} must be finite or -inf, got {value!r}.")
     return result
 
 
@@ -303,6 +316,10 @@ def _row_to_record(row: sqlite3.Row) -> TrackAnalysisRecord:
             if key_analysis_raw is not None
             else None
         )
+        source_path_raw = row["source_path"] if "source_path" in tuple(row.keys()) else None
+        source_path = (
+            _as_str(source_path_raw, "source_path") if source_path_raw is not None else None
+        )
         track = SourceTrackRef(
             track_id=_as_str(row["track_id"], "track_id"),
             audio_sha256=validate_sha256(_as_str(row["audio_sha256"], "audio_sha256")),
@@ -310,11 +327,12 @@ def _row_to_record(row: sqlite3.Row) -> TrackAnalysisRecord:
             duration_frames=_as_int(row["duration_frames"], "duration_frames"),
             sample_rate_hz=_as_int(row["sample_rate_hz"], "sample_rate_hz"),
             channels=_as_int(row["channels"], "channels"),
-            integrated_lufs=_as_float(row["integrated_lufs"], "integrated_lufs"),
+            integrated_lufs=_as_lufs(row["integrated_lufs"], "integrated_lufs"),
             loudness_range_lu=_as_float(row["loudness_range_lu"], "loudness_range_lu"),
             beat_grid=beat_grid,
             phrases=phrases,
             key_analysis=key_analysis,
+            source_path=source_path,
         )
         return TrackAnalysisRecord(
             track=track,
@@ -541,6 +559,25 @@ class TrackAnalysisStore:
                     ),
                 )
 
+            if current_version < 2:
+                cols = {
+                    str(col_row["name"])
+                    for col_row in conn.execute("PRAGMA table_info(track_analyses);").fetchall()
+                }
+                if "source_path" not in cols:
+                    conn.execute("ALTER TABLE track_analyses ADD COLUMN source_path TEXT;")
+                conn.execute(
+                    """
+                    INSERT INTO schema_migrations (version, applied_at_utc, description)
+                    VALUES (?, ?, ?);
+                    """,
+                    (
+                        2,
+                        _utc_now_iso(),
+                        "Add optional source_path column to track_analyses",
+                    ),
+                )
+
     def close(self) -> None:
         """Close the underlying SQLite connection idempotently."""
         if not self._closed and self._conn is not None:
@@ -590,6 +627,7 @@ class TrackAnalysisStore:
                     audio_sha256,
                     track_id,
                     original_filename,
+                    source_path,
                     duration_frames,
                     sample_rate_hz,
                     channels,
@@ -605,10 +643,11 @@ class TrackAnalysisStore:
                     key_analysis_json,
                     created_at_utc,
                     updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(audio_sha256) DO UPDATE SET
                     track_id = excluded.track_id,
                     original_filename = excluded.original_filename,
+                    source_path = excluded.source_path,
                     duration_frames = excluded.duration_frames,
                     sample_rate_hz = excluded.sample_rate_hz,
                     channels = excluded.channels,
@@ -628,6 +667,7 @@ class TrackAnalysisStore:
                     digest,
                     track.track_id,
                     track.original_filename,
+                    track.source_path,
                     track.duration_frames,
                     track.sample_rate_hz,
                     track.channels,
@@ -660,6 +700,7 @@ class TrackAnalysisStore:
         beat_grid: BeatGrid | _UnsetType | None = _UNSET,
         phrases: Sequence[PhraseSegment] | _UnsetType = _UNSET,
         key_analysis: KeyAnalysis | _UnsetType | None = _UNSET,
+        source_path: str | _UnsetType | None = _UNSET,
     ) -> TrackAnalysisRecord | None:
         """Atomically update MIR fields on an existing stored track, returning None if absent."""
         digest = validate_sha256(audio_sha256, field_name="audio_sha256")
@@ -677,6 +718,9 @@ class TrackAnalysisStore:
             next_key_analysis = (
                 existing.key_analysis if isinstance(key_analysis, _UnsetType) else key_analysis
             )
+            next_source_path = (
+                existing.source_path if isinstance(source_path, _UnsetType) else source_path
+            )
 
             updated_track = SourceTrackRef(
                 track_id=existing.track_id,
@@ -690,6 +734,7 @@ class TrackAnalysisStore:
                 beat_grid=next_beat_grid,
                 phrases=next_phrases,
                 key_analysis=next_key_analysis,
+                source_path=next_source_path,
             )
             return self.upsert_track(updated_track)
 
@@ -792,8 +837,10 @@ class TrackAnalysisStore:
             target_key = parse_musical_key(compatible_with)
             prev_num = ((target_key.number - 2) % 12) + 1
             next_num = (target_key.number % 12) + 1
-            clauses.append("camelot_number IN (?, ?, ?)")
-            params.extend((prev_num, target_key.number, next_num))
+            clauses.append(
+                "(camelot_number = ? OR (camelot_ring = ? AND camelot_number IN (?, ?)))"
+            )
+            params.extend((target_key.number, target_key.ring.value, prev_num, next_num))
 
         if min_bpm is not None or max_bpm is not None:
             lo = MIN_BPM if min_bpm is None else _validate_bpm_bound(min_bpm, "min_bpm")

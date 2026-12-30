@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import struct
+import unicodedata
 import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
@@ -31,6 +33,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 # PySide6 MUST be imported before rendercanvas.qt so rendercanvas binds to PySide6.
 from rendercanvas.qt import QRenderWidget
+from rendercanvas.qt import loop as _rendercanvas_qt_loop
 
 from mashup_studio.contracts import (
     MIPMAP_SUMMARY_CHANNELS,
@@ -69,6 +72,19 @@ if TYPE_CHECKING:
     from mashup_studio.mipmap import MemoryMappedMipmap, MipmapSlice
 
 
+def _configure_rendercanvas_qt_loop() -> None:
+    """Use native Qt QTimer scheduling instead of rendercanvas's daemon CallLaterThread.
+
+    Prevents ``Error in CallLaterThread callback: Signal source has been deleted`` races
+    when windows are created/disposed sequentially or when ``QApplication`` shuts down.
+    """
+    if hasattr(_rendercanvas_qt_loop, "_use_call_later_via_thread"):
+        _rendercanvas_qt_loop._use_call_later_via_thread = False
+
+
+_configure_rendercanvas_qt_loop()
+
+
 # ---------------------------------------------------------------------------
 # Constants, Studio Palette, & Buffer Alignment Limits
 # ---------------------------------------------------------------------------
@@ -83,36 +99,225 @@ type MipmapLookup = (
 _MIN_BUFFER_BYTES: Final[int] = 256
 _RECT_INSTANCE_FLOATS: Final[int] = 16  # 4 * vec4<f32> = 64 bytes
 _RECT_INSTANCE_BYTES: Final[int] = _RECT_INSTANCE_FLOATS * 4
+_TEXT_INSTANCE_FLOATS: Final[int] = 12  # 3 * vec4<f32> = 48 bytes
+_TEXT_INSTANCE_BYTES: Final[int] = _TEXT_INSTANCE_FLOATS * 4
 _RECT_FRAME_UNIFORM_BYTES: Final[int] = 16  # 1 * vec4<f32>
 _WAVEFORM_UNIFORM_DATA_BYTES: Final[int] = 112  # 5 * vec4<f32> + 2 * vec4<u32>
 _WAVEFORM_UNIFORM_STRUCT: Final[struct.Struct] = struct.Struct("<20f8I")
 _MAX_FRAGMENT_REDUCE_ITERS: Final[int] = 64
 _WHEEL_ZOOM_BASE: Final[float] = 0.85
 
-# Dark studio palette (sRGB values in [0.0, 1.0])
-_BG_CLEAR_RGBA: Final[tuple[float, float, float, float]] = (0.062, 0.068, 0.082, 1.0)
-_RULER_BG_RGBA: Final[tuple[float, float, float, float]] = (0.085, 0.094, 0.114, 1.0)
-_BEAT_RULER_BG_RGBA: Final[tuple[float, float, float, float]] = (0.072, 0.080, 0.098, 1.0)
-_HEADER_BG_RGBA: Final[tuple[float, float, float, float]] = (0.098, 0.108, 0.132, 1.0)
-_HEADER_TRACK_BAR_RGBA: Final[tuple[float, float, float, float]] = (0.118, 0.130, 0.160, 1.0)
-_HEADER_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.180, 0.198, 0.238, 1.0)
-_LANE_BG_RGBA: Final[tuple[float, float, float, float]] = (0.078, 0.086, 0.104, 1.0)
-_LANE_SUB_BG_RGBA: Final[tuple[float, float, float, float]] = (0.072, 0.080, 0.096, 1.0)
-_LANE_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.145, 0.160, 0.192, 1.0)
-_LANE_AXIS_RGBA: Final[tuple[float, float, float, float]] = (0.175, 0.192, 0.230, 0.55)
-_CLIP_FILL_RGBA: Final[tuple[float, float, float, float]] = (0.102, 0.114, 0.138, 0.90)
-_CLIP_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.280, 0.318, 0.390, 0.85)
-_CLIP_SELECTED_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.780, 0.240, 1.0)
-_BEAT_LINE_RGBA: Final[tuple[float, float, float, float]] = (0.360, 0.400, 0.480, 0.34)
-_DOWNBEAT_LINE_RGBA: Final[tuple[float, float, float, float]] = (0.780, 0.830, 0.930, 0.78)
+# Crisp embedded 5x7 studio HUD bitmap font packed into a 256x48 R8Unorm atlas (32x4 cells of 8x12)
+_FONT_ATLAS_W: Final[int] = 256
+_FONT_ATLAS_H: Final[int] = 48
+_FONT_CELL_W: Final[int] = 8
+_FONT_CELL_H: Final[int] = 12
+_FONT_GLYPH_W: Final[int] = 5
+_FONT_GLYPH_H: Final[int] = 7
+_FONT_COLS: Final[int] = 32
+
+_FONT_5X7_ROWS: Final[dict[str, tuple[int, ...]]] = {
+    " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+    "!": (0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04),
+    "#": (0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00),
+    "%": (0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13),
+    "&": (0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D),
+    "'": (0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00),
+    "(": (0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02),
+    ")": (0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08),
+    "*": (0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00),
+    "+": (0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00),
+    ",": (0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08),
+    "-": (0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00),
+    ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C),
+    "/": (0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10),
+    "0": (0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E),
+    "1": (0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "2": (0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F),
+    "3": (0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E),
+    "4": (0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02),
+    "5": (0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E),
+    "6": (0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E),
+    "7": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08),
+    "8": (0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E),
+    "9": (0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x1C),
+    ":": (0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00),
+    ";": (0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08),
+    "=": (0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00),
+    "?": (0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04),
+    "A": (0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "B": (0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E),
+    "C": (0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E),
+    "D": (0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C),
+    "E": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F),
+    "F": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10),
+    "G": (0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E),
+    "H": (0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "I": (0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "J": (0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C),
+    "K": (0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11),
+    "L": (0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F),
+    "M": (0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11),
+    "N": (0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11),
+    "O": (0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "P": (0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10),
+    "Q": (0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D),
+    "R": (0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11),
+    "S": (0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E),
+    "T": (0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    "U": (0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "V": (0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04),
+    "W": (0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11),
+    "X": (0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11),
+    "Y": (0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04),
+    "Z": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F),
+    "[": (0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E),
+    "]": (0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E),
+    "_": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F),
+    "a": (0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F),
+    "b": (0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E),
+    "c": (0x00, 0x00, 0x0E, 0x10, 0x10, 0x10, 0x0E),
+    "d": (0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F),
+    "e": (0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E),
+    "f": (0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08),
+    "g": (0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E),
+    "h": (0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11),
+    "i": (0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E),
+    "j": (0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C),
+    "k": (0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12),
+    "l": (0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "m": (0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15),
+    "n": (0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11),
+    "o": (0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E),
+    "p": (0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10),
+    "q": (0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01),
+    "r": (0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10),
+    "s": (0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E),
+    "t": (0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06),
+    "u": (0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D),
+    "v": (0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04),
+    "w": (0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A),
+    "x": (0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11),
+    "y": (0x00, 0x11, 0x11, 0x0F, 0x01, 0x11, 0x0E),
+    "z": (0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F),
+    "|": (0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    "\u00b7": (0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00),
+    "\u2026": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15),
+}
+
+_FONT_CHAR_ORDER: Final[tuple[str, ...]] = tuple(_FONT_5X7_ROWS.keys())
+_FONT_CHAR_TO_SLOT: Final[dict[str, int]] = {ch: idx for idx, ch in enumerate(_FONT_CHAR_ORDER)}
+
+_STEM_DISPLAY_SHORT: Final[dict[StemKind, str]] = {
+    StemKind.FULL_MIX: "FULL MIX",
+    StemKind.DRUMS: "DRUMS",
+    StemKind.BASS: "BASS",
+    StemKind.OTHER: "MELODY",
+    StemKind.VOCALS: "VOCALS",
+    StemKind.LEAD_VOCALS: "LEAD VOX",
+    StemKind.BACKING_VOCALS: "BACK VOX",
+    StemKind.INSTRUMENTAL: "INST",
+    StemKind.GUITAR: "GUITAR",
+    StemKind.KEYS: "KEYS",
+}
+
+
+def _build_font_atlas_u8() -> NDArray[np.uint8]:
+    """Rasterize the embedded 5x7 studio bitmap font into a 256x48 R8Unorm atlas."""
+    atlas = np.zeros((_FONT_ATLAS_H, _FONT_ATLAS_W), dtype=np.uint8)
+    for slot, ch in enumerate(_FONT_CHAR_ORDER):
+        col = slot % _FONT_COLS
+        row = slot // _FONT_COLS
+        ox = col * _FONT_CELL_W + 1
+        oy = row * _FONT_CELL_H + 1
+        bits_rows = _FONT_5X7_ROWS[ch]
+        for ry, bits in enumerate(bits_rows):
+            for rx in range(_FONT_GLYPH_W):
+                if bits & (1 << (_FONT_GLYPH_W - 1 - rx)):
+                    atlas[oy + ry, ox + rx] = 255
+    return np.ascontiguousarray(atlas, dtype=np.uint8)
+
+
+def _glyph_uv_rect(ch: str) -> tuple[float, float, float, float]:
+    slot = _FONT_CHAR_TO_SLOT.get(ch)
+    if slot is None:
+        slot = _FONT_CHAR_TO_SLOT.get(ch.upper(), _FONT_CHAR_TO_SLOT[" "])
+    col = slot % _FONT_COLS
+    row = slot // _FONT_COLS
+    x0 = float(col * _FONT_CELL_W + 1)
+    y0 = float(row * _FONT_CELL_H + 1)
+    x1 = x0 + float(_FONT_GLYPH_W)
+    y1 = y0 + float(_FONT_GLYPH_H)
+    return (
+        x0 / float(_FONT_ATLAS_W),
+        y0 / float(_FONT_ATLAS_H),
+        x1 / float(_FONT_ATLAS_W),
+        y1 / float(_FONT_ATLAS_H),
+    )
+
+
+def _sanitize_hud_text(text: str) -> str:
+    """Fold Unicode diacritics into ASCII studio glyphs and collapse whitespace cleanly."""
+    normalized = unicodedata.normalize("NFKD", text)
+    out_chars: list[str] = []
+    for ch in normalized:
+        if unicodedata.combining(ch):
+            continue
+        if ch in _FONT_CHAR_TO_SLOT or ch.upper() in _FONT_CHAR_TO_SLOT:
+            out_chars.append(ch)
+        elif ch.isspace():
+            out_chars.append(" ")
+        else:
+            out_chars.append(" ")
+    return re.sub(r"\s+", " ", "".join(out_chars)).strip()
+
+
+def _short_track_display_name(filename: str) -> str:
+    """Derive a clean uppercase studio track header name from a filename."""
+    stem = filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if "." in stem:
+        stem = stem.rsplit(".", 1)[0]
+    cleaned = stem.replace("_", " ").replace("-", " ").strip()
+    folded = _sanitize_hud_text(cleaned)
+    return folded.upper() if folded else "TRACK"
+
+
+# Obsidian dark studio palette (sRGB values in [0.0, 1.0])
+_BG_CLEAR_RGBA: Final[tuple[float, float, float, float]] = (0.047, 0.055, 0.074, 1.0)
+_RULER_BG_RGBA: Final[tuple[float, float, float, float]] = (0.072, 0.084, 0.112, 1.0)
+_BEAT_RULER_BG_RGBA: Final[tuple[float, float, float, float]] = (0.058, 0.068, 0.092, 1.0)
+_HEADER_BG_RGBA: Final[tuple[float, float, float, float]] = (0.078, 0.090, 0.120, 1.0)
+_HEADER_TRACK_BAR_RGBA: Final[tuple[float, float, float, float]] = (0.102, 0.118, 0.156, 1.0)
+_HEADER_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.165, 0.192, 0.248, 1.0)
+_LANE_BG_RGBA: Final[tuple[float, float, float, float]] = (0.062, 0.072, 0.096, 1.0)
+_LANE_SUB_BG_RGBA: Final[tuple[float, float, float, float]] = (0.055, 0.064, 0.085, 1.0)
+_LANE_ALT_BAR_RGBA: Final[tuple[float, float, float, float]] = (0.092, 0.108, 0.145, 0.22)
+_LANE_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.135, 0.156, 0.200, 1.0)
+_LANE_AXIS_RGBA: Final[tuple[float, float, float, float]] = (0.175, 0.200, 0.255, 0.55)
+_CLIP_FILL_RGBA: Final[tuple[float, float, float, float]] = (0.088, 0.102, 0.134, 0.90)
+_CLIP_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.260, 0.308, 0.398, 0.85)
+_CLIP_SELECTED_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.985, 0.785, 0.220, 1.0)
+_BEAT_LINE_RGBA: Final[tuple[float, float, float, float]] = (0.340, 0.392, 0.490, 0.30)
+_DOWNBEAT_LINE_RGBA: Final[tuple[float, float, float, float]] = (0.760, 0.830, 0.950, 0.72)
 _WARP_STEM_RGBA: Final[tuple[float, float, float, float]] = (0.960, 0.680, 0.180, 0.88)
 _WARP_PIN_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.720, 0.180, 1.0)
-_WARP_PIN_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.080, 0.080, 0.090, 1.0)
+_WARP_PIN_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.060, 0.065, 0.080, 1.0)
 _WARP_PIN_ACTIVE_RGBA: Final[tuple[float, float, float, float]] = (1.000, 0.940, 0.340, 1.0)
 _WARP_PIN_ACTIVE_BORDER_RGBA: Final[tuple[float, float, float, float]] = (1.000, 1.000, 1.000, 1.0)
 _SNAP_GUIDE_RGBA: Final[tuple[float, float, float, float]] = (0.180, 0.960, 0.780, 0.96)
-_PLAYHEAD_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.280, 0.320, 1.0)
-_PLAYHEAD_CAP_RGBA: Final[tuple[float, float, float, float]] = (1.000, 0.340, 0.380, 1.0)
+_PLAYHEAD_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.280, 0.340, 1.0)
+_PLAYHEAD_CAP_RGBA: Final[tuple[float, float, float, float]] = (1.000, 0.340, 0.400, 1.0)
+
+_TEXT_PRIMARY_RGBA: Final[tuple[float, float, float, float]] = (0.945, 0.965, 0.992, 0.96)
+_TEXT_META_RGBA: Final[tuple[float, float, float, float]] = (0.580, 0.775, 0.985, 0.92)
+_TEXT_MUTED_RGBA: Final[tuple[float, float, float, float]] = (0.560, 0.630, 0.745, 0.86)
+_TEXT_DIM_RGBA: Final[tuple[float, float, float, float]] = (0.390, 0.450, 0.555, 0.78)
+_TEXT_BAR_NUM_RGBA: Final[tuple[float, float, float, float]] = (0.740, 0.805, 0.910, 0.90)
+_TEXT_PHRASE_RGBA: Final[tuple[float, float, float, float]] = (0.985, 0.992, 1.000, 0.96)
+_TEXT_MUTE_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.740, 0.200, 0.95)
+_TEXT_SOLO_RGBA: Final[tuple[float, float, float, float]] = (0.240, 0.780, 0.980, 0.95)
+_TEXT_KILL_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.420, 0.420, 0.96)
+_TEXT_CARVE_RGBA: Final[tuple[float, float, float, float]] = (0.760, 0.620, 0.980, 0.94)
 
 _SHAPE_ROUNDED_RECT: Final[float] = 0.0
 _SHAPE_VERTICAL_LINE: Final[float] = 1.0
@@ -530,6 +735,89 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 """
 
+_TEXT_WGSL: Final[str] = """
+struct TextFrameUniforms {
+    viewport: vec4<f32>, // (logical_w, logical_h, pixel_ratio, is_srgb_target)
+};
+
+struct GlyphInstance {
+    rect_px: vec4<f32>,  // (x, y, w, h) logical px
+    uv_rect: vec4<f32>,  // (u0, v0, u1, v1) normalized atlas UV
+    rgba: vec4<f32>,     // (r, g, b, a) sRGB
+};
+
+@group(0) @binding(0) var<uniform> frame_u: TextFrameUniforms;
+@group(0) @binding(1) var<storage, read> glyphs: array<GlyphInstance>;
+@group(0) @binding(2) var font_tex: texture_2d<f32>;
+@group(0) @binding(3) var font_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) rgba: vec4<f32>,
+};
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_channel_to_linear(rgb.r),
+        srgb_channel_to_linear(rgb.g),
+        srgb_channel_to_linear(rgb.b),
+    );
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> VsOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let q = quad[vid];
+    let g = glyphs[iid];
+    let log_w = max(frame_u.viewport.x, 1.0);
+    let log_h = max(frame_u.viewport.y, 1.0);
+    let px = g.rect_px.xy + q * g.rect_px.zw;
+
+    var out: VsOut;
+    out.pos = vec4<f32>(
+        (px.x / log_w) * 2.0 - 1.0,
+        1.0 - (px.y / log_h) * 2.0,
+        0.0,
+        1.0,
+    );
+    out.uv = mix(g.uv_rect.xy, g.uv_rect.zw, q);
+    out.rgba = g.rgba;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = textureSample(font_tex, font_samp, in.uv).r;
+    let alpha = in.rgba.a * cov;
+    if (alpha <= 0.02) {
+        discard;
+    }
+    var rgb = clamp(in.rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (frame_u.viewport.w > 0.5) {
+        rgb = srgb_to_linear(rgb);
+    }
+    return vec4<f32>(rgb, alpha);
+}
+"""
+
 
 # ---------------------------------------------------------------------------
 # WebGPU Device Creation & Mipmap Lookup Helpers
@@ -677,6 +965,7 @@ class TimelineGpuEngine:
         self._color_format = str(color_format)
         self._is_srgb_target = self._color_format.lower().endswith("-srgb")
         self._disposed = False
+        self._show_empty_placeholder = True
 
         # Dynamic uniform offset alignment (always >= 256 B)
         min_align = int(device.limits.get("min-uniform-buffer-offset-alignment", 256))
@@ -722,6 +1011,35 @@ class TimelineGpuEngine:
             usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
             label="timeline_warp_knots",
         )
+        self._text_storage_cap = 16_384
+        self._text_storage_buf = device.create_buffer(
+            size=self._text_storage_cap,
+            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            label="timeline_text_glyphs",
+        )
+
+        # Upload embedded 5x7 studio bitmap font atlas once (256x48 R8Unorm, 12 KiB)
+        atlas_u8 = _build_font_atlas_u8()
+        self._font_texture = device.create_texture(
+            size=(_FONT_ATLAS_W, _FONT_ATLAS_H, 1),
+            format=wgpu.TextureFormat.r8unorm,
+            usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
+            label="timeline_hud_font_atlas",
+        )
+        device.queue.write_texture(
+            {"texture": self._font_texture, "mip_level": 0, "origin": (0, 0, 0)},
+            atlas_u8,
+            {"offset": 0, "bytes_per_row": _FONT_ATLAS_W, "rows_per_image": _FONT_ATLAS_H},
+            (_FONT_ATLAS_W, _FONT_ATLAS_H, 1),
+        )
+        self._font_view = self._font_texture.create_view()
+        self._font_sampler = device.create_sampler(
+            mag_filter=wgpu.FilterMode.nearest,
+            min_filter=wgpu.FilterMode.nearest,
+            address_mode_u=wgpu.AddressMode.clamp_to_edge,
+            address_mode_v=wgpu.AddressMode.clamp_to_edge,
+            label="timeline_hud_font_sampler",
+        )
 
         # Compile inline WGSL modules and build immutable pipelines & layouts
         self._rect_shader = device.create_shader_module(
@@ -731,6 +1049,10 @@ class TimelineGpuEngine:
         self._wf_shader = device.create_shader_module(
             code=_WAVEFORM_WGSL,
             label="timeline_waveform_wgsl",
+        )
+        self._text_shader = device.create_shader_module(
+            code=_TEXT_WGSL,
+            label="timeline_text_wgsl",
         )
 
         self._rect_bgl = device.create_bind_group_layout(
@@ -772,6 +1094,34 @@ class TimelineGpuEngine:
             ],
             label="timeline_waveform_bgl",
         )
+        self._text_bgl = device.create_bind_group_layout(
+            entries=[
+                {
+                    "binding": 0,
+                    "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
+                    "buffer": {"type": wgpu.BufferBindingType.uniform},
+                },
+                {
+                    "binding": 1,
+                    "visibility": wgpu.ShaderStage.VERTEX,
+                    "buffer": {"type": wgpu.BufferBindingType.read_only_storage},
+                },
+                {
+                    "binding": 2,
+                    "visibility": wgpu.ShaderStage.FRAGMENT,
+                    "texture": {
+                        "sample_type": wgpu.TextureSampleType.float,
+                        "view_dimension": wgpu.TextureViewDimension.d2,
+                    },
+                },
+                {
+                    "binding": 3,
+                    "visibility": wgpu.ShaderStage.FRAGMENT,
+                    "sampler": {"type": wgpu.SamplerBindingType.filtering},
+                },
+            ],
+            label="timeline_text_bgl",
+        )
 
         blend_state: dict[str, object] = {
             "color": {
@@ -810,8 +1160,21 @@ class TimelineGpuEngine:
             label="timeline_waveform_pipeline",
         )
 
+        self._text_pipeline = device.create_render_pipeline(
+            layout=device.create_pipeline_layout(bind_group_layouts=[self._text_bgl]),
+            vertex={"module": self._text_shader, "entry_point": "vs_main", "buffers": []},
+            primitive={"topology": wgpu.PrimitiveTopology.triangle_list},
+            fragment={
+                "module": self._text_shader,
+                "entry_point": "fs_main",
+                "targets": [{"format": self._color_format, "blend": blend_state}],
+            },
+            label="timeline_text_pipeline",
+        )
+
         self._rect_bg = self._create_rect_bind_group()
         self._wf_bg = self._create_wf_bind_group()
+        self._text_bg = self._create_text_bind_group()
 
     @property
     def device(self) -> wgpu.GPUDevice:
@@ -838,6 +1201,13 @@ class TimelineGpuEngine:
     @property
     def is_disposed(self) -> bool:
         return self._disposed
+
+    @property
+    def show_empty_placeholder(self) -> bool:
+        return self._show_empty_placeholder
+
+    def set_show_empty_placeholder(self, enabled: bool) -> None:
+        self._show_empty_placeholder = bool(enabled)
 
     def _create_rect_bind_group(self) -> wgpu.GPUBindGroup:
         return self._device.create_bind_group(
@@ -895,6 +1265,38 @@ class TimelineGpuEngine:
             label="timeline_wf_bg",
         )
 
+    def _create_text_bind_group(self) -> wgpu.GPUBindGroup:
+        return self._device.create_bind_group(
+            layout=self._text_bgl,
+            entries=[
+                {
+                    "binding": 0,
+                    "resource": {
+                        "buffer": self._rect_frame_uniform_buf,
+                        "offset": 0,
+                        "size": _RECT_FRAME_UNIFORM_BYTES,
+                    },
+                },
+                {
+                    "binding": 1,
+                    "resource": {
+                        "buffer": self._text_storage_buf,
+                        "offset": 0,
+                        "size": self._text_storage_cap,
+                    },
+                },
+                {
+                    "binding": 2,
+                    "resource": self._font_view,
+                },
+                {
+                    "binding": 3,
+                    "resource": self._font_sampler,
+                },
+            ],
+            label="timeline_text_bg",
+        )
+
     def _ensure_rect_storage(self, needed_bytes: int) -> None:
         if needed_bytes <= self._rect_storage_cap:
             return
@@ -907,6 +1309,19 @@ class TimelineGpuEngine:
         )
         self._rect_storage_cap = new_cap
         self._rect_bg = self._create_rect_bind_group()
+
+    def _ensure_text_storage(self, needed_bytes: int) -> None:
+        if needed_bytes <= self._text_storage_cap:
+            return
+        new_cap = _next_capacity(needed_bytes, self._text_storage_cap)
+        self._text_storage_buf.destroy()
+        self._text_storage_buf = self._device.create_buffer(
+            size=new_cap,
+            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            label="timeline_text_glyphs",
+        )
+        self._text_storage_cap = new_cap
+        self._text_bg = self._create_text_bind_group()
 
     def _ensure_wf_buffers(
         self,
@@ -1290,7 +1705,7 @@ class TimelineGpuEngine:
                                 4.0,
                                 max(4.0, min(10.0, vis_h * 0.45)),
                             ),
-                            (0.66, 0.76, 0.92, 0.90),
+                            (0.46, 0.54, 0.68, 0.76),
                             radius_px=1.0,
                         )
 
@@ -1319,6 +1734,22 @@ class TimelineGpuEngine:
             center_y = lane.y + 0.5 * lane.height
             if rulers_bottom < center_y < logical_h:
                 _push(bg_rects, (lane.x, center_y, lane.width, 1.0), _LANE_AXIS_RGBA)
+
+            # Subtle alternating 4-bar phrase band shading on lane background
+            if ref_track is not None and ref_track.beat_grid is not None:
+                downbeats = ref_track.beat_grid.downbeats
+                if len(downbeats) >= 5:
+                    for db_i in range(4, len(downbeats), 8):
+                        start_db = downbeats[db_i].sample_frame + ref_shift
+                        end_db = (
+                            downbeats[db_i + 4].sample_frame + ref_shift
+                            if db_i + 4 < len(downbeats)
+                            else ref_track.duration_frames + ref_shift
+                        )
+                        ax0 = max(lane.x, vp.frame_to_x(float(start_db)))
+                        ax1 = min(lane.right, vp.frame_to_x(float(end_db)))
+                        if ax1 - ax0 >= 2.0:
+                            _push(bg_rects, (ax0, vis_y, ax1 - ax0, vis_h), _LANE_ALT_BAR_RGBA)
 
             # Clip backdrop boxes & foreground selection borders + WarpAnchor markers
             for layer in lane.layers:
@@ -1442,7 +1873,387 @@ class TimelineGpuEngine:
                 kind=_SHAPE_PLAYHEAD_CAP,
             )
 
+        # 7. Subtle studio onboarding card when workspace is completely empty
+        if self._show_empty_placeholder and not state.manifest.tracks and not state.manifest.clips:
+            area_w = max(0.0, logical_w - pr.x)
+            area_h = max(0.0, logical_h - cfg.rulers_total_height_px)
+            if area_w >= 260.0 and area_h >= 120.0:
+                card_w = min(460.0, area_w - 40.0)
+                card_h = min(108.0, area_h - 32.0)
+                card_x = pr.x + 0.5 * (area_w - card_w)
+                card_y = cfg.rulers_total_height_px + 0.5 * (area_h - card_h)
+                _push(
+                    lane_fg_rects,
+                    (card_x, card_y, card_w, card_h),
+                    (0.072, 0.088, 0.125, 0.92),
+                    (0.165, 0.215, 0.315, 0.95),
+                    border_px=1.0,
+                    radius_px=8.0,
+                )
+                # Subtle top cyan accent bar inside empty onboarding card
+                _push(
+                    lane_fg_rects,
+                    (card_x + 16.0, card_y + 1.0, card_w - 32.0, 2.0),
+                    (0.220, 0.740, 0.970, 0.55),
+                    radius_px=1.0,
+                )
+
         return (bg_rects, lane_fg_rects, ruler_fg_rects)
+
+    def _build_text_instances(
+        self,
+        state: TimelineState,
+        vp: TimelineViewport,
+        layout: TimelineLayout,
+        *,
+        logical_w: float,
+        logical_h: float,
+    ) -> tuple[list[tuple[float, ...]], list[tuple[float, ...]], list[tuple[float, ...]]]:
+        """Build crisp studio HUD text glyph instances for left headers, rulers, & empty state."""
+        header_glyphs: list[tuple[float, ...]] = []
+        ruler_glyphs: list[tuple[float, ...]] = []
+        empty_glyphs: list[tuple[float, ...]] = []
+
+        def _emit_text(
+            target: list[tuple[float, ...]],
+            text: str,
+            x: float,
+            y: float,
+            rgba: tuple[float, float, float, float],
+            *,
+            max_width_px: float,
+            scale: float = 1.0,
+        ) -> float:
+            cleaned = _sanitize_hud_text(text)
+            if not cleaned or max_width_px < (_FONT_GLYPH_W * scale):
+                return x
+            gw = _FONT_GLYPH_W * scale
+            gh = _FONT_GLYPH_H * scale
+            adv = (_FONT_GLYPH_W + 1.0) * scale
+            max_chars = int((max_width_px + scale) // adv)
+            if max_chars <= 0:
+                return x
+            render_str = cleaned
+            if len(render_str) > max_chars:
+                if max_chars >= 2:
+                    render_str = render_str[: max_chars - 1].rstrip() + "\u2026"
+                else:
+                    render_str = render_str[:max_chars]
+
+            cx = float(math.floor(x))
+            cy = float(math.floor(y))
+            for ch in render_str:
+                if ch != " ":
+                    u0, v0, u1, v1 = _glyph_uv_rect(ch)
+                    target.append((cx, cy, gw, gh, u0, v0, u1, v1, *rgba))
+                cx += adv
+            return cx
+
+        cfg = layout.config
+        pr = layout.phrase_ruler_rect
+        br = layout.beat_ruler_rect
+        rulers_bottom = cfg.rulers_total_height_px
+        header_w = pr.x
+
+        # 1. Top-left corner ruler captions (PHRASE / BARS)
+        if header_w >= 48.0:
+            corner_max_w = max(0.0, header_w - 20.0)
+            if pr.height >= 12.0:
+                _emit_text(
+                    header_glyphs,
+                    "PHRASE",
+                    10.0,
+                    pr.y + max(2.0, (pr.height - _FONT_GLYPH_H) * 0.5),
+                    _TEXT_MUTED_RGBA,
+                    max_width_px=corner_max_w,
+                )
+            if br.height >= 12.0:
+                _emit_text(
+                    header_glyphs,
+                    "BARS",
+                    10.0,
+                    br.y + max(2.0, (br.height - _FONT_GLYPH_H) * 0.5),
+                    _TEXT_DIM_RGBA,
+                    max_width_px=corner_max_w,
+                )
+
+        # 2. Phrase Ruler section names (left-aligned cleanly inside each phrase pill)
+        ref_track = state.reference_track()
+        primary_clip_by_track: dict[str, StemClip] = {}
+        for clip in state.manifest.clips:
+            if clip.track_id not in primary_clip_by_track or clip.stem_kind is StemKind.FULL_MIX:
+                primary_clip_by_track[clip.track_id] = clip
+
+        if ref_track is not None:
+            ref_clip_off = state.reference_clip_offset_frames(ref_track.track_id)
+            ref_slip = (
+                ref_track.beat_grid.slip_offset_frames if ref_track.beat_grid is not None else 0
+            )
+            ref_shift = ref_clip_off + ref_slip
+            for phrase in ref_track.phrases:
+                x0 = vp.frame_to_x(float(phrase.start_frame + ref_shift))
+                x1 = vp.frame_to_x(float(phrase.end_frame + ref_shift))
+                cx0 = max(pr.x, x0)
+                cx1 = min(pr.right, x1)
+                block_w = cx1 - cx0
+                if block_w < 26.0:
+                    continue
+                label_txt = phrase.label.value.upper()
+                # Reserve midpoint area on wide blocks so left-aligned labels stay crisp & clear
+                avail_w = min(block_w - 14.0, max(24.0, block_w * 0.44 - 6.0))
+                _emit_text(
+                    ruler_glyphs,
+                    label_txt,
+                    cx0 + 7.0,
+                    pr.y + max(3.0, (pr.height - _FONT_GLYPH_H) * 0.5),
+                    _TEXT_PHRASE_RGBA,
+                    max_width_px=avail_w,
+                )
+
+            # 3. Beat Ruler bar numbers (dynamically thinned to avoid crowding/overlap)
+            if ref_track.beat_grid is not None and br.height >= 10.0:
+                ref_primary = primary_clip_by_track.get(ref_track.track_id)
+                bar1_index = next(
+                    (b.bar_index for b in ref_track.beat_grid.beats if b.is_downbeat),
+                    0,
+                )
+                ph_x = vp.frame_to_x(float(state.playhead_frame))
+                last_right = br.x - 100.0
+                for tl_frame, beat in mapped_beat_timeline_frames(ref_track.beat_grid, ref_primary):
+                    if not beat.is_downbeat:
+                        continue
+                    bx = vp.frame_to_x(tl_frame)
+                    if bx < br.x or bx > br.right - 14.0:
+                        continue
+                    label_x = bx + 4.0
+                    if label_x < last_right + 14.0:
+                        continue
+                    # Avoid colliding directly with playhead red line
+                    if abs(label_x - ph_x) < 8.0 or abs(bx - ph_x) < 4.0:
+                        continue
+                    bar_str = str((beat.bar_index - bar1_index) + 1)
+                    end_x = _emit_text(
+                        ruler_glyphs,
+                        bar_str,
+                        label_x,
+                        br.y + max(2.0, (br.height - _FONT_GLYPH_H) * 0.5),
+                        _TEXT_BAR_NUM_RGBA,
+                        max_width_px=max(0.0, br.right - label_x - 2.0),
+                    )
+                    last_right = end_x
+
+        # 4. Left Track & Stem Sub-Lane Header Labels (strictly inside x <= header_w - 30!)
+        tracks_by_id = {t.track_id: t for t in state.manifest.tracks}
+        for lane in layout.lanes:
+            if lane.header_width < 46.0:
+                continue
+            if lane.bottom <= rulers_bottom or lane.y >= logical_h:
+                continue
+            vis_y = max(rulers_bottom, lane.y)
+            vis_h = min(logical_h, lane.bottom) - vis_y
+            if vis_h < 14.0:
+                continue
+
+            track = tracks_by_id.get(lane.track_id)
+            text_x = lane.header_x + 14.0
+            # Keep right edge [header_w - 32 .. header_w] clear for mode bars & scissor!
+            safe_max_w = max(0.0, lane.header_width - 46.0)
+
+            if lane.is_track_header:
+                title = (
+                    _short_track_display_name(track.original_filename)
+                    if track is not None
+                    else lane.track_id.upper()
+                )
+                _emit_text(
+                    header_glyphs,
+                    title,
+                    text_x,
+                    vis_y + max(3.0, (vis_h - _FONT_GLYPH_H) * 0.5),
+                    _TEXT_PRIMARY_RGBA,
+                    max_width_px=safe_max_w,
+                )
+                continue
+
+            if lane.display_mode is LaneDisplayMode.EXPANDED_STACKED:
+                stem_name = (
+                    _STEM_DISPLAY_SHORT.get(lane.stem_kind, lane.stem_kind.value.upper())
+                    if lane.stem_kind is not None
+                    else "STEM"
+                )
+                badge_col = (
+                    STEM_BADGE_COLORS_RGBA.get(lane.stem_kind, _TEXT_PRIMARY_RGBA)
+                    if lane.stem_kind is not None
+                    else _TEXT_PRIMARY_RGBA
+                )
+                # Blend stem color 45% toward pure white for crisp readability on dark obsidian
+                stem_txt_col = (
+                    min(1.0, badge_col[0] * 0.55 + 0.45),
+                    min(1.0, badge_col[1] * 0.55 + 0.45),
+                    min(1.0, badge_col[2] * 0.55 + 0.45),
+                    0.96,
+                )
+                line1_y = vis_y + min(11.0, max(4.0, vis_h * 0.22))
+                _emit_text(
+                    header_glyphs,
+                    stem_name,
+                    text_x,
+                    line1_y,
+                    stem_txt_col,
+                    max_width_px=safe_max_w,
+                )
+                if vis_h >= 34.0:
+                    line2_y = line1_y + 13.0
+                    if not lane.layers:
+                        _emit_text(
+                            header_glyphs,
+                            "EMPTY",
+                            text_x,
+                            line2_y,
+                            _TEXT_DIM_RGBA,
+                            max_width_px=safe_max_w,
+                        )
+                    else:
+                        tag_txt, tag_col = self._clip_status_badge(lane.layers[0].clip)
+                        _emit_text(
+                            header_glyphs,
+                            tag_txt,
+                            text_x,
+                            line2_y,
+                            tag_col,
+                            max_width_px=safe_max_w,
+                        )
+                continue
+
+            # Collapsed or Overlaid Track Lane
+            title = (
+                _short_track_display_name(track.original_filename)
+                if track is not None
+                else lane.track_id.upper()
+            )
+            line1_y = vis_y + 10.0
+            _emit_text(
+                header_glyphs,
+                title,
+                text_x,
+                line1_y,
+                _TEXT_PRIMARY_RGBA,
+                max_width_px=safe_max_w,
+            )
+
+            if vis_h >= 34.0 and track is not None:
+                meta_parts: list[str] = []
+                if track.beat_grid is not None:
+                    meta_parts.append(f"{track.beat_grid.nominal_bpm:.0f}BPM")
+                if track.key_analysis is not None:
+                    meta_parts.append(track.key_analysis.camelot.code)
+                meta_str = " \u00b7 ".join(meta_parts) if meta_parts else "UNANALYZED"
+                _emit_text(
+                    header_glyphs,
+                    meta_str,
+                    text_x,
+                    line1_y + 13.0,
+                    _TEXT_META_RGBA,
+                    max_width_px=safe_max_w,
+                )
+
+            if vis_h >= 50.0:
+                if lane.is_overlaid and len(lane.layers) > 1:
+                    sub_txt = f"{len(lane.layers)} STEMS"
+                    sub_col = _TEXT_MUTED_RGBA
+                elif lane.layers:
+                    primary = lane.layers[0].clip
+                    stem_short = _STEM_DISPLAY_SHORT.get(
+                        primary.stem_kind, primary.stem_kind.value.upper()
+                    )
+                    tag_txt, tag_col = self._clip_status_badge(primary)
+                    sub_txt = stem_short if tag_txt == "ACTIVE" else f"{stem_short[:4]} {tag_txt}"
+                    sub_col = _TEXT_MUTED_RGBA if tag_txt == "ACTIVE" else tag_col
+                else:
+                    sub_txt = "NO CLIPS"
+                    sub_col = _TEXT_DIM_RGBA
+                _emit_text(
+                    header_glyphs,
+                    sub_txt,
+                    text_x,
+                    line1_y + 27.0,
+                    sub_col,
+                    max_width_px=safe_max_w,
+                )
+
+        # 5. Empty-workspace onboarding copy centered inside empty lane card
+        if self._show_empty_placeholder and not state.manifest.tracks and not state.manifest.clips:
+            area_w = max(0.0, logical_w - pr.x)
+            area_h = max(0.0, logical_h - rulers_bottom)
+            if area_w >= 260.0 and area_h >= 120.0:
+                card_w = min(460.0, area_w - 40.0)
+                card_h = min(108.0, area_h - 32.0)
+                card_x = pr.x + 0.5 * (area_w - card_w)
+                card_y = rulers_bottom + 0.5 * (area_h - card_h)
+                inner_max_w = max(0.0, card_w - 32.0)
+
+                def _emit_centered(
+                    line_txt: str,
+                    line_y: float,
+                    rgba: tuple[float, float, float, float],
+                    *,
+                    scale: float = 1.0,
+                ) -> None:
+                    adv = (_FONT_GLYPH_W + 1.0) * scale
+                    w_px = min(inner_max_w, max(0.0, len(line_txt) * adv - scale))
+                    lx = card_x + 0.5 * (card_w - w_px)
+                    _emit_text(
+                        empty_glyphs,
+                        line_txt,
+                        lx,
+                        line_y,
+                        rgba,
+                        max_width_px=inner_max_w,
+                        scale=scale,
+                    )
+
+                _emit_centered(
+                    "MASHUP STUDIO WORKSPACE",
+                    card_y + 20.0,
+                    _TEXT_PRIMARY_RGBA,
+                    scale=2.0 if card_w >= 340.0 else 1.0,
+                )
+                _emit_centered(
+                    "DROP WAV / FLAC / MP3 HERE OR PRESS CTRL+I TO IMPORT",
+                    card_y + (50.0 if card_w >= 340.0 else 40.0),
+                    _TEXT_META_RGBA,
+                    scale=1.0,
+                )
+                _emit_centered(
+                    "CLICK DEMO IN TOP BAR FOR A 4-STEM MASHUP  \u00b7  F1 SHORTCUTS",
+                    card_y + (72.0 if card_w >= 340.0 else 60.0),
+                    _TEXT_MUTED_RGBA,
+                    scale=1.0,
+                )
+
+        return (header_glyphs, ruler_glyphs, empty_glyphs)
+
+    @staticmethod
+    def _clip_status_badge(clip: StemClip) -> tuple[str, tuple[float, float, float, float]]:
+        if clip.muted:
+            return ("MUTED", _TEXT_MUTE_RGBA)
+        if clip.solo:
+            return ("SOLO", _TEXT_SOLO_RGBA)
+        iso = clip.isolator
+        if iso.low_kill or iso.mid_kill or iso.high_kill:
+            kills = (
+                ("L" if iso.low_kill else "")
+                + ("M" if iso.mid_kill else "")
+                + ("H" if iso.high_kill else "")
+            )
+            return (f"KILL {kills}", _TEXT_KILL_RGBA)
+        if clip.pitch_shift.semitone_interval != 0:
+            return (f"{clip.pitch_shift.semitone_interval:+d} ST", _TEXT_META_RGBA)
+        if iso.vocal_pocket_carve_db < -0.1:
+            return (f"CARVE {iso.vocal_pocket_carve_db:.0f}", _TEXT_CARVE_RGBA)
+        if iso.high_pass_enabled:
+            return ("HPF 100", _TEXT_META_RGBA)
+        return ("ACTIVE", _TEXT_MUTED_RGBA)
 
     def render_to_texture_view(
         self,
@@ -1574,6 +2385,23 @@ class TimelineGpuEngine:
             self._ensure_rect_storage(len(rect_bytes))
             self._device.queue.write_buffer(self._rect_storage_buf, 0, rect_bytes)
 
+        header_glyphs, ruler_glyphs, empty_glyphs = self._build_text_instances(
+            state,
+            render_vp,
+            layout,
+            logical_w=log_w,
+            logical_h=log_h,
+        )
+        n_hdr_glyphs = len(header_glyphs)
+        n_ruler_glyphs = len(ruler_glyphs)
+        n_empty_glyphs = len(empty_glyphs)
+        all_glyphs = header_glyphs + ruler_glyphs + empty_glyphs
+        if all_glyphs:
+            glyph_arr = np.asarray(all_glyphs, dtype=np.float32)
+            glyph_bytes = np.ascontiguousarray(glyph_arr, dtype=np.float32).tobytes()
+            self._ensure_text_storage(len(glyph_bytes))
+            self._device.queue.write_buffer(self._text_storage_buf, 0, glyph_bytes)
+
         phys_w = max(1, round(log_w * dpr))
         phys_h = max(1, round(log_h * dpr))
         raw_sc_x = max(0, math.floor(layout.phrase_ruler_rect.x * dpr))
@@ -1581,7 +2409,7 @@ class TimelineGpuEngine:
         has_timeline_x = raw_sc_x < phys_w
         has_lane_area = has_timeline_x and (raw_sc_y < phys_h)
 
-        # Single WebGPU render pass: Backgrounds -> Waveforms -> Lane Overlays -> Ruler/Playhead
+        # Single WebGPU render pass: Backgrounds -> Waveforms -> Lane Overlays -> Ruler/Text
         encoder = self._device.create_command_encoder(label="timeline_frame_encoder")
         rpass = encoder.begin_render_pass(
             color_attachments=[
@@ -1615,8 +2443,28 @@ class TimelineGpuEngine:
                 rpass.set_pipeline(self._rect_pipeline)
                 rpass.set_bind_group(0, self._rect_bg)
                 rpass.draw(6, n_lane_fg, 0, n_bg)
+            if n_empty_glyphs > 0:
+                rpass.set_pipeline(self._text_pipeline)
+                rpass.set_bind_group(0, self._text_bg)
+                rpass.draw(6, n_empty_glyphs, 0, n_hdr_glyphs + n_ruler_glyphs)
 
-        # 3. Beat ruler ticks, magnetic snap guide, playhead cursor/cap (never bleed into header!)
+        # 3a. Crisp HUD typography for left track/stem headers (scissored strictly to header gutter)
+        if n_hdr_glyphs > 0 and raw_sc_x > 0:
+            hdr_sc_w = min(phys_w, raw_sc_x)
+            rpass.set_scissor_rect(0, 0, hdr_sc_w, phys_h)
+            rpass.set_pipeline(self._text_pipeline)
+            rpass.set_bind_group(0, self._text_bg)
+            rpass.draw(6, n_hdr_glyphs, 0, 0)
+
+        # 3b. Crisp HUD typography for phrase & bar rulers (scissored strictly to rulers)
+        if n_ruler_glyphs > 0 and has_timeline_x and raw_sc_y > 0:
+            ruler_sc_h = min(phys_h, raw_sc_y)
+            rpass.set_scissor_rect(raw_sc_x, 0, phys_w - raw_sc_x, ruler_sc_h)
+            rpass.set_pipeline(self._text_pipeline)
+            rpass.set_bind_group(0, self._text_bg)
+            rpass.draw(6, n_ruler_glyphs, 0, n_hdr_glyphs)
+
+        # 4. Beat ruler ticks, magnetic snap guide, playhead cursor/cap (always topmost!)
         if n_ruler_fg > 0 and has_timeline_x:
             rpass.set_scissor_rect(raw_sc_x, 0, phys_w - raw_sc_x, phys_h)
             rpass.set_pipeline(self._rect_pipeline)
@@ -1628,7 +2476,7 @@ class TimelineGpuEngine:
         self._frame_render_count += 1
 
     def destroy(self) -> None:
-        """Idempotently release all GPU buffers owned by this engine."""
+        """Idempotently release all GPU buffers and textures owned by this engine."""
         if self._disposed:
             return
         self._disposed = True
@@ -1638,8 +2486,10 @@ class TimelineGpuEngine:
             self._wf_uniform_buf,
             self._bucket_storage_buf,
             self._warp_storage_buf,
+            self._text_storage_buf,
         ):
             buf.destroy()
+        self._font_texture.destroy()
         self._cached_slices.clear()
         self._cached_clip_keys.clear()
         self._last_bucket_key = None
@@ -1815,6 +2665,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     manifest_changed = QtCore.Signal(object)
     clip_moved = QtCore.Signal(str, int)
     clip_selected = QtCore.Signal(object)
+    clip_removed = QtCore.Signal(str)
     isolator_changed = QtCore.Signal(str, object)
     beatgrid_slipped = QtCore.Signal(str, int)
     warp_anchors_changed = QtCore.Signal(str, object)
@@ -1823,6 +2674,8 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     viewport_changed = QtCore.Signal(float, float)
     snap_guide_changed = QtCore.Signal(object)
     undo_state_changed = QtCore.Signal(bool, bool)
+    context_menu_requested = QtCore.Signal(object, object)  # (clip_id | None, QPoint)
+    scroll_metrics_changed = QtCore.Signal(float, float, float)  # (scroll_y, max_scroll_y, page_h)
 
     def __init__(
         self,
@@ -1832,7 +2685,11 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         device: wgpu.GPUDevice | None = None,
         adapter: wgpu.GPUAdapter | None = None,
     ) -> None:
+        _configure_rendercanvas_qt_loop()
         super().__init__(parent, update_mode="ondemand")
+        # Keep C++ QWidget ownership under the parent/Python lifecycle so close() never races
+        # against rendercanvas CallLaterThread callbacks during deterministic teardown.
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Expanding,
@@ -1853,6 +2710,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self._drag_slip_initial_offset: int = 0
         self._drag_warp_target: tuple[str, int] | None = None
         self._space_held: bool = False
+        self._last_context_track_id: str | None = None
 
         # Acquire real WebGPU device + bind to QRenderWidget's WgpuContext
         self._owns_device = device is None
@@ -1901,6 +2759,18 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     def is_disposed(self) -> bool:
         return self._disposed
 
+    @property
+    def last_context_track_id(self) -> str | None:
+        return self._last_context_track_id
+
+    @property
+    def show_gpu_empty_card(self) -> bool:
+        return self._engine.show_empty_placeholder
+
+    def set_show_gpu_empty_card(self, enabled: bool) -> None:
+        self._engine.set_show_empty_placeholder(enabled)
+        self._schedule_draw()
+
     def _schedule_draw(self) -> None:
         if not self._disposed:
             self.request_draw()
@@ -1915,6 +2785,28 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         for track_id, new_mode in self._controller.state.lane_modes.items():
             if before_modes.get(track_id) is not new_mode:
                 self.lane_mode_changed.emit(track_id, new_mode.value)
+
+    def scroll_metrics(self) -> tuple[float, float, float]:
+        """Return ``(scroll_y_px, max_scroll_y_px, visible_lanes_height_px)``."""
+        layout = self._controller.state.compute_layout()
+        vp = self._controller.state.viewport
+        page_h = max(1.0, vp.viewport_height_px - layout.config.rulers_total_height_px)
+        return (float(vp.scroll_y_px), float(layout.max_scroll_y_px), float(page_h))
+
+    def _emit_scroll_metrics(self) -> None:
+        if self._disposed:
+            return
+        scroll_y, max_scroll_y, page_h = self.scroll_metrics()
+        self.scroll_metrics_changed.emit(scroll_y, max_scroll_y, page_h)
+
+    def set_scroll_y(self, scroll_y_px: float) -> TimelineViewport:
+        """Set vertical track scroll offset cleanly and redraw on the fast uniform path."""
+        prev = self._controller.state.viewport.scroll_y_px
+        updated = self._controller.set_scroll_y(float(scroll_y_px))
+        if not math.isclose(updated.scroll_y_px, prev, abs_tol=1e-3):
+            self._emit_scroll_metrics()
+            self._schedule_draw()
+        return updated
 
     def bind_mipmap(
         self,
@@ -1966,6 +2858,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self.manifest_changed.emit(self._controller.manifest)
         self._emit_lane_mode_diffs(before_modes)
         self._emit_undo_state()
+        self._emit_scroll_metrics()
         self._schedule_draw()
 
     def set_playhead_frame(self, frame: int) -> None:
@@ -2040,6 +2933,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             self.lane_mode_changed.emit(track_id, resolved.value)
             if record_undo:
                 self._emit_undo_state()
+            self._emit_scroll_metrics()
             self._schedule_draw()
         return resolved
 
@@ -2048,6 +2942,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         resolved = self._controller.cycle_track_lane_mode(track_id)
         self.lane_mode_changed.emit(track_id, resolved.value)
         self._emit_undo_state()
+        self._emit_scroll_metrics()
         self._schedule_draw()
         return resolved
 
@@ -2074,6 +2969,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             self.manifest_changed.emit(self._controller.manifest)
             self._emit_lane_mode_diffs(before_modes)
             self._emit_undo_state()
+            self._emit_scroll_metrics()
             self._schedule_draw()
         return cancelled
 
@@ -2115,6 +3011,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self._emit_lane_mode_diffs(before_modes)
         self.snap_guide_changed.emit(None)
         self._emit_undo_state()
+        self._emit_scroll_metrics()
         self._schedule_draw()
         return True
 
@@ -2126,8 +3023,40 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self._emit_lane_mode_diffs(before_modes)
         self.snap_guide_changed.emit(None)
         self._emit_undo_state()
+        self._emit_scroll_metrics()
         self._schedule_draw()
         return True
+
+    def remove_selected_clip(self) -> StemClip | None:
+        """Remove the currently selected clip from the timeline (undoable)."""
+        sel_id = self._controller.state.selected_clip_id
+        if sel_id is None:
+            return None
+        try:
+            removed = self._controller.remove_clip(sel_id, record_undo=True)
+        except ContractValidationError:
+            return None
+        self.clip_removed.emit(removed.clip_id)
+        self.manifest_changed.emit(self._controller.manifest)
+        self.clip_selected.emit(self._controller.state.selected_clip_id)
+        self._emit_undo_state()
+        self._schedule_draw()
+        return removed
+
+    def duplicate_selected_clip(self) -> StemClip | None:
+        """Duplicate the currently selected clip immediately after its end (undoable)."""
+        sel_id = self._controller.state.selected_clip_id
+        if sel_id is None:
+            return None
+        try:
+            cloned = self._controller.duplicate_clip(sel_id, record_undo=True)
+        except ContractValidationError:
+            return None
+        self.manifest_changed.emit(self._controller.manifest)
+        self.clip_selected.emit(cloned.clip_id)
+        self._emit_undo_state()
+        self._schedule_draw()
+        return cloned
 
     def render_offscreen_rgba(
         self,
@@ -2141,6 +3070,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         w = int(width) if width is not None else max(1, round(log_w))
         h = int(height) if height is not None else max(1, round(log_h))
         with OffscreenTimelineRenderer(device=self._device, width=w, height=h) as offscreen:
+            offscreen.engine.set_show_empty_placeholder(self._engine.show_empty_placeholder)
             return offscreen.render_rgba(
                 self._controller.state,
                 self._mipmaps,
@@ -2172,14 +3102,25 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         )
 
     def dispose(self) -> None:
-        """Idempotently release GPU resources; never closes caller-owned mipmaps."""
+        """Idempotently release GPU resources & rendercanvas loop registration."""
         if self._disposed:
             return
         self._disposed = True
         self._mipmaps.clear()
-        self._engine.destroy()
         with contextlib.suppress(Exception):
             self._context.unconfigure()
+        # Unregister from rendercanvas.qt.loop and stop the per-canvas Scheduler task
+        # cleanly so no orphaned canvas or CallLaterThread callbacks survive disposal.
+        with contextlib.suppress(Exception):
+            super().close()
+        # BaseRenderCanvas.close() sets instance attr `_draw_frame = None`; pop it so any
+        # post-dispose `_draw_frame()` call resolves cleanly to the no-op method on the class.
+        self.__dict__.pop("_draw_frame", None)
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            with contextlib.suppress(Exception):
+                app.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        self._engine.destroy()
         if self._owns_device:
             with contextlib.suppress(Exception):
                 self._device.destroy()
@@ -2193,6 +3134,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         log_w, log_h = self.get_logical_size()
         if log_w > 0.0 and log_h > 0.0:
             self._controller.set_viewport_size(log_w, log_h)
+            self._emit_scroll_metrics()
             self.request_draw()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -2219,6 +3161,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             self.viewport_changed.emit(vp.start_frame, vp.frames_per_pixel)
         elif mods & QtCore.Qt.KeyboardModifier.AltModifier:
             self._controller.scroll_y_by_pixels(-dy * 0.35)
+            self._emit_scroll_metrics()
         elif abs(dy) > 0.0:
             steps = dy / 120.0
             factor = math.pow(_WHEEL_ZOOM_BASE, steps)
@@ -2252,7 +3195,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
 
-        # Right-click on a WarpAnchor removes it cleanly
+        # Right-click on a WarpAnchor removes it cleanly; otherwise emit studio context menu
         if btn == QtCore.Qt.MouseButton.RightButton:
             anchor_hit = layout.hit_test_warp_anchor(px, py, vp)
             if anchor_hit is not None:
@@ -2266,7 +3209,34 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
                 self.request_draw()
                 event.accept()
                 return
-            super().mousePressEvent(event)
+            hit_clip = layout.hit_test_clip(px, py, vp)
+            if hit_clip is not None:
+                self._last_context_track_id = hit_clip.track_id
+                self._controller.set_selected_clip(hit_clip.clip_id)
+                self._controller.set_selected_warp_anchor(None)
+                self.clip_selected.emit(hit_clip.clip_id)
+                self._schedule_draw()
+            else:
+                hit_lane = layout.hit_test_lane(px, py)
+                if hit_lane is not None:
+                    self._last_context_track_id = hit_lane.track_id
+                elif py >= layout.config.rulers_total_height_px:
+                    self._last_context_track_id = next(
+                        (
+                            lane.track_id
+                            for lane in layout.lanes
+                            if lane.header_contains_point(px, py)
+                        ),
+                        None,
+                    )
+                else:
+                    self._last_context_track_id = None
+            global_pt = event.globalPosition().toPoint()
+            self.context_menu_requested.emit(
+                hit_clip.clip_id if hit_clip is not None else None,
+                global_pt,
+            )
+            event.accept()
             return
 
         if btn != QtCore.Qt.MouseButton.LeftButton:
@@ -2577,6 +3547,10 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
                 self.request_draw()
                 event.accept()
                 return
+            if self._controller.state.selected_clip_id is not None:
+                self.remove_selected_clip()
+                event.accept()
+                return
 
         if key in (QtCore.Qt.Key.Key_Plus, QtCore.Qt.Key.Key_Equal):
             self.zoom_in()
@@ -2595,6 +3569,10 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
         super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event: QtGui.QFocusEvent) -> None:
+        self._space_held = False
+        super().focusOutEvent(event)
 
 
 __all__ = [

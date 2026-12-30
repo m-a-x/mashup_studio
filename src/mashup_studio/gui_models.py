@@ -363,15 +363,16 @@ class HarmonicMatchViewModel:
             source_tuning_hz=source_tuning_hz,
             target_tuning_hz=target_tuning_hz,
             master_tuning_hz=master_tuning_hz,
+            allow_relative_neighbor=False,
         )
         src_not = format_key_notations(source_key)
         tgt_not = format_key_notations(target_key)
         landed = source_key.transpose(pitch.semitone_interval)
         landed_not = format_key_notations(landed)
 
-        # Compatible zone includes exact/relative or +/-1 Camelot neighbor (same or relative)
-        diff = (landed.number - target_key.number) % 12
-        is_compatible = diff in (0, 1, 11)
+        # Match CamelotKey.is_harmonically_compatible() & TrackLibraryFilterProxyModel:
+        # exact/relative match (same number) or +/-1 neighbor on the SAME Camelot ring only.
+        is_compatible = landed.is_harmonically_compatible(target_key)
 
         eff_split_solution = solution if split_solution is None else split_solution
         split_plan = eff_split_solution.split_plan
@@ -439,21 +440,41 @@ class HarmonicMatchViewModel:
             elif display_tier is VocalShiftTier.CAUTION:
                 badge_level = "caution"
                 badge_title = "CAUTION (±3 st · Formant Lock Mandatory)"
-                badge_summary = (
-                    f"Exact {solution.exact_semitone_shift:+d} st requires mandatory formant "
-                    f"lock; compatible neighbor needs {rec.semitone_shift:+d} st "
-                    f"\u2192 {rec.landed_key.code}."
-                )
+                if rec.semitone_shift == solution.exact_semitone_shift:
+                    badge_summary = (
+                        f"Relative match requires {solution.exact_semitone_shift:+d} st "
+                        f"\u2192 {rec.landed_key.code}; keep Formant Lock ON to preserve timbre."
+                    )
+                else:
+                    badge_summary = (
+                        f"Exact {solution.exact_semitone_shift:+d} st requires mandatory formant "
+                        f"lock; compatible neighbor needs {rec.semitone_shift:+d} st "
+                        f"\u2192 {rec.landed_key.code}."
+                    )
             else:
                 badge_level = "split"
                 badge_title = "SPLIT-TRANSPOSITION (±4..±6 st)"
                 if split_plan is not None:
+                    if rec.semitone_shift == solution.exact_semitone_shift:
+                        badge_summary = (
+                            f"Exact {solution.exact_semitone_shift:+d} st degrades vocals. "
+                            f"Split: Voc {split_plan.vocal_semitone_shift:+d} st / "
+                            f"Inst {split_plan.instrumental_semitone_shift:+d} st \u2192 "
+                            f"{split_plan.vocal_landed_key.code}."
+                        )
+                    else:
+                        badge_summary = (
+                            f"Exact {solution.exact_semitone_shift:+d} st degrades vocals. "
+                            f"Split: Voc {split_plan.vocal_semitone_shift:+d} st / "
+                            f"Inst {split_plan.instrumental_semitone_shift:+d} st \u2192 "
+                            f"{split_plan.vocal_landed_key.code}, or Compatible "
+                            f"{rec.semitone_shift:+d} st \u2192 {rec.landed_key.code}."
+                        )
+                elif rec.semitone_shift == solution.exact_semitone_shift:
                     badge_summary = (
-                        f"Exact {solution.exact_semitone_shift:+d} st degrades vocals. "
-                        f"Split: Voc {split_plan.vocal_semitone_shift:+d} st / "
-                        f"Inst {split_plan.instrumental_semitone_shift:+d} st \u2192 "
-                        f"{split_plan.vocal_landed_key.code}, or Compatible "
-                        f"{rec.semitone_shift:+d} st \u2192 {rec.landed_key.code}."
+                        f"Exact {solution.exact_semitone_shift:+d} st degrades vocals; "
+                        f"relative match requires {rec.semitone_shift:+d} st "
+                        f"\u2192 {rec.landed_key.code}."
                     )
                 else:
                     badge_summary = (
@@ -574,6 +595,7 @@ class HarmonicMatchViewModel:
                     source_tuning_hz=v_tuning,
                     target_tuning_hz=c_tuning,
                     master_tuning_hz=manifest.concert_pitch_hz,
+                    allow_relative_neighbor=False,
                 )
                 v_landed_now = v_key.transpose(split_vocal_clip.pitch_shift.semitone_interval)
                 all_comp_locked = True
@@ -726,6 +748,7 @@ class HarmonicMatchViewModel:
             source_tuning_hz=v_tuning,
             target_tuning_hz=c_tuning,
             master_tuning_hz=manifest.concert_pitch_hz,
+            allow_relative_neighbor=False,
         )
         if not solution.split_plans:
             raise ContractValidationError(
@@ -943,7 +966,7 @@ def _build_indexed_row(item: TrackAnalysisRecord | SourceTrackRef) -> _IndexedTr
 
     dur_s = float(track.duration_frames) / float(track.sample_rate_hz)
     dur_text = _format_duration_mm_ss(dur_s)
-    lufs_text = f"{track.integrated_lufs:.1f}"
+    lufs_text = "-∞" if not math.isfinite(track.integrated_lufs) else f"{track.integrated_lufs:.1f}"
     p_count = len(track.phrases)
     p_text = str(p_count)
 
@@ -1186,6 +1209,13 @@ class TrackLibraryTableModel(QtCore.QAbstractTableModel):
             return item.track.audio_sha256
         if role == int(TrackLibraryRole.CAMELOT_KEY):
             return item.camelot
+
+        if role == int(QtCore.Qt.ItemDataRole.FontRole):
+            if col_idx == TrackLibraryColumn.CAMELOT:
+                font = QtGui.QFont()
+                font.setBold(True)
+                return font
+            return None
 
         if role == int(QtCore.Qt.ItemDataRole.TextAlignmentRole):
             if col_idx in (
@@ -1496,6 +1526,7 @@ class ModelCatalogColumn(IntEnum):
     STATUS = 4
     SHA256 = 5
     ATTRIBUTION = 6
+    RUNTIME = 7
 
 
 class ModelCatalogRole(IntEnum):
@@ -1515,6 +1546,7 @@ _MODEL_CATALOG_HEADERS: Final[tuple[str, ...]] = (
     "SHA-256 Status",
     "Expected SHA-256",
     "Attribution",
+    "Runtime",
 )
 
 _TIER_DISPLAY_LABELS: Final[Mapping[ModelLicenseTier, str]] = {
@@ -1695,6 +1727,12 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
                 return f"{entry.sha256[:12]}…"
             if col_idx == ModelCatalogColumn.ATTRIBUTION:
                 return entry.attribution or "—"
+            if col_idx == ModelCatalogColumn.RUNTIME:
+                if entry.is_onnx_runtime_ready:
+                    return "ONNX Ready"
+                if entry.filename.lower().endswith((".ckpt", ".pth", ".pt", ".th")):
+                    return "Needs ONNX Export"
+                return entry.runtime_compatibility
             return None
 
         if role == int(ModelCatalogRole.ENTRY):
@@ -1705,6 +1743,20 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
             return status
         if role == int(ModelCatalogRole.VERIFICATION_RESULT):
             return self._results.get(entry.model_id)
+
+        if role == int(QtCore.Qt.ItemDataRole.TextAlignmentRole):
+            if col_idx == ModelCatalogColumn.SIZE_MB:
+                return int(
+                    QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+                )
+            return int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        if role == int(QtCore.Qt.ItemDataRole.FontRole):
+            if col_idx == ModelCatalogColumn.STATUS:
+                font = QtGui.QFont()
+                font.setBold(True)
+                return font
+            return None
 
         if role == int(QtCore.Qt.ItemDataRole.ForegroundRole):
             if col_idx == ModelCatalogColumn.STATUS:
@@ -1722,12 +1774,17 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
                 ):
                     return QtGui.QBrush(_COLOR_WARNING)
                 return QtGui.QBrush(_COLOR_VERIFIED)
+            if col_idx == ModelCatalogColumn.RUNTIME:
+                return QtGui.QBrush(
+                    _COLOR_VERIFIED if entry.is_onnx_runtime_ready else _COLOR_WARNING
+                )
             return None
 
         if role == int(QtCore.Qt.ItemDataRole.ToolTipRole):
             parts = [
                 f"{entry.display_name} ({entry.model_id})",
                 f"File: {entry.filename}",
+                f"Runtime: {entry.runtime_compatibility}",
                 f"Expected SHA-256: {entry.sha256}",
                 f"Compliance: {entry.compliance_note}",
             ]
@@ -1839,6 +1896,13 @@ class ExcludedModelsTableModel(QtCore.QAbstractTableModel):
                 return "HARD-BLOCKED (Non-Commercial)"
             if col_idx == ExcludedModelColumn.EXCLUSION_REASON:
                 return entry.compliance_note
+            return None
+
+        if role == int(QtCore.Qt.ItemDataRole.FontRole):
+            if col_idx == ExcludedModelColumn.WEIGHTS_STATUS:
+                font = QtGui.QFont()
+                font.setBold(True)
+                return font
             return None
 
         if role == int(QtCore.Qt.ItemDataRole.ForegroundRole):

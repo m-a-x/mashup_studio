@@ -1590,3 +1590,341 @@ class TestExportMashupDialogAndGuiWiring:
             dlg.close()
             dlg.deleteLater()
             qt_app.processEvents()
+
+
+def test_rekordbox_xml_pickup_intro_bar_offset_and_clip_shift(tmp_path: Path) -> None:
+    """P1-3: Pickup-intro BeatGrid does NOT shift phrase POSITION_MARKs +1 bar late."""
+    sr = 48_000
+    bpm = 120.0
+    beat_frames = round(sr * (60.0 / bpm))  # 24_000 frames (0.5 s) per beat, 2.0 s per bar
+    # 2 pickup beats (bar_index=0, is_downbeat=False) then Bar 1 downbeat at frame 48_000 (1.0 s)
+    beats = [
+        BeatMarker(sample_frame=0, time_seconds=0.0, bar_index=0, beat_in_bar=3, is_downbeat=False),
+        BeatMarker(
+            sample_frame=beat_frames,
+            time_seconds=beat_frames / float(sr),
+            bar_index=0,
+            beat_in_bar=4,
+            is_downbeat=False,
+        ),
+    ]
+    for bar_idx in range(1, 5):
+        for beat_in_bar in range(1, 5):
+            idx = 2 + (bar_idx - 1) * 4 + (beat_in_bar - 1)
+            frame_i = idx * beat_frames
+            beats.append(
+                BeatMarker(
+                    sample_frame=frame_i,
+                    time_seconds=frame_i / float(sr),
+                    bar_index=bar_idx,
+                    beat_in_bar=beat_in_bar,
+                    is_downbeat=(beat_in_bar == 1),
+                )
+            )
+    total_frames = 20 * beat_frames
+    grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=bpm,
+        beats=tuple(beats),
+        first_downbeat_frame=48_000,
+    )
+    # Bar 1 starts at bar_index=1 (frame 48_000 = 1.0 s); Bar 3 starts at bar_index=3 (5.0 s)
+    phrases = (
+        PhraseSegment(
+            label=PhraseLabel.INTRO,
+            start_seconds=1.0,
+            end_seconds=5.0,
+            start_frame=48_000,
+            end_frame=240_000,
+            start_bar=1,
+            end_bar=3,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.CHORUS,
+            start_seconds=5.0,
+            end_seconds=9.0,
+            start_frame=240_000,
+            end_frame=432_000,
+            start_bar=3,
+            end_bar=5,
+        ),
+    )
+    track = SourceTrackRef(
+        track_id="trk-pickup",
+        audio_sha256="a" * 64,
+        original_filename="pickup.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        beat_grid=grid,
+        phrases=phrases,
+    )
+    # Clip shifted right on timeline by +0.5 s (24_000 frames) and trimmed in by 0 frames
+    clip = StemClip(
+        clip_id="clip-pickup",
+        track_id="trk-pickup",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=0,
+        source_out_frame=total_frames,
+        timeline_offset_frames=beat_frames,
+    )
+    manifest = MashupProjectManifest(
+        project_id="proj-pickup",
+        title="Pickup Intro Test",
+        sample_rate_hz=sr,
+        master_bpm=bpm,
+        tracks=(track,),
+        clips=(clip,),
+    )
+    wav_path = tmp_path / "pickup_out.wav"
+    audio = _synth_stereo_audio(duration_seconds=1.0, sample_rate_hz=sr)
+    meta = ExportMetadata(title="Pickup Intro Test", bpm=bpm)
+    export_wav_24(audio, wav_path, sr, meta)
+
+    xml_path = tmp_path / "pickup_out.xml"
+    export_rekordbox_xml(
+        xml_path,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=10.0,
+        sample_rate_hz=sr,
+        manifest=manifest,
+    )
+    reloaded = RekordboxXml(xml_path)
+    marks_by_name = {m.Name: m for m in reloaded.get_tracks()[0].marks}
+    # Bar 1 downbeat is at 1.0 s + clip shift 0.5 s = 1.5 s (NOT +1 bar = 3.5 s!)
+    assert marks_by_name["Intro"].Start == pytest.approx(1.5, abs=1e-2)
+    # Bar 3 downbeat is at 5.0 s + clip shift 0.5 s = 5.5 s
+    assert marks_by_name["Chorus Drop"].Start == pytest.approx(5.5, abs=1e-2)
+
+
+def test_stem_scaling_applies_smooth_true_peak_limiter_and_ffmpeg_prefers_bundled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-10 & P0-6: Stem scaling uses smooth limiter (no hard clip); ffmpeg prefers bundled."""
+    import mashup_studio.exporters as exp_mod
+    import mashup_studio.stem_mux as mux_mod
+
+    sr = 48_000
+    t = np.arange(sr // 2, dtype=np.float64) / float(sr)
+    # Hot +6 dB sine stem (peak 2.0) — old np.clip produced flat-top square-wave distortion!
+    hot = (2.0 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    hot_stereo = np.ascontiguousarray(np.column_stack([hot, hot]), dtype=np.float32)
+    limited = exp_mod._scale_stem_for_mastering(
+        hot_stereo,
+        sample_rate_hz=sr,
+        applied_linear_gain_db=0.0,
+        ceiling_dbtp=-1.0,
+    )
+    ceiling_lin = float(10.0 ** (-1.0 / 20.0))
+    assert float(np.max(np.abs(limited))) <= ceiling_lin + 1e-3
+    # Smooth gain reduction should NOT create flat-clipped constant plateaus
+    steady = np.abs(limited[4096:-4096, 0])
+    near_ceiling = steady >= (ceiling_lin - 1e-4)
+    # Hard clipping a 2.0x sine hits the flat ceiling >60% of the time; smooth limiter stays low
+    assert float(np.mean(near_ceiling)) < 0.15
+
+    # P0-6: Bundled executable is preferred over PATH shutil.which("ffmpeg")
+    fake_bundled = tmp_path / "bundled_ffmpeg"
+    fake_bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(exp_mod, "find_bundled_executable", lambda _name: fake_bundled)
+    monkeypatch.setattr(mux_mod, "find_bundled_executable", lambda _name: fake_bundled)
+    assert exp_mod._resolve_ffmpeg_binary() == str(fake_bundled)
+    assert mux_mod._resolve_ffmpeg() == str(fake_bundled)
+
+
+def test_rekordbox_xml_variable_tempo_negative_clip_shift_no_duplicate_zero_inizio(
+    tmp_path: Path,
+) -> None:
+    """Negative clip_shift_frames keeps only the last <=0.0 TEMPO entry clamped to 0.000."""
+    sr = 48_000
+    # Variable-tempo grid with 4 distinct tempo segments:
+    #   beats 0..1: 120 BPM (dt = 0.500 s) -> t = 0.000, 0.500
+    #   beats 2..3: 128 BPM (dt = 0.46875 s) -> t = 1.000, 1.46875
+    #   beats 4..7: 136 BPM (dt = 60/136 s) -> t = 1.9375, 2.37868, 2.81985, 3.26103
+    #   beats 8..11: 144 BPM (dt = 60/144 s) -> t = 3.70221, ...
+    beat_times = [0.0]
+    for bpm_seg, count in ((120.0, 2), (128.0, 2), (136.0, 4), (144.0, 4)):
+        dt = 60.0 / bpm_seg
+        for _ in range(count):
+            beat_times.append(beat_times[-1] + dt)
+
+    beats = tuple(
+        BeatMarker(
+            sample_frame=round(t_sec * sr),
+            time_seconds=t_sec,
+            bar_index=i // 4,
+            beat_in_bar=(i % 4) + 1,
+            is_downbeat=(i % 4 == 0),
+        )
+        for i, t_sec in enumerate(beat_times)
+    )
+    total_frames = round((beat_times[-1] + 0.5) * sr)
+    var_grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=136.0,
+        beats=beats,
+        first_downbeat_frame=0,
+        is_variable_tempo=True,
+    )
+    track = SourceTrackRef(
+        track_id="trk-var-trim",
+        audio_sha256="b" * 64,
+        original_filename="var_trim.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        beat_grid=var_grid,
+    )
+    # Trim past first two tempo segments (source_in=2.1 s, timeline_offset=0 -> shift=-2.1 s)
+    # So 120 BPM (-2.1 s), 128 BPM (-1.1 s), and 136 BPM (-0.1625 s) are ALL <= 0.0 s!
+    trimmed_in = round(2.1 * sr)
+    clip = StemClip(
+        clip_id="clip-var-trim",
+        track_id="trk-var-trim",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=trimmed_in,
+        source_out_frame=total_frames,
+        timeline_offset_frames=0,
+    )
+    manifest = MashupProjectManifest(
+        project_id="proj-var-trim",
+        title="Var Tempo Trim Test",
+        sample_rate_hz=sr,
+        master_bpm=136.0,
+        tracks=(track,),
+        clips=(clip,),
+    )
+
+    wav_path = tmp_path / "var_trim.wav"
+    meta = ExportMetadata(title="Var Tempo Trim Test", bpm=136.0)
+    export_wav_24(_synth_stereo_audio(duration_seconds=1.0, sample_rate_hz=sr), wav_path, sr, meta)
+
+    xml_path = tmp_path / "var_trim.xml"
+    export_rekordbox_xml(
+        xml_path,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=6.0,
+        sample_rate_hz=sr,
+        manifest=manifest,
+    )
+
+    root = ET.parse(xml_path).getroot()
+    tempo_nodes = root.findall(".//TRACK/TEMPO")
+    inizios = [float(node.attrib["Inizio"]) for node in tempo_nodes]
+    bpms = [float(node.attrib["Bpm"]) for node in tempo_nodes]
+
+    # Must emit EXACTLY ONE Inizio=0.000 entry carrying the last tempo <= 0.0 (136.0 BPM),
+    # followed strictly by positive transitions (144.0 BPM at ~1.602 s).
+    assert inizios.count(0.0) == 1
+    assert inizios == sorted(inizios)
+    assert len(set(inizios)) == len(inizios)
+    assert bpms == [pytest.approx(136.0, abs=0.05), pytest.approx(144.0, abs=0.05)]
+    assert inizios[1] == pytest.approx(beat_times[8] - 2.1, abs=0.01)
+
+    # Boundary case: a transition shifted to +0.0002 s rounds to 0.000 and must NOT duplicate 0.000
+    near_zero_in = round((beat_times[4] - 0.0002) * sr)
+    clip_near = StemClip(
+        clip_id="clip-var-near",
+        track_id="trk-var-trim",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=near_zero_in,
+        source_out_frame=total_frames,
+        timeline_offset_frames=0,
+    )
+    manifest_near = MashupProjectManifest(
+        project_id="proj-var-near",
+        title="Var Tempo Near Zero",
+        sample_rate_hz=sr,
+        master_bpm=136.0,
+        tracks=(track,),
+        clips=(clip_near,),
+    )
+    xml_near = tmp_path / "var_near.xml"
+    export_rekordbox_xml(
+        xml_near,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=6.0,
+        sample_rate_hz=sr,
+        manifest=manifest_near,
+    )
+    near_nodes = ET.parse(xml_near).getroot().findall(".//TRACK/TEMPO")
+    near_inizios = [float(node.attrib["Inizio"]) for node in near_nodes]
+    assert near_inizios.count(0.0) == 1
+    assert len(set(near_inizios)) == len(near_inizios)
+    assert all(not node.attrib["Inizio"].startswith("-") for node in near_nodes)
+
+    # Boundary case: all beats shifted <= 0.0 keeps only the final tempo clamped to 0.000
+    all_neg_in = round((beat_times[-2] + 0.1) * sr)
+    clip_all_neg = StemClip(
+        clip_id="clip-var-all-neg",
+        track_id="trk-var-trim",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=all_neg_in,
+        source_out_frame=total_frames,
+        timeline_offset_frames=0,
+    )
+    manifest_all_neg = MashupProjectManifest(
+        project_id="proj-var-all-neg",
+        title="Var Tempo All Neg",
+        sample_rate_hz=sr,
+        master_bpm=136.0,
+        tracks=(track,),
+        clips=(clip_all_neg,),
+    )
+    xml_all_neg = tmp_path / "var_all_neg.xml"
+    export_rekordbox_xml(
+        xml_all_neg,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=6.0,
+        sample_rate_hz=sr,
+        manifest=manifest_all_neg,
+    )
+    all_neg_nodes = ET.parse(xml_all_neg).getroot().findall(".//TRACK/TEMPO")
+    assert len(all_neg_nodes) == 1
+    assert float(all_neg_nodes[0].attrib["Inizio"]) == 0.0
+    assert not all_neg_nodes[0].attrib["Inizio"].startswith("-")
+    assert float(all_neg_nodes[0].attrib["Bpm"]) == pytest.approx(144.0, abs=0.05)
+
+    # Boundary case: tempo_automation point within 0.0005 beats (~0.2 ms) of 0.0 does not
+    # emit duplicate Inizio="0.000" entries
+    manifest_ta = MashupProjectManifest(
+        project_id="proj-ta-near-zero",
+        title="TA Near Zero",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tempo_automation=(
+            TempoAutomationPoint(position_beats=0.0005, bpm=128.0),
+            TempoAutomationPoint(position_beats=4.0, bpm=132.0),
+        ),
+        tracks=(track,),
+        clips=(
+            StemClip(
+                clip_id="clip-ta",
+                track_id="trk-var-trim",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=0,
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+    )
+    xml_ta = tmp_path / "ta_near_zero.xml"
+    export_rekordbox_xml(
+        xml_ta,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=6.0,
+        sample_rate_hz=sr,
+        manifest=manifest_ta,
+    )
+    ta_inizios = [
+        float(node.attrib["Inizio"])
+        for node in ET.parse(xml_ta).getroot().findall(".//TRACK/TEMPO")
+    ]
+    assert ta_inizios.count(0.0) == 1
+    assert len(set(ta_inizios)) == len(ta_inizios)

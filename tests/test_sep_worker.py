@@ -1621,3 +1621,450 @@ def test_concurrent_spawned_workers_share_tight_cache_quota_safely(tmp_path: Pat
     assert all(j.state is JobState.SUCCEEDED for j in jobs)
     assert cache_store.total_cache_bytes() <= quota_bytes
     assert cache_store.total_cache_bytes() > 0
+
+
+def _build_static_mdx_net_4d_onnx(
+    *,
+    dim_f: int = 2048,
+    dim_t: int = 256,
+    scale: float = 0.5,
+) -> bytes:
+    """Build a valid static-shape (1, 4, dim_f, dim_t) MDX-Net STFT ONNX graph."""
+    gain = np.full((1, 4, 1, 1), float(scale), dtype=np.float32)
+    node = _onnx_node("Mul", ["input", "gain"], ["output"], "mul_mdx")
+    graph_proto = (
+        _pb_field_bytes(1, node)
+        + _pb_field_str(2, "static_mdx_net_4d")
+        + _pb_field_bytes(5, _onnx_tensor_f32("gain", gain))
+        + _pb_field_bytes(11, _onnx_value_info("input", [1, 4, dim_f, dim_t]))
+        + _pb_field_bytes(12, _onnx_value_info("output", [1, 4, dim_f, dim_t]))
+    )
+    return _wrap_onnx_model(graph_proto)
+
+
+def test_onnx_stem_engine_supports_real_static_4d_mdx_net_checkpoint(tmp_path: Path) -> None:
+    """P0-4: Static (1, 4, 2048, 256) MDX-Net ONNX runs cleanly without INVALID_ARGUMENT."""
+    onnx_path = tmp_path / "UVR-MDX-NET-Inst_HQ_3.onnx"
+    onnx_path.write_bytes(_build_static_mdx_net_4d_onnx(dim_f=2048, dim_t=256, scale=0.5))
+
+    sr = 44_100
+    n_frames = 44_100
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    sig_l = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    sig_r = (0.3 * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
+    mix = np.ascontiguousarray(np.column_stack([sig_l, sig_r]), dtype=np.float32)
+
+    engine = OnnxStemEngine(
+        onnx_path,
+        config=SeparationEngineConfig(
+            prefer_gpu=False,
+            compensate=1.035,
+        ),
+    )
+    assert engine.resolved_domain is ModelInputDomain.STFT
+    # Must infer MDX-Net dim_f=2048 -> n_fft=6144, hop=1024, static dim_t=256!
+    assert engine.stft_n_fft == 6144
+    assert engine.stft_hop_length == 1024
+    assert engine.stft_dim_f == 2048
+    assert engine.stft_dim_t == 256
+
+    out = engine.separate_array(
+        mix,
+        stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+    )
+    stems = out.stems
+    assert set(stems.keys()) == {StemKind.VOCALS, StemKind.INSTRUMENTAL}
+    assert stems[StemKind.VOCALS].shape == mix.shape
+    assert stems[StemKind.INSTRUMENTAL].shape == mix.shape
+    # Phase-exact null sum holds even on static MDX-Net with compensate gain!
+    null_residual = float(
+        np.max(np.abs((stems[StemKind.VOCALS] + stems[StemKind.INSTRUMENTAL]) - mix))
+    )
+    assert null_residual < 1e-5
+    # Vocal interior amplitude reflects scale * compensate (0.5 * 1.035 ≈ 0.5175)
+    interior_ratio = float(np.max(np.abs(stems[StemKind.VOCALS][8192:-8192, 0]))) / 0.4
+    assert interior_ratio == pytest.approx(0.5 * 1.035, abs=0.03)
+
+
+def test_phase_exact_null_sum_holds_with_bleed_gate_and_cache_hit_skips_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-12: Bleed gate runs BEFORE phase-exact subtraction; cache hit skips worker subprocess."""
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+
+    ref, model_path = _register_and_install_onnx(
+        model_mgr,
+        "phase-gate-cache-test",
+        "phase_gate_cache_test.onnx",
+        _build_time_domain_mid_side_onnx(),
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+
+    sr = 48_000
+    n_frames = sr // 2
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    # Quiet vocal burst in first half + silent vocal in second half so bleed gate triggers!
+    vox = np.where(
+        t < 0.25,
+        0.35 * np.sin(2.0 * np.pi * 500.0 * t),
+        1e-4 * np.sin(2.0 * np.pi * 500.0 * t),
+    )
+    inst = 0.25 * np.sin(2.0 * np.pi * 120.0 * t)
+    mix = np.ascontiguousarray(
+        np.column_stack([(vox + inst).astype(np.float32), (vox - inst).astype(np.float32)]),
+        dtype=np.float32,
+    )
+    wav_path = tmp_path / "gate_mix.wav"
+    soundfile.write(str(wav_path), mix, sr, subtype="FLOAT")
+    src_sha = compute_file_sha256(wav_path)
+
+    # 1. OnnxStemEngine with bleed_gate_enabled=True + phase_exact keeps null < 1e-5!
+    engine = OnnxStemEngine(
+        model_path,
+        config=SeparationEngineConfig(
+            segment_frames=2_048,
+            chunk_frames=8_192,
+            crossfade_frames=256,
+            prefer_gpu=False,
+        ),
+    )
+    out = engine.separate_array(
+        mix,
+        stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        bleed_gate_enabled=True,
+    )
+    stems = out.stems
+    residual = float(np.max(np.abs((stems[StemKind.VOCALS] + stems[StemKind.INSTRUMENTAL]) - mix)))
+    assert residual < 1e-5
+
+    params_gated = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        overlap=2,
+        sample_rate_hz=sr,
+        phase_exact_subtraction=True,
+        bleed_gate_enabled=True,
+    )
+
+    # 2. SubprocessStemSeparator returns immediately from disk cache on second submission
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=SeparationEngineConfig(
+            segment_frames=2_048,
+            chunk_frames=8_192,
+            crossfade_frames=256,
+            prefer_gpu=False,
+        ),
+        max_workers=1,
+    ) as separator:
+        job1 = separator.submit_separation(
+            wav_path,
+            src_sha,
+            params_gated,
+            [StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        )
+        res1 = job1.result(timeout=30.0)
+        assert job1.worker_pid is not None
+        assert job1.worker_pid > 0
+
+        # Ensure pool.submit is NEVER called on cache hit!
+        def _fail_if_spawned(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("Subprocess pool should not spawn on full disk cache hit!")
+
+        monkeypatch.setattr(separator.pool, "submit", _fail_if_spawned)
+        job2 = separator.submit_separation(
+            wav_path,
+            src_sha,
+            params_gated,
+            [StemKind.VOCALS, StemKind.INSTRUMENTAL],
+        )
+        assert job2.state is JobState.SUCCEEDED
+        assert job2.worker_pid == 0
+        res2 = job2.result(timeout=1.0)
+        assert res2.stem_keys == res1.stem_keys
+
+
+def test_two_stage_dry_vocal_lead_backing_null_sum_and_1out_karaoke_complement(
+    tmp_path: Path,
+) -> None:
+    """Two-stage dry vocal with LEAD+BACKING+INST maintains exact null sum and 1-out models work."""
+    sr = 48_000
+    n_frames = sr // 2
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    vox_lead = 0.30 * np.sin(2.0 * np.pi * 520.0 * t)
+    vox_back_l = 0.12 * np.sin(2.0 * np.pi * 780.0 * t)
+    vox_back_r = -0.12 * np.sin(2.0 * np.pi * 780.0 * t)
+    inst = 0.25 * np.sin(2.0 * np.pi * 110.0 * t)
+    mix = np.ascontiguousarray(
+        np.column_stack(
+            [
+                (vox_lead + vox_back_l + inst).astype(np.float32),
+                (vox_lead + vox_back_r - inst).astype(np.float32),
+            ]
+        ),
+        dtype=np.float32,
+    )
+
+    # 1. Requesting (LEAD_VOCALS, BACKING_VOCALS, INSTRUMENTAL) with two_stage_dry_vocal + gate
+    # must satisfy LEAD_VOCALS + BACKING_VOCALS + INSTRUMENTAL == mix (< 1e-5), AND work on a
+    # 1-output INSTRUMENTAL-primary model (like UVR-MDX-NET-Inst_HQ_3.onnx)!
+    inst_1out_path = tmp_path / "inst_1out.onnx"
+    inst_1out_path.write_bytes(_build_static_mdx_net_4d_onnx(dim_f=64, dim_t=16, scale=0.4))
+    eng_inst = OnnxStemEngine(
+        inst_1out_path,
+        config=SeparationEngineConfig(
+            n_fft=256,
+            hop_length=64,
+            prefer_gpu=False,
+            output_stem_order=(StemKind.INSTRUMENTAL,),
+        ),
+    )
+    out_dry = eng_inst.separate_array(
+        mix,
+        stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS, StemKind.INSTRUMENTAL),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=True,
+    )
+    assert set(out_dry.stems.keys()) == {
+        StemKind.LEAD_VOCALS,
+        StemKind.BACKING_VOCALS,
+        StemKind.INSTRUMENTAL,
+    }
+    summed = (
+        out_dry.stems[StemKind.LEAD_VOCALS]
+        + out_dry.stems[StemKind.BACKING_VOCALS]
+        + out_dry.stems[StemKind.INSTRUMENTAL]
+    )
+    assert float(np.max(np.abs(summed - mix))) < 1e-5
+
+    # 2. 1-output Karaoke model synthesizes BACKING_VOCALS = mix - LEAD_VOCALS cleanly
+    eng_kara = OnnxStemEngine(
+        inst_1out_path,
+        config=SeparationEngineConfig(
+            n_fft=256,
+            hop_length=64,
+            prefer_gpu=False,
+            output_stem_order=(StemKind.LEAD_VOCALS,),
+        ),
+    )
+    out_kara = eng_kara.separate_array(
+        mix,
+        stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+    )
+    kara_sum = out_kara.stems[StemKind.LEAD_VOCALS] + out_kara.stems[StemKind.BACKING_VOCALS]
+    assert float(np.max(np.abs(kara_sum - mix))) < 1e-5
+
+    # 3. Vocal-only request with bleed_gate_enabled=True on 1-output vocal model runs cleanly
+    eng_vox = OnnxStemEngine(
+        inst_1out_path,
+        config=SeparationEngineConfig(
+            n_fft=256,
+            hop_length=64,
+            prefer_gpu=False,
+            output_stem_order=(StemKind.VOCALS,),
+        ),
+    )
+    out_vox_only = eng_vox.separate_array(
+        mix,
+        stems=(StemKind.VOCALS,),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        bleed_gate_enabled=True,
+    )
+    assert set(out_vox_only.stems.keys()) == {StemKind.VOCALS}
+    assert np.all(np.isfinite(out_vox_only.stems[StemKind.VOCALS]))
+
+
+def _build_static_4stem_stft_onnx(
+    *,
+    dim_f: int = 2048,
+    dim_t: int = 32,
+    gains: tuple[float, float, float, float] = (0.30, 0.25, 0.20, 0.10),
+) -> bytes:
+    """Build a static (1, 4, dim_f, dim_t) 4-stem STFT ONNX model with non-unit stem sum."""
+    stem_names = ("vocals", "drums", "bass", "other")
+    nodes = b""
+    inits = b""
+    outputs = b""
+    for name, scale in zip(stem_names, gains, strict=True):
+        gain_name = f"gain_{name}"
+        gain_arr = np.full((1, 4, 1, 1), float(scale), dtype=np.float32)
+        nodes += _pb_field_bytes(1, _onnx_node("Mul", ["input", gain_name], [name], f"mul_{name}"))
+        inits += _pb_field_bytes(5, _onnx_tensor_f32(gain_name, gain_arr))
+        outputs += _pb_field_bytes(12, _onnx_value_info(name, [1, 4, dim_f, dim_t]))
+    graph_proto = (
+        nodes
+        + _pb_field_str(2, "static_4stem_stft_4d")
+        + inits
+        + _pb_field_bytes(11, _onnx_value_info("input", [1, 4, dim_f, dim_t]))
+        + outputs
+    )
+    return _wrap_onnx_model(graph_proto)
+
+
+def test_four_stem_static_onnx_two_stage_dry_vocal_phase_exact_null_sum(
+    tmp_path: Path,
+) -> None:
+    """Static 4-stem (1,4,2048,32) ONNX + two_stage_dry_vocal + phase_exact keeps <1e-5 sum."""
+    sr = 44_100
+    n_frames = 36_000
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    lead = 0.28 * np.sin(2.0 * np.pi * 520.0 * t)
+    backing_l = 0.14 * np.sin(2.0 * np.pi * 780.0 * t)
+    backing_r = -0.14 * np.sin(2.0 * np.pi * 780.0 * t)
+    drums = 0.22 * np.sin(2.0 * np.pi * 90.0 * t)
+    other = 0.18 * np.sin(2.0 * np.pi * 1_600.0 * t)
+    mix = np.ascontiguousarray(
+        np.column_stack(
+            [
+                (lead + backing_l + drums + other).astype(np.float32),
+                (lead + backing_r + drums - other).astype(np.float32),
+            ]
+        ),
+        dtype=np.float32,
+    )
+
+    model_path = tmp_path / "static_4stem_2048x32.onnx"
+    model_path.write_bytes(_build_static_4stem_stft_onnx(dim_f=2048, dim_t=32))
+    engine = OnnxStemEngine(
+        model_path,
+        config=SeparationEngineConfig(prefer_gpu=False),
+    )
+    assert engine.resolved_domain is ModelInputDomain.STFT
+    assert engine.stft_dim_f == 2048
+    assert engine.stft_dim_t == 32
+
+    requested_split = (
+        StemKind.LEAD_VOCALS,
+        StemKind.BACKING_VOCALS,
+        StemKind.DRUMS,
+        StemKind.BASS,
+        StemKind.OTHER,
+    )
+
+    # 1. With phase_exact_subtraction=True and two_stage_dry_vocal=True -> OTHER absorbs residual
+    out_exact = engine.separate_array(
+        mix,
+        stems=requested_split,
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=False,
+    )
+    assert set(out_exact.stems.keys()) == set(requested_split)
+    total_exact = np.zeros_like(mix, dtype=np.float64)
+    for stem_arr in out_exact.stems.values():
+        total_exact += stem_arr.astype(np.float64)
+    assert float(np.max(np.abs(total_exact - mix.astype(np.float64)))) < 1e-5
+
+    # 2. Same with bleed_gate_enabled=True ALSO preserves < 1e-5 null sum
+    out_gated = engine.separate_array(
+        mix,
+        stems=requested_split,
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=True,
+    )
+    total_gated = np.zeros_like(mix, dtype=np.float64)
+    for stem_arr in out_gated.stems.values():
+        total_gated += stem_arr.astype(np.float64)
+    assert float(np.max(np.abs(total_gated - mix.astype(np.float64)))) < 1e-5
+
+    # 3. With phase_exact_subtraction=False, raw model non-unit gains leave large residual (> 0.05)
+    out_raw = engine.separate_array(
+        mix,
+        stems=requested_split,
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=False,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=False,
+    )
+    total_raw = np.zeros_like(mix, dtype=np.float64)
+    for stem_arr in out_raw.stems.values():
+        total_raw += stem_arr.astype(np.float64)
+    assert float(np.max(np.abs(total_raw - mix.astype(np.float64)))) > 0.05
+
+    # 4. Standard 4-stem (VOCALS, DRUMS, BASS, OTHER) with phase_exact_subtraction=True -> < 1e-5
+    out_four = engine.separate_array(
+        mix,
+        stems=(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=False,
+    )
+    total_four = np.zeros_like(mix, dtype=np.float64)
+    for stem_arr in out_four.stems.values():
+        total_four += stem_arr.astype(np.float64)
+    assert float(np.max(np.abs(total_four - mix.astype(np.float64)))) < 1e-5
+
+    # 5. 6-stem ONNX with split vocals + bleed gate + phase_exact_subtraction -> < 1e-5
+    six_names = ("vocals", "drums", "bass", "other", "guitar", "keys")
+    six_gains = (0.20, 0.15, 0.15, 0.10, 0.08, 0.07)
+    nodes6 = b""
+    inits6 = b""
+    outs6 = b""
+    for name, scale in zip(six_names, six_gains, strict=True):
+        gname = f"g6_{name}"
+        garr = np.full((1, 4, 1, 1), float(scale), dtype=np.float32)
+        nodes6 += _pb_field_bytes(1, _onnx_node("Mul", ["input", gname], [name], f"mul6_{name}"))
+        inits6 += _pb_field_bytes(5, _onnx_tensor_f32(gname, garr))
+        outs6 += _pb_field_bytes(12, _onnx_value_info(name, [1, 4, 2048, 32]))
+    graph6 = (
+        nodes6
+        + _pb_field_str(2, "static_6stem_stft_4d")
+        + inits6
+        + _pb_field_bytes(11, _onnx_value_info("input", [1, 4, 2048, 32]))
+        + outs6
+    )
+    model6_path = tmp_path / "static_6stem_2048x32.onnx"
+    model6_path.write_bytes(_wrap_onnx_model(graph6))
+    eng6 = OnnxStemEngine(model6_path, config=SeparationEngineConfig(prefer_gpu=False))
+    req6 = (
+        StemKind.LEAD_VOCALS,
+        StemKind.BACKING_VOCALS,
+        StemKind.DRUMS,
+        StemKind.BASS,
+        StemKind.GUITAR,
+        StemKind.KEYS,
+        StemKind.OTHER,
+    )
+    out6 = eng6.separate_array(
+        mix,
+        stems=req6,
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+        bleed_gate_enabled=True,
+    )
+    assert set(out6.stems.keys()) == set(req6)
+    total6 = np.zeros_like(mix, dtype=np.float64)
+    for stem_arr in out6.stems.values():
+        total6 += stem_arr.astype(np.float64)
+    assert float(np.max(np.abs(total6 - mix.astype(np.float64)))) < 1e-5

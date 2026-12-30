@@ -119,15 +119,14 @@ if [[ -d "$APP_BUNDLE" ]]; then
         find "$APP_BUNDLE" -depth -type f \( -name "*.dylib" -o -name "*.so" \) -print0
     )
 
-    # Sign nested Mach-O binaries inside Contents (entitlements ONLY for executables, never libraries)
+    # Sign nested Mach-O binaries inside Contents (including 0644 extensionless framework
+    # libraries under *.framework/Versions/A/*; entitlements ONLY for executables, never libs)
     while IFS= read -r -d '' mach_path; do
-        if [[ -x "$mach_path" ]]; then
-            file_desc="$(file -b "$mach_path")"
-            if [[ "$file_desc" == *"Mach-O"* && "$file_desc" == *"executable"* ]]; then
-                sign_executable "$mach_path"
-            elif [[ "$file_desc" == *"Mach-O"* ]]; then
-                sign_library "$mach_path"
-            fi
+        file_desc="$(file -b "$mach_path")"
+        if [[ "$file_desc" == *"Mach-O"* && "$file_desc" == *"executable"* ]]; then
+            sign_executable "$mach_path"
+        elif [[ "$file_desc" == *"Mach-O"* ]]; then
+            sign_library "$mach_path"
         fi
     done < <(
         find "$APP_BUNDLE/Contents" -depth -type f ! -name "*.dylib" ! -name "*.so" -print0

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -52,6 +53,59 @@ class PlatformDirectoryProvider:
             config_dir=Path(self._dirs.user_config_dir),
             cache_quota_bytes=self._cache_quota_bytes,
         )
+
+
+def find_bundled_executable(name: str) -> str | None:
+    """Locate an executable bundled with a frozen/local app before falling back to PATH.
+
+    Searches PyInstaller's ``sys._MEIPASS``, the active Python/app executable directory
+    (and ``bin/`` / ``ffmpeg/`` / macOS ``Resources/`` subdirectories), and the
+    package-local ``bin/`` directory.
+    """
+    raw = name.strip()
+    if not raw:
+        return None
+    bin_names = (f"{raw}.exe", raw) if sys.platform == "win32" else (raw,)
+
+    search_roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, (str, Path)) and str(meipass).strip():
+        mp = Path(meipass)
+        search_roots.extend((mp, mp / "bin", mp / raw))
+
+    if sys.executable:
+        exe_dirs: list[Path] = [Path(sys.executable).parent]
+        with contextlib.suppress(OSError):
+            resolved_dir = Path(sys.executable).resolve().parent
+            if resolved_dir not in exe_dirs:
+                exe_dirs.append(resolved_dir)
+        for exe_dir in exe_dirs:
+            search_roots.extend(
+                (
+                    exe_dir,
+                    exe_dir / "bin",
+                    exe_dir / raw,
+                    exe_dir.parent / "Resources",
+                    exe_dir.parent / "Resources" / "bin",
+                )
+            )
+
+    pkg_dir = Path(__file__).resolve().parent
+    search_roots.extend((pkg_dir / "bin", pkg_dir.parent / "bin"))
+
+    seen: set[Path] = set()
+    for root in search_roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for bname in bin_names:
+            candidate = root / bname
+            if not candidate.is_file():
+                continue
+            if sys.platform != "win32" and not os.access(candidate, os.X_OK):
+                continue
+            return str(candidate)
+    return None
 
 
 def has_interactive_display() -> bool:
@@ -268,6 +322,7 @@ def launch_gui(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the Mashup Studio CLI / PySide6 desktop entry point."""
+    multiprocessing.freeze_support()
     parser = build_parser()
     raw_args = list(argv) if argv is not None else None
     args = parser.parse_args(raw_args)
@@ -328,6 +383,7 @@ __all__ = [
     "APP_NAME",
     "PlatformDirectoryProvider",
     "build_parser",
+    "find_bundled_executable",
     "has_interactive_display",
     "launch_gui",
     "main",

@@ -1562,3 +1562,64 @@ def test_background_worker_closed_validation_and_auto_digest_cache_reuse(tmp_pat
             stem_kind=StemKind.FULL_MIX,
             sample_rate_hz=48_000,
         )
+
+
+def test_background_mipmap_worker_downmixes_6ch_wav_and_decodes_m4a_via_ffmpeg(
+    tmp_path: Path,
+) -> None:
+    """BackgroundMipmapWorker supports 6ch WAV surround downmix and M4A via ffmpeg fallback."""
+    import shutil
+    import subprocess
+
+    sr = 48_000
+    t = np.arange(sr // 2, dtype=np.float64) / float(sr)
+    ch6 = np.column_stack(
+        [(0.2 * np.sin(2.0 * np.pi * (110.0 * (i + 1)) * t)).astype(np.float32) for i in range(6)]
+    )
+    wav6 = tmp_path / "surround_6ch.wav"
+    sf.write(wav6, ch6, sr, subtype="FLOAT")
+    sha6 = hashlib.sha256(wav6.read_bytes()).hexdigest()
+
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    with BackgroundMipmapWorker(layout=layout, max_workers=1) as worker:
+        with worker.build_or_load(
+            source_path=wav6,
+            source_digest=sha6,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=sr,
+            timeout=30.0,
+        ) as mm6:
+            assert mm6.header.total_frames == sr // 2
+            assert float(np.max(mm6.level_view(0)[:, MIPMAP_CHANNEL_MAX])) > 0.05
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            m4a_path = tmp_path / "track.m4a"
+            wav2 = tmp_path / "stereo_in.wav"
+            stereo = np.column_stack(
+                [
+                    (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+                    (0.3 * np.sin(2.0 * np.pi * 554.0 * t)).astype(np.float32),
+                ]
+            )
+            sf.write(wav2, stereo, sr, subtype="PCM_16")
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-v", "error", "-i", str(wav2), "-c:a", "aac", str(m4a_path)],
+                capture_output=True,
+                check=False,
+            )
+            assert proc.returncode == 0
+            sha_m4a = hashlib.sha256(m4a_path.read_bytes()).hexdigest()
+            with worker.build_or_load(
+                source_path=m4a_path,
+                source_digest=sha_m4a,
+                stem_kind=StemKind.FULL_MIX,
+                sample_rate_hz=sr,
+                timeout=30.0,
+            ) as mm_m4a:
+                assert mm_m4a.header.total_frames > 0
+                assert float(np.max(mm_m4a.level_view(0)[:, MIPMAP_CHANNEL_MAX])) > 0.05

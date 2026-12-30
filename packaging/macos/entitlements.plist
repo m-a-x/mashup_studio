@@ -8,9 +8,6 @@
     <!-- Required where JIT runtimes or dynamic trampolines are present on Apple Silicon arm64 -->
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
-    <!-- Required by CoreAudio / PortAudio audio subsystem access -->
-    <key>com.apple.security.device.audio-input</key>
-    <true/>
     <!-- Required for loading bundled PySide6 / conda-forge / nanobind native shared libraries -->
     <key>com.apple.security.cs.disable-library-validation</key>
     <true/>

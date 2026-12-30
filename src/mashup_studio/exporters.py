@@ -37,6 +37,7 @@ import numpy as np
 import soundfile
 from pyrekordbox.rbxml import RekordboxXml
 
+from mashup_studio.app import find_bundled_executable
 from mashup_studio.contracts import (
     SUPPORTED_PROJECT_SAMPLE_RATES,
     AudioProcessingError,
@@ -214,12 +215,13 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
 def _resolve_ffmpeg_binary(ffmpeg_bin: str | None = None) -> str:
     if ffmpeg_bin is not None:
         return ffmpeg_bin
-    found = shutil.which("ffmpeg")
+    found = find_bundled_executable("ffmpeg") or shutil.which("ffmpeg")
     if found is None:
         raise AudioProcessingError(
-            "LGPL ffmpeg binary not found on PATH; ensure the Pixi environment is active."
+            "LGPL ffmpeg binary not found in app bundle or on PATH; "
+            "ensure the Pixi environment is active."
         )
-    return found
+    return str(found)
 
 
 def _resolve_default_masterer() -> LoudnessMasterer:
@@ -995,11 +997,38 @@ def _beats_to_seconds(
     return elapsed
 
 
+def _first_downbeat_bar_index(beat_grid: BeatGrid | None) -> int:
+    """Return the bar_index of Bar 1 (first downbeat), handling pickup beats cleanly."""
+    if beat_grid is None:
+        return 0
+    for beat in beat_grid.beats:
+        if beat.is_downbeat:
+            return int(beat.bar_index)
+    return 0
+
+
+def _resolve_track_clip_shift_frames(
+    manifest: MashupProjectManifest | None,
+    track_id: str | None,
+) -> int:
+    """Return net timeline frame shift (timeline_offset - source_in) for a track's first clip."""
+    if manifest is None or not track_id:
+        return 0
+    track_clips = [c for c in manifest.clips if c.track_id == track_id]
+    if not track_clips:
+        return 0
+    active_clips = [c for c in track_clips if not c.muted]
+    candidates = active_clips if active_clips else track_clips
+    ref_clip = min(candidates, key=lambda c: (c.timeline_offset_frames, c.source_in_frame))
+    return int(ref_clip.timeline_offset_frames) - int(ref_clip.source_in_frame)
+
+
 def _build_tempo_entries(
     *,
     master_bpm: float,
     tempo_automation: Sequence[TempoAutomationPoint],
     beat_grid: BeatGrid | None,
+    clip_shift_frames: int = 0,
 ) -> list[tuple[float, float, str, int]]:
     """Return Rekordbox ``TEMPO`` tuples ``(Inizio, Bpm, Metro, Battito)``."""
     beats_per_bar = beat_grid.beats_per_bar if beat_grid is not None else 4
@@ -1007,7 +1036,9 @@ def _build_tempo_entries(
 
     origin_sec = 0.0
     if beat_grid is not None:
-        shifted_frame = max(0, beat_grid.first_downbeat_frame + beat_grid.slip_offset_frames)
+        shifted_frame = max(
+            0, beat_grid.first_downbeat_frame + beat_grid.slip_offset_frames + clip_shift_frames
+        )
         origin_sec = shifted_frame / float(beat_grid.sample_rate_hz)
 
     # 1. Explicit master tempo automation points take precedence
@@ -1015,7 +1046,7 @@ def _build_tempo_entries(
         entries: list[tuple[float, float, str, int]] = []
         first_pt = tempo_automation[0]
         if first_pt.position_beats > 1e-6:
-            entries.append((round(origin_sec, 3), round(float(master_bpm), 2), metro, 1))
+            entries.append((round(origin_sec, 3) or 0.0, round(float(master_bpm), 2), metro, 1))
         for pt in tempo_automation:
             sec = _beats_to_seconds(
                 pt.position_beats,
@@ -1024,13 +1055,21 @@ def _build_tempo_entries(
                 origin_seconds=origin_sec,
             )
             battito = (round(pt.position_beats) % beats_per_bar) + 1
-            entries.append((round(sec, 3), round(float(pt.bpm), 2), metro, battito))
+            rounded_sec = round(sec, 3) or 0.0
+            entry = (rounded_sec, round(float(pt.bpm), 2), metro, battito)
+            if entries and entries[-1][0] == rounded_sec:
+                entries[-1] = entry
+            else:
+                entries.append(entry)
         return entries
 
     # 2. Variable-tempo BeatGrid emits tempo changes across downbeats/beats
     if beat_grid is not None and beat_grid.is_variable_tempo and len(beat_grid.beats) >= 2:
-        entries = []
-        slip_sec = beat_grid.slip_offset_frames / float(beat_grid.sample_rate_hz)
+        last_at_or_before_zero: tuple[float, float, str, int] | None = None
+        positive_entries: list[tuple[float, float, str, int]] = []
+        shift_sec = (beat_grid.slip_offset_frames + clip_shift_frames) / float(
+            beat_grid.sample_rate_hz
+        )
         last_bpm: float | None = None
         beats = beat_grid.beats
         for idx in range(len(beats) - 1):
@@ -1041,9 +1080,21 @@ def _build_tempo_entries(
                 continue
             inst_bpm = round(60.0 / dt, 2)
             if last_bpm is None or abs(inst_bpm - last_bpm) >= 0.05:
-                inizio = round(max(0.0, b0.time_seconds + slip_sec), 3)
-                entries.append((inizio, inst_bpm, metro, b0.beat_in_bar))
+                shifted_sec = round(b0.time_seconds + shift_sec, 3)
+                if shifted_sec <= 0.0:
+                    last_at_or_before_zero = (0.0, inst_bpm, metro, b0.beat_in_bar)
+                else:
+                    pos_entry = (shifted_sec, inst_bpm, metro, b0.beat_in_bar)
+                    if positive_entries and positive_entries[-1][0] == shifted_sec:
+                        positive_entries[-1] = pos_entry
+                    else:
+                        positive_entries.append(pos_entry)
                 last_bpm = inst_bpm
+        entries = (
+            [last_at_or_before_zero, *positive_entries]
+            if last_at_or_before_zero is not None
+            else positive_entries
+        )
         if entries:
             return entries
 
@@ -1084,13 +1135,21 @@ def export_rekordbox_xml(
         raise ContractValidationError(f"duration_seconds must be > 0, got {duration_seconds}.")
 
     resolved_grid = beat_grid
+    grid_track_id: str | None = None
     if resolved_grid is None and manifest is not None:
         for track in manifest.tracks:
             if track.beat_grid is not None:
                 resolved_grid = track.beat_grid
+                grid_track_id = track.track_id
+                break
+    elif resolved_grid is not None and manifest is not None:
+        for track in manifest.tracks:
+            if track.beat_grid == resolved_grid:
+                grid_track_id = track.track_id
                 break
 
     resolved_phrases: tuple[PhraseSegment, ...]
+    phrase_grid = resolved_grid
     phrase_beats_per_bar = resolved_grid.beats_per_bar if resolved_grid is not None else 4
     if phrases is not None:
         resolved_phrases = tuple(phrases)
@@ -1100,11 +1159,15 @@ def export_rekordbox_xml(
             if track.phrases:
                 found_phrases = track.phrases
                 if track.beat_grid is not None:
+                    phrase_grid = track.beat_grid
                     phrase_beats_per_bar = track.beat_grid.beats_per_bar
                 break
         resolved_phrases = found_phrases
     else:
         resolved_phrases = ()
+
+    bar1_index = _first_downbeat_bar_index(phrase_grid)
+    ref_clip_shift_frames = _resolve_track_clip_shift_frames(manifest, grid_track_id)
 
     resolved_cues: tuple[CueMarker, ...] = (
         tuple(cue_markers)
@@ -1155,6 +1218,7 @@ def export_rekordbox_xml(
         master_bpm=average_bpm,
         tempo_automation=tempo_automation,
         beat_grid=resolved_grid,
+        clip_shift_frames=ref_clip_shift_frames,
     )
     origin_sec = tempo_entries[0][0] if tempo_entries else 0.0
     for inizio, bpm_val, metro, battito in tempo_entries:
@@ -1222,16 +1286,21 @@ def export_rekordbox_xml(
             phrase.label,
             (phrase.label.value.replace("_", " ").title(), "#38BDF8"),
         )
-        start_beats = float(phrase.start_bar * phrase_beats_per_bar)
-        start_sec = round(
-            _beats_to_seconds(
-                start_beats,
-                master_bpm=average_bpm,
-                tempo_automation=tempo_automation,
-                origin_seconds=origin_sec,
-            ),
-            3,
-        )
+        rel_bars = phrase.start_bar - bar1_index
+        if rel_bars >= 0:
+            start_beats = float(rel_bars * phrase_beats_per_bar)
+            start_sec = round(
+                _beats_to_seconds(
+                    start_beats,
+                    master_bpm=average_bpm,
+                    tempo_automation=tempo_automation,
+                    origin_seconds=origin_sec,
+                ),
+                3,
+            )
+        else:
+            pickup_shift_sec = float(-rel_bars * phrase_beats_per_bar) * (60.0 / average_bpm)
+            start_sec = round(max(0.0, origin_sec - pickup_shift_sec), 3)
         norm_name = display_name.lower()
 
         already_present = any(
@@ -1292,16 +1361,38 @@ def _default_rekordbox_xml_path(output_path: Path) -> Path:
 def _scale_stem_for_mastering(
     stem: NDArray[np.float32],
     *,
+    sample_rate_hz: int,
     applied_linear_gain_db: float,
     ceiling_dbtp: float,
+    lookahead_ms: float = 5.0,
+    release_ms: float = 80.0,
+    oversample_factor: int = 4,
 ) -> NDArray[np.float32]:
-    """Apply matching constant linear mastering gain to an individual stem with peak ceiling."""
+    """Apply matching constant linear mastering gain + smooth true-peak limiting to a stem."""
     linear_gain = float(10.0 ** (applied_linear_gain_db / 20.0))
     scaled = np.ascontiguousarray(stem.astype(np.float64) * linear_gain, dtype=np.float32)
+    try:
+        mastering_mod = importlib.import_module("mashup_studio.mastering")
+        limiter_fn = getattr(mastering_mod, "apply_true_peak_limiter", None)
+    except ModuleNotFoundError:
+        limiter_fn = None
+
+    if callable(limiter_fn):
+        limited, _reduction_db = limiter_fn(
+            scaled,
+            sample_rate_hz,
+            ceiling_dbtp=ceiling_dbtp,
+            lookahead_ms=lookahead_ms,
+            release_ms=release_ms,
+            oversample_factor=oversample_factor,
+        )
+        return np.ascontiguousarray(limited, dtype=np.float32)
+
     ceiling_linear = float(10.0 ** (ceiling_dbtp / 20.0))
-    if float(np.max(np.abs(scaled))) > ceiling_linear:
+    peak = float(np.max(np.abs(scaled))) if scaled.size > 0 else 0.0
+    if peak > ceiling_linear and peak > 0.0:
         scaled = np.ascontiguousarray(
-            np.clip(scaled, -ceiling_linear, ceiling_linear),
+            scaled.astype(np.float64) * (ceiling_linear / peak),
             dtype=np.float32,
         )
     return scaled
@@ -1448,17 +1539,44 @@ def export_mashup(
         ):
             gain_db = mastering_report.applied_linear_gain_db
             ceiling_dbtp = request.mastering.true_peak_ceiling_dbtp
+            lookahead_ms = request.mastering.lookahead_ms
+            release_ms = request.mastering.release_ms
+            oversample_factor = request.mastering.oversample_factor
             drums = _scale_stem_for_mastering(
-                drums, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+                drums,
+                sample_rate_hz=sr,
+                applied_linear_gain_db=gain_db,
+                ceiling_dbtp=ceiling_dbtp,
+                lookahead_ms=lookahead_ms,
+                release_ms=release_ms,
+                oversample_factor=oversample_factor,
             )
             bass = _scale_stem_for_mastering(
-                bass, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+                bass,
+                sample_rate_hz=sr,
+                applied_linear_gain_db=gain_db,
+                ceiling_dbtp=ceiling_dbtp,
+                lookahead_ms=lookahead_ms,
+                release_ms=release_ms,
+                oversample_factor=oversample_factor,
             )
             other = _scale_stem_for_mastering(
-                other, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+                other,
+                sample_rate_hz=sr,
+                applied_linear_gain_db=gain_db,
+                ceiling_dbtp=ceiling_dbtp,
+                lookahead_ms=lookahead_ms,
+                release_ms=release_ms,
+                oversample_factor=oversample_factor,
             )
             vocals = _scale_stem_for_mastering(
-                vocals, applied_linear_gain_db=gain_db, ceiling_dbtp=ceiling_dbtp
+                vocals,
+                sample_rate_hz=sr,
+                applied_linear_gain_db=gain_db,
+                ceiling_dbtp=ceiling_dbtp,
+                lookahead_ms=lookahead_ms,
+                release_ms=release_ms,
+                oversample_factor=oversample_factor,
             )
         resolved_muxer = stem_muxer if stem_muxer is not None else _resolve_default_stem_muxer()
         stem_req = StemMuxRequest(

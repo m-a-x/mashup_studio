@@ -1262,10 +1262,25 @@ def compute_timeline_layout(
             for clip in stem_clips:
                 by_kind.setdefault(clip.stem_kind, []).append(clip)
 
-            for kind in FOUR_STEM_ORDER:
-                sublane_specs.append((kind, by_kind.pop(kind, [])))
-            for extra_kind in sorted(by_kind.keys(), key=lambda k: _CANONICAL_STEM_RANK.get(k, 99)):
-                sublane_specs.append((extra_kind, by_kind[extra_kind]))
+            is_compact_stem_partition = bool(by_kind) and (
+                (
+                    StemKind.INSTRUMENTAL in by_kind
+                    and StemKind.DRUMS not in by_kind
+                    and StemKind.BASS not in by_kind
+                    and StemKind.OTHER not in by_kind
+                )
+                or set(by_kind.keys()).issubset({StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS})
+            )
+            if is_compact_stem_partition:
+                for kind in sorted(by_kind.keys(), key=lambda k: _CANONICAL_STEM_RANK.get(k, 99)):
+                    sublane_specs.append((kind, by_kind[kind]))
+            else:
+                for kind in FOUR_STEM_ORDER:
+                    sublane_specs.append((kind, by_kind.pop(kind, [])))
+                for extra_kind in sorted(
+                    by_kind.keys(), key=lambda k: _CANONICAL_STEM_RANK.get(k, 99)
+                ):
+                    sublane_specs.append((extra_kind, by_kind[extra_kind]))
 
             for sub_idx, (kind, sub_clips) in enumerate(sublane_specs):
                 if sub_idx > 0:
@@ -1952,6 +1967,11 @@ class TimelineController:
                 sample_rate_hz=manifest.sample_rate_hz,
             )
         self._state.sync_max_timeline_frames()
+        if (
+            self._state.selected_clip_id is not None
+            and self._state.clip_by_id(self._state.selected_clip_id) is None
+        ):
+            self._state.selected_clip_id = None
         self._validate_selected_warp_anchor()
         if reset_undo:
             self._undo.clear()
@@ -2002,6 +2022,14 @@ class TimelineController:
         if updated != self._state.viewport:
             self._state.viewport = updated
             # Vertical scroll changes lane Y uniforms/rects only, not mipmap bucket slices!
+            self._mark_uniforms_dirty()
+        return self._state.viewport
+
+    def set_scroll_y(self, scroll_y_px: float) -> TimelineViewport:
+        layout = self._state.compute_layout()
+        updated = self._state.viewport.with_scroll_y(scroll_y_px, layout.max_scroll_y_px)
+        if updated != self._state.viewport:
+            self._state.viewport = updated
             self._mark_uniforms_dirty()
         return self._state.viewport
 
@@ -2316,11 +2344,81 @@ class TimelineController:
         updated_clip = remove_warp_anchor_in_clip(clip, anchor_index)
         self._state.manifest = self._replace_clip(updated_clip)
         self._state.sync_max_timeline_frames()
+        if (
+            self._state.selected_clip_id is not None
+            and self._state.clip_by_id(self._state.selected_clip_id) is None
+        ):
+            self._state.selected_clip_id = None
         self._validate_selected_warp_anchor()
         if record_undo:
             self._undo.push(f"Remove warp anchor ({clip_id})", before, self._snapshot())
         self._mark_buckets_dirty()
         return updated_clip
+
+    def remove_clip(
+        self,
+        clip_id: str,
+        *,
+        record_undo: bool = True,
+    ) -> StemClip:
+        """Remove a clip from the timeline manifest cleanly (undoable)."""
+        clip = self._state.clip_by_id(clip_id)
+        if clip is None:
+            raise ContractValidationError(f"Unknown clip_id: {clip_id!r}.")
+        before = self._snapshot()
+        remaining = tuple(c for c in self._state.manifest.clips if c.clip_id != clip_id)
+        self._state.manifest = replace(self._state.manifest, clips=remaining)
+        if self._state.selected_clip_id == clip_id:
+            self._state.selected_clip_id = remaining[0].clip_id if remaining else None
+        self._validate_selected_warp_anchor()
+        self._state.sync_max_timeline_frames()
+        if record_undo:
+            self._undo.push(f"Remove clip ({clip_id})", before, self._snapshot())
+        self._mark_buckets_dirty()
+        return clip
+
+    def duplicate_clip(
+        self,
+        clip_id: str,
+        *,
+        timeline_offset_frames: int | None = None,
+        record_undo: bool = True,
+    ) -> StemClip:
+        """Duplicate ``clip_id`` onto the timeline immediately after its warped end."""
+        clip = self._state.clip_by_id(clip_id)
+        if clip is None:
+            raise ContractValidationError(f"Unknown clip_id: {clip_id!r}.")
+        existing_ids = {c.clip_id for c in self._state.manifest.clips}
+        base = f"{clip.clip_id}-copy"
+        candidate = base
+        counter = 2
+        while candidate in existing_ids:
+            candidate = f"{base}-{counter}"
+            counter += 1
+
+        if timeline_offset_frames is None:
+            tmap = ClipTimeMap.from_clip(clip)
+            next_offset = max(0, int(tmap.active_timeline_end_frame))
+        else:
+            next_offset = max(0, _require_int(timeline_offset_frames, "timeline_offset_frames"))
+
+        before = self._snapshot()
+        cloned = replace(
+            clip,
+            clip_id=candidate,
+            timeline_offset_frames=next_offset,
+        )
+        self._state.manifest = replace(
+            self._state.manifest,
+            clips=(*self._state.manifest.clips, cloned),
+        )
+        self._state.selected_clip_id = cloned.clip_id
+        self._state.selected_warp_anchor = None
+        self._state.sync_max_timeline_frames()
+        if record_undo:
+            self._undo.push(f"Duplicate clip ({clip_id})", before, self._snapshot())
+        self._mark_buckets_dirty()
+        return cloned
 
 
 __all__ = [

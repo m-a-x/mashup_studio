@@ -75,6 +75,8 @@ _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _COLOR_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _CAMELOT_RE: Final[re.Pattern[str]] = re.compile(r"^(1[0-2]|[1-9])([AaBb])$")
 _CACHE_EXT_RE: Final[re.Pattern[str]] = re.compile(r"^\.[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
+_SEMVER_RE: Final[re.Pattern[str]] = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_SUPPORTED_SCHEMA_MAJOR: Final[int] = 1
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +150,22 @@ def _require_sample_rate(sample_rate_hz: int, field_name: str = "sample_rate_hz"
         raise ContractValidationError(
             f"{field_name} must be one of {SUPPORTED_PROJECT_SAMPLE_RATES}, got {sample_rate_hz}."
         )
+
+
+def _validate_schema_version(schema_version: str) -> tuple[int, int, int]:
+    _require_non_empty_str(schema_version, "schema_version")
+    match = _SEMVER_RE.fullmatch(schema_version.strip())
+    if match is None:
+        raise ContractValidationError(
+            f"Invalid schema_version {schema_version!r} (expected MAJOR.MINOR.PATCH)."
+        )
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if major != _SUPPORTED_SCHEMA_MAJOR:
+        raise ContractValidationError(
+            f"Unsupported manifest schema_version {schema_version!r} "
+            f"(supported major version is {_SUPPORTED_SCHEMA_MAJOR}.x.y)."
+        )
+    return (major, minor, patch)
 
 
 def _is_power_of_two(value: int) -> bool:
@@ -1408,11 +1426,14 @@ class SourceTrackRef:
     beat_grid: BeatGrid | None = None
     phrases: tuple[PhraseSegment, ...] = ()
     key_analysis: KeyAnalysis | None = None
+    source_path: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.track_id, "track_id")
         validate_sha256(self.audio_sha256, field_name="audio_sha256")
         _require_non_empty_str(self.original_filename, "original_filename")
+        if self.source_path is not None:
+            _require_non_empty_str(self.source_path, "source_path")
         _require_int(self.duration_frames, "duration_frames")
         if self.duration_frames <= 0:
             raise ContractValidationError(
@@ -1422,7 +1443,17 @@ class SourceTrackRef:
         _require_int(self.channels, "channels")
         if self.channels not in (1, 2):
             raise ContractValidationError(f"channels must be 1 or 2, got {self.channels}.")
-        _require_range(self.integrated_lufs, "integrated_lufs", low=-70.0, high=0.0)
+        if not (
+            not isinstance(self.integrated_lufs, bool)
+            and isinstance(self.integrated_lufs, (int, float))
+            and self.integrated_lufs == -math.inf
+        ):
+            _require_range(
+                self.integrated_lufs,
+                "integrated_lufs",
+                low=LUFS_GATE_FLOOR,
+                high=48.0,
+            )
         _require_range(self.loudness_range_lu, "loudness_range_lu", low=0.0)
 
         if self.beat_grid is not None:
@@ -1543,7 +1574,7 @@ class MashupProjectManifest:
     def __post_init__(self) -> None:
         _require_non_empty_str(self.project_id, "project_id")
         _require_non_empty_str(self.title, "title")
-        _require_non_empty_str(self.schema_version, "schema_version")
+        _validate_schema_version(self.schema_version)
         _require_sample_rate(self.sample_rate_hz)
         _require_range(self.master_bpm, "master_bpm", low=MIN_BPM, high=MAX_BPM)
         _require_range(self.concert_pitch_hz, "concert_pitch_hz", low=400.0, high=480.0)
@@ -1625,6 +1656,8 @@ class MashupProjectManifest:
     def from_dict(cls, data: Mapping[str, object]) -> MashupProjectManifest:
         """Deserialize and validate a manifest dictionary."""
         try:
+            schema_version = _as_str(data["schema_version"], "schema_version")
+            _validate_schema_version(schema_version)
             raw_master_key = data.get("master_key")
             master_key = (
                 CamelotKey.parse(_as_str(raw_master_key, "master_key"))
@@ -1650,7 +1683,7 @@ class MashupProjectManifest:
                 for item in _as_mapping_list(data.get("cue_markers", ()), "cue_markers")
             )
             return cls(
-                schema_version=_as_str(data["schema_version"], "schema_version"),
+                schema_version=schema_version,
                 project_id=_as_str(data["project_id"], "project_id"),
                 title=_as_str(data["title"], "title"),
                 license_track=LicenseTrack(
@@ -1866,10 +1899,11 @@ def _track_to_dict(track: SourceTrackRef) -> dict[str, object]:
         "track_id": track.track_id,
         "audio_sha256": track.audio_sha256,
         "original_filename": track.original_filename,
+        "source_path": track.source_path,
         "duration_frames": track.duration_frames,
         "sample_rate_hz": track.sample_rate_hz,
         "channels": track.channels,
-        "integrated_lufs": track.integrated_lufs,
+        "integrated_lufs": None if track.integrated_lufs == -math.inf else track.integrated_lufs,
         "loudness_range_lu": track.loudness_range_lu,
         "beat_grid": _beat_grid_to_dict(track.beat_grid) if track.beat_grid is not None else None,
         "phrases": [_phrase_to_dict(p) for p in track.phrases],
@@ -1882,6 +1916,14 @@ def _track_to_dict(track: SourceTrackRef) -> dict[str, object]:
 def _track_from_dict(data: Mapping[str, object]) -> SourceTrackRef:
     raw_grid = data.get("beat_grid")
     raw_key = data.get("key_analysis")
+    raw_source_path = data.get("source_path")
+    source_path = _as_str(raw_source_path, "source_path") if raw_source_path is not None else None
+    if "integrated_lufs" not in data:
+        integrated_lufs = DEFAULT_MIXING_REFERENCE_LUFS
+    elif data["integrated_lufs"] is None or data["integrated_lufs"] == "-inf":
+        integrated_lufs = -math.inf
+    else:
+        integrated_lufs = _as_float(data["integrated_lufs"], "integrated_lufs")
     return SourceTrackRef(
         track_id=_as_str(data["track_id"], "track_id"),
         audio_sha256=_as_str(data["audio_sha256"], "audio_sha256"),
@@ -1889,9 +1931,7 @@ def _track_from_dict(data: Mapping[str, object]) -> SourceTrackRef:
         duration_frames=_as_int(data["duration_frames"], "duration_frames"),
         sample_rate_hz=_as_int(data["sample_rate_hz"], "sample_rate_hz"),
         channels=_as_int(data.get("channels", 2), "channels"),
-        integrated_lufs=_as_float(
-            data.get("integrated_lufs", DEFAULT_MIXING_REFERENCE_LUFS), "integrated_lufs"
-        ),
+        integrated_lufs=integrated_lufs,
         loudness_range_lu=_as_float(data.get("loudness_range_lu", 0.0), "loudness_range_lu"),
         beat_grid=(
             _beat_grid_from_dict(_as_mapping(raw_grid, "beat_grid"))
@@ -1906,6 +1946,7 @@ def _track_from_dict(data: Mapping[str, object]) -> SourceTrackRef:
             if raw_key is not None
             else None
         ),
+        source_path=source_path,
     )
 
 

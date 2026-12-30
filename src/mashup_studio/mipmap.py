@@ -2228,12 +2228,7 @@ def _stream_source_into_accumulator(
             native_sr = int(sound_fh.samplerate)
             native_channels = int(sound_fh.channels)
             total_frames_est = max(0, int(sound_fh.frames))
-            if native_channels not in (1, 2):
-                raise AudioProcessingError(
-                    f"Unsupported channel count ({native_channels}) in {source_path}; "
-                    "expected mono or stereo."
-                )
-            if native_sr == sample_rate_hz:
+            if native_channels in (1, 2) and native_sr == sample_rate_hz:
                 processed = 0
                 for block in sound_fh.blocks(
                     blocksize=chunk_frames,
@@ -2249,10 +2244,11 @@ def _stream_source_into_accumulator(
                 return
     except (AudioProcessingError, ContractValidationError, CacheIntegrityError):
         raise
-    except (OSError, RuntimeError, ValueError) as err:
-        raise AudioProcessingError(f"Failed to decode audio file {source_path}: {err}") from err
+    except (OSError, RuntimeError, ValueError):
+        # Fall through to decode_audio_file (LGPL ffmpeg fallback for M4A/AAC/ALAC/.stem.m4a)
+        pass
 
-    # Non-matching sample rate (e.g. 22,050 Hz -> 48,000 Hz): resample cleanly via Track-B decoder
+    # Fallback path: >2ch surround downmix, resampling, or ffmpeg container decode (.m4a/.aac)
     decoded = decode_audio_file(source_path, target_sample_rate_hz=sample_rate_hz)
     total_frames = int(decoded.audio.shape[0])
     processed = 0

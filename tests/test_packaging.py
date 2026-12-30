@@ -86,6 +86,8 @@ class TestBuildDistPlans:
         # Mandatory Nuitka standalone & PySide6 / wgpu / compiled extension flags
         assert "--standalone" in cmd
         assert "--enable-plugin=pyside6" in cmd
+        expected_folder = "Mashup Studio" if target_os == "macos" else "mashup-studio"
+        assert f"--output-folder-name={expected_folder}" in cmd
         assert "--include-package=wgpu" in cmd
         assert "--include-package-data=wgpu" in cmd
         assert "--include-package=rendercanvas" in cmd
@@ -117,7 +119,11 @@ class TestBuildDistPlans:
         assert "--onefile" not in cmd
         assert "-F" not in cmd
 
-        if target_os == "windows":
+        if target_os == "linux":
+            assert "--noinclude-dlls=libreadline.so*" in cmd
+            assert any("ffmpeg" in b for b in plan["bundled_binaries"])
+            assert any(Path(b).name == "libsndfile.so.1" for b in plan["bundled_binaries"])
+        elif target_os == "windows":
             assert "--windows-console-mode=disable" in cmd
             assert "packaging/windows/mashup_studio.iss" in plan["packaging_artifacts"]
         elif target_os == "macos":
@@ -277,6 +283,36 @@ class TestTrackBPackagingGuards:
         with pytest.raises(mod.TrackBComplianceError, match=r"vocal_model\.onnx"):
             mod.audit_no_bundled_model_weights([tmp_path])
 
+    def test_conda_meta_gpl_ffmpeg_and_dist_libreadline_rejected(self, tmp_path: Path) -> None:
+        mod = _load_build_dist_module()
+        conda_meta = tmp_path / "conda-meta"
+        conda_meta.mkdir()
+        (conda_meta / "ffmpeg-7.0-gpl_h1234_0.json").write_text(
+            json.dumps({"name": "ffmpeg", "build": "gpl_h1234_0", "license": "GPL-3.0"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(mod.TrackBComplianceError, match="ffmpeg"):
+            mod.audit_track_b_packages(["PySide6"], conda_meta_dir=conda_meta)
+
+        dist_dir = tmp_path / "dist_linux"
+        dist_dir.mkdir()
+        readline_so = dist_dir / "libreadline.so.8"
+        readline_so.write_bytes(b"fake-elf")
+        weight_file = dist_dir / "leaked.onnx"
+        weight_file.write_bytes(b"fake-onnx")
+        with pytest.raises(mod.TrackBComplianceError, match="libreadline"):
+            mod.audit_track_b_packages(["PySide6"], dist_dir=dist_dir)
+
+        pruned = mod.prune_disallowed_bundle_files(
+            dist_dir, target_platform=mod.TargetPlatform.LINUX
+        )
+        assert readline_so in pruned
+        assert weight_file in pruned
+        assert not readline_so.exists()
+        assert not weight_file.exists()
+        mod.audit_track_b_packages(["PySide6"], dist_dir=dist_dir)
+        mod.audit_no_bundled_model_weights([dist_dir])
+
 
 # ---------------------------------------------------------------------------
 # 3. macOS Entitlements Plist, Windows InnoSetup Script, & macOS Signing Script
@@ -290,7 +326,8 @@ class TestPlatformPackagingArtifacts:
         assert isinstance(parsed, dict)
         assert parsed.get("com.apple.security.cs.allow-unsigned-executable-memory") is True
         assert parsed.get("com.apple.security.cs.allow-jit") is True
-        assert parsed.get("com.apple.security.device.audio-input") is True
+        assert parsed.get("com.apple.security.cs.disable-library-validation") is True
+        assert "com.apple.security.device.audio-input" not in parsed
 
     def test_windows_innosetup_script_onedir_association_signtool_and_override_note(self) -> None:
         assert INNO_ISS_PATH.is_file()
@@ -302,7 +339,9 @@ class TestPlatformPackagingArtifacts:
         assert ".mashup" in text
         assert '--project ""%1""' in text
         assert "SignTool=" in text
-        assert "WIN_PD_OVERRIDE_" in text
+        assert "WIN_PD_OVERRIDE_LOCAL_APPDATA" in text
+        assert "WIN_PD_OVERRIDE_APPDATA" in text
+        assert "WIN_PD_OVERRIDE_DATA_DIR" not in text
         assert "NEVER package `--onefile`" in text
 
         # SignTool and SignedUninstaller MUST be guarded inside #ifdef SIGN_ENABLED ... #endif
@@ -339,12 +378,14 @@ class TestPlatformPackagingArtifacts:
             b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00" + b"\x00" * 16
         )
         macho_exec.chmod(0o755)
-        # 64-bit arm64 Mach-O dylib inside framework without .dylib suffix (MH_DYLIB = 6)
-        fw_bin = fw_dir / "QtCore"
+        # 64-bit arm64 Mach-O dylib inside framework (extensionless, 0644 perms, MH_DYLIB = 6)
+        fw_ver_dir = fw_dir / "Versions" / "A"
+        fw_ver_dir.mkdir(parents=True)
+        fw_bin = fw_ver_dir / "QtCore"
         fw_bin.write_bytes(
             b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00" + b"\x00" * 16
         )
-        fw_bin.chmod(0o755)
+        fw_bin.chmod(0o644)
 
         fake_dmg = tmp_path / "MashupStudio-arm64.dmg"
         dry = subprocess.run(
@@ -401,6 +442,10 @@ class TestPlatformPackagingArtifacts:
         assert "--standalone" in readme
         assert "--onedir" in readme
         assert "--onefile" in readme
-        assert "WIN_PD_OVERRIDE_" in readme
+        assert "/DSIGN_ENABLED" in readme
+        assert "WIN_PD_OVERRIDE_LOCAL_APPDATA" in readme
+        assert "WIN_PD_OVERRIDE_APPDATA" in readme
+        assert "WIN_PD_OVERRIDE_DATA_DIR" not in readme
+        assert "com.apple.security.device.audio-input" not in readme
         assert "notarytool" in readme
         assert "Track B" in readme

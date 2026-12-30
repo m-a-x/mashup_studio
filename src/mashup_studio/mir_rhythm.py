@@ -16,6 +16,8 @@ import functools
 import hashlib
 import importlib
 import math
+import shutil
+import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -28,6 +30,7 @@ import soundfile
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 from scipy.signal import resample, resample_poly
 
+from mashup_studio.app import find_bundled_executable
 from mashup_studio.contracts import (
     DEFAULT_SAMPLE_RATE_HZ,
     MAX_BPM,
@@ -425,6 +428,75 @@ def resample_audio(
     return out
 
 
+def _downmix_multichannel_to_stereo(audio: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Fold >2-channel audio deterministically to stereo float32 without clipping."""
+    channels = int(audio.shape[1])
+    if channels <= 2:
+        return audio
+    arr_f64 = audio.astype(np.float64, copy=False)
+    if channels == 6:
+        # ITU-R BS.775 5.1 layout: L(0), R(1), C(2), LFE(3), Ls(4), Rs(5)
+        inv_sqrt2 = math.sqrt(0.5)
+        norm = 1.0 / (1.0 + math.sqrt(2.0))
+        left = (arr_f64[:, 0] + inv_sqrt2 * arr_f64[:, 2] + inv_sqrt2 * arr_f64[:, 4]) * norm
+        right = (arr_f64[:, 1] + inv_sqrt2 * arr_f64[:, 2] + inv_sqrt2 * arr_f64[:, 5]) * norm
+    else:
+        left = np.mean(arr_f64[:, 0::2], axis=1)
+        right = np.mean(arr_f64[:, 1::2], axis=1)
+    stereo = np.stack((left, right), axis=1)
+    return np.ascontiguousarray(stereo, dtype=np.float32)
+
+
+def _decode_with_ffmpeg(
+    file_path: Path,
+    *,
+    target_sample_rate_hz: int,
+) -> tuple[NDArray[np.float32], int, str, str] | None:
+    """Decode formats unsupported by libsndfile (e.g. M4A/AAC/ALAC/MP4) via LGPL ffmpeg."""
+    ffmpeg_bin = find_bundled_executable("ffmpeg") or shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    cmd = [
+        ffmpeg_bin,
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(file_path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "2",
+        "-ar",
+        str(target_sample_rate_hz),
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+            timeout=120.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    raw_bytes = proc.stdout
+    usable_bytes = len(raw_bytes) - (len(raw_bytes) % 8)
+    if usable_bytes <= 0:
+        return None
+    samples = np.frombuffer(raw_bytes[:usable_bytes], dtype="<f4").reshape(-1, 2).copy()
+    audio = np.ascontiguousarray(samples, dtype=np.float32)
+    fmt = file_path.suffix.lstrip(".").upper() or "FFMPEG"
+    return (audio, target_sample_rate_hz, fmt, "FFMPEG_F32LE")
+
+
 def decode_audio_file(
     path: Path | str,
     *,
@@ -435,8 +507,11 @@ def decode_audio_file(
 
     Streams frames via ``soundfile.SoundFile.read`` until EOF rather than relying on
     ``SoundFile.frames`` (which can be an estimate on compressed VBR formats),
-    computes the exact SHA-256 digest of the raw source bytes, and resamples via
-    polyphase filtering when the source rate differs from ``target_sample_rate_hz``.
+    falls back to LGPL ``ffmpeg`` for containers unsupported by ``libsndfile``
+    (such as ``.m4a`` / ``.aac`` / ALAC / ``.stem.m4a``), downmixes ``>2ch``
+    surround files cleanly to stereo, computes the exact SHA-256 digest of the raw
+    source bytes, and resamples via polyphase filtering when the source rate differs
+    from ``target_sample_rate_hz``.
     """
     target_sr = _require_project_sample_rate(target_sample_rate_hz, as_contract_error=False)
     chunk_len = _require_positive_int(block_frames, "block_frames")
@@ -447,6 +522,10 @@ def decode_audio_file(
     source_sha256 = compute_file_sha256(file_path)
 
     chunks: list[NDArray[np.float32]] = []
+    raw_audio: NDArray[np.float32] | None = None
+    source_sr = target_sr
+    source_format = ""
+    source_subtype = ""
     try:
         with soundfile.SoundFile(str(file_path), mode="r") as sf_handle:
             source_sr = int(sf_handle.samplerate)
@@ -465,12 +544,16 @@ def decode_audio_file(
     except AudioProcessingError:
         raise
     except (soundfile.LibsndfileError, OSError, RuntimeError, ValueError) as err:
-        raise AudioProcessingError(f"Failed to decode audio file {file_path}: {err}") from err
+        ff_decoded = _decode_with_ffmpeg(file_path, target_sample_rate_hz=target_sr)
+        if ff_decoded is None:
+            raise AudioProcessingError(f"Failed to decode audio file {file_path}: {err}") from err
+        raw_audio, source_sr, source_format, source_subtype = ff_decoded
 
-    if not chunks:
-        raise AudioProcessingError(f"Decoded audio file {file_path} contains zero frames.")
+    if raw_audio is None:
+        if not chunks:
+            raise AudioProcessingError(f"Decoded audio file {file_path} contains zero frames.")
+        raw_audio = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32)
 
-    raw_audio = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32)
     if raw_audio.ndim != 2 or raw_audio.shape[0] <= 0 or raw_audio.shape[1] <= 0:
         raise AudioProcessingError(
             f"Decoded audio file {file_path} produced invalid shape {raw_audio.shape}."
@@ -479,6 +562,9 @@ def decode_audio_file(
         raise AudioProcessingError(
             f"Decoded audio file {file_path} contains NaN or infinite sample values."
         )
+
+    if raw_audio.shape[1] > 2:
+        raw_audio = _downmix_multichannel_to_stereo(raw_audio)
 
     source_frames = int(raw_audio.shape[0])
     standardized = (

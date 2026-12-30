@@ -21,6 +21,7 @@ import bisect
 import concurrent.futures
 import contextlib
 import hashlib
+import logging
 import math
 import os
 import threading
@@ -51,15 +52,17 @@ from mashup_studio.contracts import (
 from mashup_studio.stretch import SignalsmithStretcher
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from numpy.typing import NDArray
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_RING_BUFFER_FRAMES: Final[int] = 4_096
 DEFAULT_SMOOTHING_MS: Final[float] = 7.5
 DEFAULT_FEEDER_CHUNK_FRAMES: Final[int] = 512
 DEFAULT_FEEDER_POLL_INTERVAL_S: Final[float] = 0.002
-DEFAULT_MAX_LANES: Final[int] = 16
+DEFAULT_MAX_LANES: Final[int] = 32
 DEFAULT_OFFLINE_WORKERS: Final[int] = 2
 
 VOCAL_STEM_KINDS: Final[frozenset[StemKind]] = frozenset(
@@ -114,6 +117,11 @@ class LaneStatus:
     gain_db: float
     faulted: bool = False
     fault_error: str | None = None
+    offline_render_error: str | None = None
+    source_in_frame: int = 0
+    source_out_frame: int = 0
+    time_map: tuple[WarpAnchor, ...] = ()
+    pitch_shift: PitchShiftSpec = field(default_factory=PitchShiftSpec)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +140,7 @@ class MixerTelemetry:
     reclaimed_count: int
     smooth_samples: int
     active_lanes: int
+    offline_render_error_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +187,30 @@ def _to_stereo_f32(audio: NDArray[np.float32]) -> NDArray[np.float32]:
         return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+_CACHE_NONCE_LOCK = threading.Lock()
+_CACHE_NONCE_COUNTER = 0
+
+
+def _is_finite_chunked(
+    audio: NDArray[np.float32],
+    *,
+    chunk_frames: int = 262_144,
+) -> bool:
+    """Verify all samples are finite using bounded-memory slices (safe for large memmaps)."""
+    total_frames = int(audio.shape[0])
+    for pos in range(0, total_frames, chunk_frames):
+        if not bool(np.all(np.isfinite(audio[pos : pos + chunk_frames]))):
+            return False
+    return True
+
+
+def _next_cache_nonce() -> int:
+    global _CACHE_NONCE_COUNTER
+    with _CACHE_NONCE_LOCK:
+        _CACHE_NONCE_COUNTER += 1
+        return _CACHE_NONCE_COUNTER
+
+
 def write_stem_memmap(
     path: Path,
     audio: NDArray[np.float32],
@@ -194,13 +227,16 @@ def write_stem_memmap(
         raise AudioProcessingError("Audio buffer contains NaN or Inf samples.")
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{_next_cache_nonce()}.tmp"
+    )
     try:
         with tmp_path.open("wb") as fh:
             fh.write(memoryview(prepared).cast("B"))
         os.replace(tmp_path, path)
     except OSError as err:
-        tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise AudioProcessingError(f"Failed to write stem memmap {path}: {err}") from err
     return path
 
@@ -469,6 +505,11 @@ class LivePreviewStream:
     def total_output_frames(self) -> int:
         return self._tmap.total_output_frames
 
+    def set_timeline_offset(self, timeline_offset_frames: int) -> None:
+        """Update the clip's timeline start frame and invalidate the stream cursor."""
+        self._timeline_offset = max(0, int(timeline_offset_frames))
+        self._stream_cursor_timeline = None
+
     def seek(self, timeline_frame: int) -> None:
         """Align the live preview stretcher to an exact timeline frame via outputSeek."""
         active_start = self._timeline_offset + self._tmap.leading_silence_frames
@@ -602,6 +643,7 @@ class _ManagedLane:
     offline_memmap_owned: bool = False
     offline_memmap_owned_handle: bool = False
     offline_future: concurrent.futures.Future[None] | None = None
+    inflight_offline_futures: set[concurrent.futures.Future[None]] = field(default_factory=set)
     pending_offline_swap: _PendingOfflineSwap | None = None
     pending_source_reset: bool = False
     pending_source_reset_counts_swap: bool = False
@@ -610,6 +652,7 @@ class _ManagedLane:
     removed: bool = False
     faulted: bool = False
     fault_error: str | None = None
+    offline_render_error: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -651,9 +694,11 @@ class MashupMixer:
         smoothing_ms: float = DEFAULT_SMOOTHING_MS,
         max_lanes: int = DEFAULT_MAX_LANES,
         cache_dir: Path | None = None,
+        persistent_cache: bool = False,
         offline_workers: int = DEFAULT_OFFLINE_WORKERS,
         feeder_chunk_frames: int = DEFAULT_FEEDER_CHUNK_FRAMES,
         feeder_poll_interval_s: float = DEFAULT_FEEDER_POLL_INTERVAL_S,
+        on_offline_render_error: Callable[[str, AudioProcessingError], None] | None = None,
     ) -> None:
         if isinstance(sample_rate_hz, bool) or sample_rate_hz not in SUPPORTED_PROJECT_SAMPLE_RATES:
             raise ContractValidationError(
@@ -696,6 +741,8 @@ class MashupMixer:
         self._smoothing_ms = smoothing_ms
         self._max_lanes = max_lanes
         self._cache_dir = cache_dir
+        self._persistent_cache = bool(persistent_cache)
+        self._on_offline_render_error = on_offline_render_error
         self._feeder_chunk_frames = min(feeder_chunk_frames, ring_buffer_frames // 2)
         self._feeder_poll_interval_s = feeder_poll_interval_s
 
@@ -716,6 +763,9 @@ class MashupMixer:
         self._feeder_errors_lock = threading.Lock()
         self._feeder_errors: dict[str, AudioProcessingError] = {}
         self._last_feeder_error: AudioProcessingError | None = None
+        self._offline_errors_lock = threading.Lock()
+        self._offline_render_errors: dict[str, AudioProcessingError] = {}
+        self._last_offline_render_error: AudioProcessingError | None = None
         self._closed = False
         self._mono_club_check = False
         self._master_gain_db = 0.0
@@ -772,14 +822,44 @@ class MashupMixer:
             self._last_feeder_error = None
 
     @property
+    def offline_render_errors(self) -> dict[str, AudioProcessingError]:
+        """Return a snapshot mapping lane_id -> AudioProcessingError for offline render failures."""
+        with self._offline_errors_lock:
+            return dict(self._offline_render_errors)
+
+    @property
+    def last_offline_render_error(self) -> AudioProcessingError | None:
+        """Return the most recent background offline stretch AudioProcessingError, if any."""
+        with self._offline_errors_lock:
+            return self._last_offline_render_error
+
+    def clear_offline_render_errors(self) -> None:
+        """Clear recorded background offline stretch errors."""
+        with self._offline_errors_lock:
+            self._offline_render_errors.clear()
+            self._last_offline_render_error = None
+
+    @property
+    def max_lanes(self) -> int:
+        return self._max_lanes
+
+    @property
     def mono_club_check(self) -> bool:
         return self._mono_club_check
+
+    @property
+    def lane_ids(self) -> tuple[str, ...]:
+        """Return a thread-safe snapshot of currently registered mixer lane IDs."""
+        with self._lanes_lock:
+            return tuple(self._lanes.keys())
 
     @property
     def stats(self) -> MixerTelemetry:
         raw = self._engine.telemetry()
         with self._lanes_lock:
             active_lanes = len(self._lanes)
+        with self._offline_errors_lock:
+            offline_err_count = len(self._offline_render_errors)
         return MixerTelemetry(
             playhead_frame=raw["playhead_frame"],
             callback_count=raw["callback_count"],
@@ -793,6 +873,7 @@ class MashupMixer:
             reclaimed_count=raw["reclaimed_count"],
             smooth_samples=raw["smooth_samples"],
             active_lanes=active_lanes,
+            offline_render_error_count=offline_err_count,
         )
 
     # -----------------------------------------------------------------------
@@ -956,12 +1037,13 @@ class MashupMixer:
                             lane.feeder_timeline_frame = playhead + written
                             self._publish_lane_config(lane, active=True, reset_dsp=True)
                         else:
-                            # Keep the C++ slot inactive until this lane's first own ring swap
-                            # succeeds so a recycled slot never leaks audio from a removed lane.
+                            # Keep the C++ slot inactive and hard-reset until this lane's first
+                            # own ring swap succeeds so a recycled slot never leaks audio from a
+                            # removed lane.
                             lane.pending_source_reset = True
                             lane.pending_source_reset_counts_swap = False
                             lane.pending_initial_activation = True
-                            self._publish_lane_config(lane, active=False, reset_dsp=False)
+                            self._publish_lane_config(lane, active=False, reset_dsp=True)
 
                         if needs_stretch and auto_offline_render:
                             self._dispatch_offline_render_locked(lane)
@@ -976,8 +1058,13 @@ class MashupMixer:
                         self._engine.configure_lane(slot_index, active=False)
                     self._lanes.pop(lane_id, None)
                     self._free_slots.append(slot_index)
-                    if opened_source_mm and not worker_dispatched:
-                        self._close_memmap_handle(source_arr)
+                    if opened_source_mm:
+                        if worker_dispatched and lane.inflight_offline_futures:
+                            self._defer_close_memmap_after_futures(
+                                tuple(lane.inflight_offline_futures), source_arr
+                            )
+                        else:
+                            self._close_memmap_handle(source_arr)
                     if isinstance(err, (ValueError, RuntimeError)):
                         raise AudioProcessingError(
                             f"Failed to initialize lane {lane_id!r}: {err}"
@@ -987,6 +1074,8 @@ class MashupMixer:
                 lane_registered = True
                 with self._feeder_errors_lock:
                     self._feeder_errors.pop(lane_id, None)
+                with self._offline_errors_lock:
+                    self._offline_render_errors.pop(lane_id, None)
                 return slot_index
         except BaseException:
             if opened_source_mm and not lane_registered:
@@ -1038,6 +1127,10 @@ class MashupMixer:
                 stale_offline_path = lane.offline_memmap_path
                 stale_offline_owned = lane.offline_memmap_owned
                 stale_offline_owned_handle = lane.offline_memmap_owned_handle
+                source_audio = lane.source_audio
+                source_owned = lane.source_memmap_owned
+                inflight_futures = tuple(lane.inflight_offline_futures)
+                lane.inflight_offline_futures.clear()
                 lane.pending_offline_swap = None
                 lane.pending_source_reset = False
                 lane.pending_initial_activation = False
@@ -1045,6 +1138,7 @@ class MashupMixer:
                 lane.offline_memmap_path = None
                 lane.offline_memmap_owned = False
                 lane.offline_memmap_owned_handle = False
+                lane.source_memmap_owned = False
                 lane.preview_stream = None
                 self._engine.configure_lane(lane.slot_index, active=False)
                 if stale_pending is not None:
@@ -1062,6 +1156,8 @@ class MashupMixer:
                         owned_mmap_handle=stale_offline_owned_handle,
                     )
             self._free_slots.append(lane.slot_index)
+        if source_owned:
+            self._defer_close_memmap_after_futures(inflight_futures, source_audio)
 
     def update_lane_dsp(
         self,
@@ -1106,6 +1202,38 @@ class MashupMixer:
                 active=(not lane.pending_initial_activation) and (not lane.faulted),
                 reset_dsp=False,
             )
+
+    def update_lane_offset(
+        self,
+        lane_id: str,
+        timeline_offset_frames: int,
+    ) -> None:
+        """Reposition a lane on the timeline without discarding its rendered offline buffer."""
+        self._require_open()
+        if (
+            isinstance(timeline_offset_frames, bool)
+            or not isinstance(timeline_offset_frames, int)
+            or timeline_offset_frames < 0
+        ):
+            raise ContractValidationError(
+                "timeline_offset_frames must be a non-negative int, "
+                f"got {timeline_offset_frames!r}."
+            )
+        lane = self._get_lane(lane_id)
+        with lane.lock:
+            if lane.removed:
+                raise KeyError(f"Unknown lane_id: {lane_id!r}.")
+            if lane.timeline_offset_frames == timeline_offset_frames:
+                return
+            lane.timeline_offset_frames = timeline_offset_frames
+            if lane.preview_stream is not None:
+                lane.preview_stream.set_timeline_offset(timeline_offset_frames)
+            lane.pending_source_reset_counts_swap = (
+                lane.pending_source_reset and lane.pending_source_reset_counts_swap
+            )
+            lane.pending_source_reset = True
+            if not lane.faulted:
+                self._try_apply_pending_source_reset_locked(lane)
 
     def update_lane_stretch(
         self,
@@ -1172,6 +1300,9 @@ class MashupMixer:
             lane.offline_memmap_owned = False
             lane.offline_memmap_owned_handle = False
             lane.pending_offline_swap = None
+            lane.offline_render_error = None
+            with self._offline_errors_lock:
+                self._offline_render_errors.pop(lane_id, None)
 
             if needs_stretch:
                 lane.preview_stream = next_preview
@@ -1306,6 +1437,8 @@ class MashupMixer:
             with lane.lock:
                 if self._is_lane_removed_locked(lane) or lane.faulted:
                     return False
+                if lane.offline_render_error is not None:
+                    return False
                 if lane.pending_offline_swap is not None:
                     self._try_apply_pending_offline_swap_locked(lane)
                 if (
@@ -1365,6 +1498,11 @@ class MashupMixer:
                 gain_db=lane.gain_db,
                 faulted=lane.faulted,
                 fault_error=lane.fault_error,
+                offline_render_error=lane.offline_render_error,
+                source_in_frame=lane.source_in_frame,
+                source_out_frame=lane.source_out_frame,
+                time_map=lane.time_map,
+                pitch_shift=lane.pitch_shift,
             )
 
     def lane_preview_info(self, lane_id: str) -> tuple[int, int, bool] | None:
@@ -1400,6 +1538,120 @@ class MashupMixer:
                 lane.source_in_frame,
                 lane.source_out_frame,
                 lane.source_in_frame,
+                length,
+            )
+
+    def get_lane_audio_slice_for_clip(
+        self,
+        clip: StemClip,
+    ) -> tuple[NDArray[np.float32], bool] | None:
+        """Atomically resolve ``(stereo_f32_audio, True)`` if lane matches ``clip`` offline."""
+        if self._is_closed():
+            return None
+        with self._lanes_lock:
+            lane = self._lanes.get(clip.clip_id)
+        if lane is None:
+            return None
+        with lane.lock:
+            if lane.removed or lane.faulted:
+                return None
+            params_match = (
+                lane.source_in_frame == clip.source_in_frame
+                and lane.source_out_frame == clip.source_out_frame
+                and lane.time_map == clip.time_map
+                and lane.pitch_shift == clip.pitch_shift
+            )
+            if not (params_match and lane.stretch_mode is StretchQualityMode.OFFLINE_MASTER):
+                return None
+            if lane.offline_audio is not None:
+                return (np.ascontiguousarray(lane.offline_audio, dtype=np.float32).copy(), True)
+            length = max(0, lane.source_out_frame - lane.source_in_frame)
+            if length <= 0:
+                return None
+            return (
+                _slice_stereo_padded(
+                    lane.source_audio,
+                    lane.source_in_frame,
+                    lane.source_out_frame,
+                    lane.source_in_frame,
+                    length,
+                ),
+                True,
+            )
+
+    def peek_lane_window(
+        self,
+        lane_id: str,
+        timeline_frame: int,
+        num_frames: int = 256,
+    ) -> NDArray[np.float32] | None:
+        """Return a tiny O(1) stereo float32 window at ``timeline_frame`` for live UI meters.
+
+        Reads ONLY ``num_frames`` (default 256 frames = 2 KB) from ``lane.offline_audio``
+        when ``OFFLINE_MASTER`` is active, avoiding full-song buffer copies on the GUI thread.
+        Returns ``None`` when the lane is absent, faulted, not in ``OFFLINE_MASTER`` mode, or
+        ``timeline_frame`` falls outside the rendered clip range.
+        """
+        if self._is_closed() or num_frames <= 0:
+            return None
+        with self._lanes_lock:
+            lane = self._lanes.get(lane_id)
+        if lane is None:
+            return None
+        with lane.lock:
+            if lane.removed or lane.faulted:
+                return None
+            if lane.stretch_mode is not StretchQualityMode.OFFLINE_MASTER:
+                return None
+            rel_out = int(timeline_frame) - lane.timeline_offset_frames
+            if rel_out < 0:
+                return None
+            if lane.offline_audio is not None:
+                total = int(lane.offline_audio.shape[0])
+                if rel_out >= total:
+                    return None
+                length = min(int(num_frames), total - rel_out)
+                return _slice_stereo_padded(lane.offline_audio, 0, total, rel_out, length)
+            span = max(0, lane.source_out_frame - lane.source_in_frame)
+            if rel_out >= span:
+                return None
+            length = min(int(num_frames), span - rel_out)
+            return _slice_stereo_padded(
+                lane.source_audio,
+                lane.source_in_frame,
+                lane.source_out_frame,
+                lane.source_in_frame + rel_out,
+                length,
+            )
+
+    def get_lane_source_slice(
+        self,
+        lane_id: str,
+        *,
+        source_in_frame: int,
+        source_out_frame: int,
+    ) -> NDArray[np.float32] | None:
+        """Return a stereo float32 copy of a lane's raw source audio over ``[in, out)``."""
+        if self._is_closed():
+            return None
+        with self._lanes_lock:
+            lane = self._lanes.get(lane_id)
+        if lane is None:
+            return None
+        with lane.lock:
+            if lane.removed or lane.faulted:
+                return None
+            total = int(lane.source_audio.shape[0])
+            in_frame = max(0, min(int(source_in_frame), total))
+            out_frame = max(in_frame, min(int(source_out_frame), total))
+            length = out_frame - in_frame
+            if length <= 0:
+                return None
+            return _slice_stereo_padded(
+                lane.source_audio,
+                in_frame,
+                out_frame,
+                in_frame,
                 length,
             )
 
@@ -1636,6 +1888,8 @@ class MashupMixer:
                     lane.render_revision += 1
                     stale_pending = lane.pending_offline_swap
                     active_offline_audio = lane.offline_audio
+                    active_offline_path = lane.offline_memmap_path
+                    active_offline_owned_file = lane.offline_memmap_owned
                     active_offline_owned_handle = lane.offline_memmap_owned_handle
                     source_audio = lane.source_audio
                     source_owned_handle = lane.source_memmap_owned
@@ -1655,9 +1909,15 @@ class MashupMixer:
                             owned_cache_file=stale_pending.owned_cache_file,
                             owned_mmap_handle=stale_pending.owned_mmap_handle,
                         )
-                    # Release OS mmap handles on close while preserving active cache files on disk.
-                    if active_offline_owned_handle:
-                        self._close_memmap_handle(active_offline_audio)
+                    # Release OS mmap handles on close and clean up ephemeral owned cache files
+                    # while preserving persistent or caller-owned files on disk.
+                    if active_offline_owned_file or active_offline_owned_handle:
+                        self._release_memmap_and_prune(
+                            active_offline_audio,
+                            active_offline_path,
+                            owned_cache_file=active_offline_owned_file,
+                            owned_mmap_handle=active_offline_owned_handle,
+                        )
                     if source_owned_handle:
                         self._close_memmap_handle(source_audio)
             self._lanes.clear()
@@ -1679,6 +1939,142 @@ class MashupMixer:
 
     def _is_closed(self) -> bool:
         return self._closed
+
+    @classmethod
+    def _defer_close_memmap_after_futures(
+        cls,
+        futures: Sequence[concurrent.futures.Future[None]],
+        audio: NDArray[np.float32] | None,
+    ) -> None:
+        if not isinstance(audio, np.memmap):
+            return
+        pending = [fut for fut in futures if not fut.done()]
+        if not pending:
+            cls._close_memmap_handle(audio)
+            return
+
+        remaining_lock = threading.Lock()
+        remaining = [len(pending)]
+
+        def _on_done(_fut: concurrent.futures.Future[None]) -> None:
+            close_now = False
+            with remaining_lock:
+                remaining[0] -= 1
+                if remaining[0] == 0:
+                    close_now = True
+            if close_now:
+                cls._close_memmap_handle(audio)
+
+        for fut in pending:
+            fut.add_done_callback(_on_done)
+
+    @staticmethod
+    def _fingerprint_source_slice(
+        source_audio: NDArray[np.float32],
+        source_in: int,
+        source_out: int,
+    ) -> str:
+        hasher = hashlib.blake2b(digest_size=16)
+        hasher.update(
+            f"{source_audio.shape}:{source_audio.dtype}:{source_in}:{source_out}:".encode()
+        )
+        if (
+            isinstance(source_audio, np.memmap)
+            and source_audio.filename
+            and not isinstance(source_audio.base, np.ndarray)
+            and getattr(source_audio, "mode", None) == "r"
+            and source_audio.flags.c_contiguous
+        ):
+            try:
+                st = os.stat(source_audio.filename)
+                offset = int(getattr(source_audio, "offset", 0))
+                hasher.update(
+                    f"mmap:{Path(source_audio.filename).resolve()}:"
+                    f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:"
+                    f"{st.st_ctime_ns}:{offset}:{source_audio.strides}".encode()
+                )
+                return hasher.hexdigest()
+            except OSError:
+                pass
+        length = max(0, source_out - source_in)
+        if length <= 0:
+            return hasher.hexdigest()
+        sliced = source_audio[source_in:source_out]
+        if sliced.size <= 0:
+            return hasher.hexdigest()
+        if sliced.flags.c_contiguous:
+            mv = memoryview(sliced).cast("B")
+            chunk_bytes = 1_048_576
+            total_bytes = len(mv)
+            for pos in range(0, total_bytes, chunk_bytes):
+                hasher.update(mv[pos : pos + chunk_bytes])
+        else:
+            chunk_frames = 65_536
+            slice_frames = int(sliced.shape[0])
+            for pos in range(0, slice_frames, chunk_frames):
+                chunk = np.ascontiguousarray(sliced[pos : pos + chunk_frames])
+                hasher.update(memoryview(chunk).cast("B"))
+        return hasher.hexdigest()
+
+    def _compute_offline_cache_path(
+        self,
+        *,
+        slot_index: int,
+        revision: int,
+        source_fingerprint: str,
+        source_in: int,
+        source_out: int,
+        sample_rate_hz: int,
+        time_map: tuple[WarpAnchor, ...],
+        pitch_shift: PitchShiftSpec,
+    ) -> Path | None:
+        if self._cache_dir is None:
+            return None
+        key_seed = (
+            f"v2:{source_fingerprint}:{source_in}:{source_out}:{sample_rate_hz}:"
+            f"{[(a.source_frame, a.target_frame) for a in time_map]}:"
+            f"{pitch_shift.semitone_interval}:{pitch_shift.micro_tuning_cents:.6f}:"
+            f"{pitch_shift.formant_preserve}:{pitch_shift.formant_base_hz:.6f}:"
+            f"{pitch_shift.tonality_limit_hz:.6f}"
+        ).encode()
+        digest = hashlib.sha256(key_seed).hexdigest()[:20]
+        if self._persistent_cache:
+            return self._cache_dir / f"offline_slot_{digest}.f32"
+        nonce = _next_cache_nonce()
+        return (
+            self._cache_dir
+            / f"offline_slot{slot_index}_p{os.getpid()}_r{revision}_n{nonce}_{digest}.f32"
+        )
+
+    def _record_offline_render_error(
+        self,
+        lane: _ManagedLane,
+        revision: int,
+        err: BaseException,
+    ) -> None:
+        wrapped = (
+            err
+            if isinstance(err, AudioProcessingError)
+            else AudioProcessingError(
+                f"Offline stretch render failed for lane {lane.lane_id!r}: {err}"
+            )
+        )
+        if wrapped is not err:
+            wrapped.__cause__ = err
+        should_notify = False
+        with lane.lock:
+            if not self._closed and not lane.removed and revision == lane.render_revision:
+                lane.offline_render_error = str(wrapped)
+                should_notify = True
+        if should_notify:
+            with self._offline_errors_lock:
+                self._offline_render_errors[lane.lane_id] = wrapped
+                self._last_offline_render_error = wrapped
+            logger.warning("Offline stretch failed for lane %r: %s", lane.lane_id, wrapped)
+            cb = self._on_offline_render_error
+            if cb is not None:
+                with contextlib.suppress(Exception):
+                    cb(lane.lane_id, wrapped)
 
     @staticmethod
     def _close_memmap_handle(audio: NDArray[np.float32] | None) -> None:
@@ -1726,7 +2122,7 @@ class MashupMixer:
         lane.offline_memmap_owned = False
         lane.offline_memmap_owned_handle = False
         lane.preview_stream = None
-        self._publish_lane_config(lane, active=False, reset_dsp=False)
+        self._publish_lane_config(lane, active=False, reset_dsp=True)
         if stale_pending is not None:
             self._release_memmap_and_prune(
                 stale_pending.audio,
@@ -1968,6 +2364,9 @@ class MashupMixer:
         lane.offline_memmap_path = pending.memmap_path
         lane.offline_memmap_owned = pending.owned_cache_file
         lane.offline_memmap_owned_handle = pending.owned_mmap_handle
+        lane.offline_render_error = None
+        with self._offline_errors_lock:
+            self._offline_render_errors.pop(lane.lane_id, None)
         lane.preview_stream = None
         lane.stretch_mode = StretchQualityMode.OFFLINE_MASTER
         lane.active_render_revision = pending.revision
@@ -1999,73 +2398,196 @@ class MashupMixer:
         pitch_shift = lane.pitch_shift
         sample_rate_hz = self._sample_rate_hz
         slot_index = lane.slot_index
-        cache_dir = self._cache_dir
+        persistent_cache = self._persistent_cache
+        source_fp = self._fingerprint_source_slice(source_audio, source_in, source_out)
+        out_path = self._compute_offline_cache_path(
+            slot_index=slot_index,
+            revision=revision,
+            source_fingerprint=source_fp,
+            source_in=source_in,
+            source_out=source_out,
+            sample_rate_hz=sample_rate_hz,
+            time_map=time_map,
+            pitch_shift=pitch_shift,
+        )
+
+        expected_frames = _TimeMapEvaluator(source_out - source_in, time_map).total_output_frames
 
         def _worker() -> None:
             if self._closed:
                 return
-            clip_slice = _slice_stereo_padded(
-                source_audio,
-                source_in,
-                source_out,
-                source_in,
-                source_out - source_in,
-            )
-            rendered = self._offline_stretcher.process_offline(
-                clip_slice,
-                sample_rate_hz,
-                time_map=time_map,
-                pitch_shift=pitch_shift,
-            )
-            rendered_stereo = _to_stereo_f32(rendered)
+            wrote_cache_file = False
+            try:
+                reused_buf: NDArray[np.float32] | None = None
+                if persistent_cache and out_path is not None and out_path.is_file():
+                    candidate_mm: np.memmap[tuple[int, ...], np.dtype[np.float32]] | None = None
+                    with contextlib.suppress(CacheIntegrityError, OSError):
+                        candidate_mm = open_stem_memmap(out_path, channels=2)
+                    if (
+                        candidate_mm is not None
+                        and candidate_mm.shape == (expected_frames, 2)
+                        and _is_finite_chunked(candidate_mm)
+                    ):
+                        reused_buf = candidate_mm
+                    else:
+                        self._close_memmap_handle(candidate_mm)
 
-            with lane.lock:
-                if self._closed or lane.removed or lane.faulted or revision != lane.render_revision:
-                    return
+                target_buf: NDArray[np.float32] | None = None
+                owned_cache_file = False
+                owned_mmap_handle = False
 
-            out_path: Path | None = None
-            if cache_dir is not None and rendered_stereo.shape[0] > 0:
-                key_seed = (
-                    f"{slot_index}:{revision}:{time_map!r}:{pitch_shift!r}:{time.monotonic_ns()}"
-                ).encode()
-                digest = hashlib.sha256(key_seed).hexdigest()[:16]
-                out_path = cache_dir / f"offline_slot{slot_index}_rev{revision}_{digest}.f32"
-                write_stem_memmap(out_path, rendered_stereo, ensure_stereo=True)
-
-            with lane.lock:
-                if self._closed or lane.removed or lane.faulted or revision != lane.render_revision:
-                    self._best_effort_unlink_cache_file(out_path, owned=out_path is not None)
-                    return
-                try:
-                    target_buf: NDArray[np.float32] = (
-                        open_stem_memmap(out_path, channels=2)
-                        if out_path is not None
-                        else rendered_stereo
+                if reused_buf is not None:
+                    target_buf = reused_buf
+                    owned_cache_file = False
+                    owned_mmap_handle = True
+                else:
+                    clip_slice = _slice_stereo_padded(
+                        source_audio,
+                        source_in,
+                        source_out,
+                        source_in,
+                        source_out - source_in,
                     )
-                except BaseException:
-                    self._best_effort_unlink_cache_file(out_path, owned=out_path is not None)
-                    raise
-                prev_pending = lane.pending_offline_swap
-                lane.pending_offline_swap = _PendingOfflineSwap(
-                    revision=revision,
-                    audio=target_buf,
-                    memmap_path=out_path,
-                    owned_cache_file=out_path is not None,
-                    owned_mmap_handle=out_path is not None,
-                )
-                if prev_pending is not None:
-                    self._release_memmap_and_prune(
-                        prev_pending.audio,
-                        prev_pending.memmap_path,
-                        owned_cache_file=prev_pending.owned_cache_file,
-                        owned_mmap_handle=prev_pending.owned_mmap_handle,
+                    rendered = self._offline_stretcher.process_offline(
+                        clip_slice,
+                        sample_rate_hz,
+                        time_map=time_map,
+                        pitch_shift=pitch_shift,
                     )
-                # If no background feeder thread is running, execute the atomic ring swap
-                # immediately so headless callers observe completion as soon as the worker ends.
-                if not self.is_feeder_running:
-                    self._try_apply_pending_offline_swap_locked(lane)
+                    rendered_stereo = _to_stereo_f32(rendered)
 
-        lane.offline_future = self._offline_executor.submit(_worker)
+                    with lane.lock:
+                        if (
+                            self._closed
+                            or lane.removed
+                            or lane.faulted
+                            or revision != lane.render_revision
+                        ):
+                            return
+
+                    if out_path is not None and rendered_stereo.shape[0] > 0:
+                        try:
+                            write_stem_memmap(out_path, rendered_stereo, ensure_stereo=True)
+                            wrote_cache_file = not persistent_cache
+                        except AudioProcessingError as write_err:
+                            # On Windows, replacing an already-mapped shared persistent cache
+                            # target raises PermissionError. If the content-addressed target
+                            # already exists and matches expected shape, reuse it cleanly.
+                            if (
+                                persistent_cache
+                                and isinstance(write_err.__cause__, PermissionError)
+                                and out_path.is_file()
+                            ):
+                                existing_mm: (
+                                    np.memmap[tuple[int, ...], np.dtype[np.float32]] | None
+                                ) = None
+                                with contextlib.suppress(CacheIntegrityError, OSError):
+                                    existing_mm = open_stem_memmap(out_path, channels=2)
+                                if (
+                                    existing_mm is not None
+                                    and existing_mm.shape == rendered_stereo.shape
+                                    and _is_finite_chunked(existing_mm)
+                                ):
+                                    target_buf = existing_mm
+                                    owned_cache_file = False
+                                    owned_mmap_handle = True
+                                else:
+                                    self._close_memmap_handle(existing_mm)
+                                    raise
+                            else:
+                                raise
+
+                    with lane.lock:
+                        if (
+                            self._closed
+                            or lane.removed
+                            or lane.faulted
+                            or revision != lane.render_revision
+                        ):
+                            if target_buf is not None:
+                                self._release_memmap_and_prune(
+                                    target_buf,
+                                    out_path,
+                                    owned_cache_file=owned_cache_file,
+                                    owned_mmap_handle=owned_mmap_handle,
+                                )
+                            else:
+                                self._best_effort_unlink_cache_file(
+                                    out_path, owned=wrote_cache_file
+                                )
+                            return
+
+                    if target_buf is None:
+                        if out_path is not None and rendered_stereo.shape[0] > 0:
+                            try:
+                                target_buf = open_stem_memmap(out_path, channels=2)
+                            except BaseException:
+                                self._best_effort_unlink_cache_file(
+                                    out_path, owned=wrote_cache_file
+                                )
+                                raise
+                            owned_cache_file = not persistent_cache
+                            owned_mmap_handle = True
+                        else:
+                            target_buf = rendered_stereo
+                            owned_cache_file = False
+                            owned_mmap_handle = False
+
+                with lane.lock:
+                    if (
+                        self._closed
+                        or lane.removed
+                        or lane.faulted
+                        or revision != lane.render_revision
+                    ):
+                        self._release_memmap_and_prune(
+                            target_buf,
+                            out_path,
+                            owned_cache_file=owned_cache_file,
+                            owned_mmap_handle=owned_mmap_handle,
+                        )
+                        return
+                    prev_pending = lane.pending_offline_swap
+                    lane.pending_offline_swap = _PendingOfflineSwap(
+                        revision=revision,
+                        audio=target_buf,
+                        memmap_path=out_path if owned_mmap_handle else None,
+                        owned_cache_file=owned_cache_file,
+                        owned_mmap_handle=owned_mmap_handle,
+                    )
+                    wrote_cache_file = False
+                    if prev_pending is not None:
+                        self._release_memmap_and_prune(
+                            prev_pending.audio,
+                            prev_pending.memmap_path,
+                            owned_cache_file=prev_pending.owned_cache_file,
+                            owned_mmap_handle=prev_pending.owned_mmap_handle,
+                        )
+                    # If no background feeder thread is running, execute the atomic ring swap
+                    # immediately so headless callers observe completion as soon as the worker
+                    # ends.
+                    if not self.is_feeder_running:
+                        try:
+                            self._try_apply_pending_offline_swap_locked(lane)
+                        except Exception:
+                            failed_pending = lane.pending_offline_swap
+                            lane.pending_offline_swap = None
+                            if failed_pending is not None:
+                                self._release_memmap_and_prune(
+                                    failed_pending.audio,
+                                    failed_pending.memmap_path,
+                                    owned_cache_file=failed_pending.owned_cache_file,
+                                    owned_mmap_handle=failed_pending.owned_mmap_handle,
+                                )
+                            raise
+            except Exception as err:
+                self._best_effort_unlink_cache_file(out_path, owned=wrote_cache_file)
+                self._record_offline_render_error(lane, revision, err)
+
+        lane.inflight_offline_futures = {f for f in lane.inflight_offline_futures if not f.done()}
+        fut = self._offline_executor.submit(_worker)
+        lane.offline_future = fut
+        lane.inflight_offline_futures.add(fut)
 
 
 __all__ = [
