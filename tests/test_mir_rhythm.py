@@ -63,7 +63,7 @@ from mashup_studio.mir_rhythm import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from numpy.typing import NDArray
 
@@ -1849,3 +1849,56 @@ def test_m2_multichannel_downmix_preserves_center_balance_and_5_0_surround_chann
     assert dec_8ch.audio.shape == (n_frames, 2)
     np.testing.assert_allclose(dec_8ch.audio[:, 0], dec_8ch.audio[:, 1], atol=1e-6)
     assert float(np.max(np.abs(dec_8ch.audio[:, 0]))) > 0.10
+
+
+def test_beat_this_onnx_chunks_tracks_longer_than_1500_frames() -> None:
+    """Long tracks (>1500 frames / >30 s) are split into <=1500-frame ONNX chunks."""
+    from mashup_studio.mir_rhythm import (
+        BEAT_THIS_MAX_CHUNK_FRAMES,
+        BEAT_THIS_N_MELS,
+        _run_onnx_beat_inference,
+    )
+
+    class _NodeArg:
+        def __init__(self, name: str, shape: list[object]) -> None:
+            self.name = name
+            self.shape = shape
+
+    chunk_lengths: list[int] = []
+
+    class _ChunkCheckingSession:
+        def get_inputs(self) -> list[_NodeArg]:
+            return [_NodeArg("mel", [1, "frames", BEAT_THIS_N_MELS])]
+
+        def get_outputs(self) -> list[_NodeArg]:
+            return [
+                _NodeArg("beat_logits", [1, "frames"]),
+                _NodeArg("downbeat_logits", [1, "frames"]),
+            ]
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        def run(
+            self,
+            output_names: Sequence[str] | None,
+            input_feed: Mapping[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            del output_names
+            arr = input_feed["mel"]
+            frames = int(arr.shape[1])
+            assert frames <= BEAT_THIS_MAX_CHUNK_FRAMES
+            chunk_lengths.append(frames)
+            # Echo bin 0 as beat logits and bin 1 as downbeat logits for exact stitch check
+            return [arr[:, :, 0].copy(), arr[:, :, 1].copy()]
+
+    total_frames = 3_400
+    mel = np.zeros((total_frames, BEAT_THIS_N_MELS), dtype=np.float32)
+    mel[:, 0] = np.arange(total_frames, dtype=np.float32) * 0.01
+    mel[:, 1] = np.arange(total_frames, dtype=np.float32) * -0.02
+
+    act = _run_onnx_beat_inference(_ChunkCheckingSession(), mel)
+    assert len(chunk_lengths) >= 3
+    assert all(n <= BEAT_THIS_MAX_CHUNK_FRAMES for n in chunk_lengths)
+    np.testing.assert_allclose(act.beat_logits, mel[:, 0], atol=1e-6)
+    np.testing.assert_allclose(act.downbeat_logits, mel[:, 1], atol=1e-6)

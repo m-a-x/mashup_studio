@@ -121,6 +121,75 @@ class ModelTask(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ModelInferenceProfile:
+    """Architecture-specific DSP/STFT preprocessing parameters for an ONNX checkpoint."""
+
+    model_sample_rate_hz: int | None = None
+    n_fft: int | None = None
+    hop_length: int | None = None
+    segment_frames: int | None = None
+    compensate: float = 1.0
+    stft_window: str = "hann"
+    stft_normalized: bool = False
+    stft_standardize: bool = False
+    invert_primary_output: bool = False
+
+    def __post_init__(self) -> None:
+        if self.model_sample_rate_hz is not None and (
+            isinstance(self.model_sample_rate_hz, bool)
+            or not isinstance(self.model_sample_rate_hz, int)
+            or self.model_sample_rate_hz <= 0
+        ):
+            raise ContractValidationError(
+                f"model_sample_rate_hz must be a positive int, got {self.model_sample_rate_hz!r}."
+            )
+        if self.n_fft is not None and (
+            isinstance(self.n_fft, bool)
+            or not isinstance(self.n_fft, int)
+            or self.n_fft <= 0
+            or (self.n_fft % 2) != 0
+        ):
+            raise ContractValidationError(f"n_fft must be a positive even int, got {self.n_fft!r}.")
+        if self.hop_length is not None and (
+            isinstance(self.hop_length, bool)
+            or not isinstance(self.hop_length, int)
+            or self.hop_length <= 0
+        ):
+            raise ContractValidationError(
+                f"hop_length must be a positive int, got {self.hop_length!r}."
+            )
+        if self.segment_frames is not None and (
+            isinstance(self.segment_frames, bool)
+            or not isinstance(self.segment_frames, int)
+            or self.segment_frames <= 0
+        ):
+            raise ContractValidationError(
+                f"segment_frames must be a positive int, got {self.segment_frames!r}."
+            )
+        if (
+            isinstance(self.compensate, bool)
+            or not isinstance(self.compensate, (int, float))
+            or self.compensate <= 0.0
+        ):
+            raise ContractValidationError(
+                f"compensate must be a positive number, got {self.compensate!r}."
+            )
+        if self.stft_window not in ("hann", "rect"):
+            raise ContractValidationError(
+                f"stft_window must be 'hann' or 'rect', got {self.stft_window!r}."
+            )
+
+
+RECOMMENDED_PACK_MODEL_IDS: Final[tuple[str, ...]] = (
+    "scnet-4stem-onnx",
+    "kim-vocal-2-mdx",
+    "uvr-mdx-net-inst-hq-3",
+    "uvr-mdxnet-kara-2",
+    "cpjku-beat-this-small0",
+)
+
+
+@dataclass(frozen=True, slots=True)
 class ModelCatalogEntry:
     """Immutable catalog descriptor pairing a checkpoint ref with Track B policy metadata."""
 
@@ -133,6 +202,7 @@ class ModelCatalogEntry:
     compliance_note: str = ""
     license_notice: str | None = None
     approx_size_mb: float | None = None
+    inference_profile: ModelInferenceProfile | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.checkpoint, ModelCheckpointRef):
@@ -374,33 +444,104 @@ def compute_streaming_sha256(path: Path | str, *, chunk_bytes: int = _HASH_CHUNK
 # ---------------------------------------------------------------------------
 
 
+_UVR_RELEASE_BASE: Final[str] = (
+    "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models"
+)
+
+
 def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
     entries: list[ModelCatalogEntry] = [
-        # --- Tier: MIT (Explicit MIT Weights) ---
+        # --- Tier: MIT (Explicit MIT Weights — Best-in-Class ONNX Ready) ---
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="scnet-4stem-onnx",
+                filename="scnet_cpu.onnx",
+                sha256="f2c050b7264d2b2401497beb712c26a50e6162dfb951041060f23f84929d600e",
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+                attribution="starrytong/SCNet & demixr (MIT)",
+            ),
+            display_name="SCNet 4-Stem (Drums/Bass/Other/Vocals)",
+            family="scnet",
+            task=ModelTask.MULTI_STEM_4,
+            output_stems=(StemKind.DRUMS, StemKind.BASS, StemKind.OTHER, StemKind.VOCALS),
+            download_url=(
+                "https://github.com/demixr/scnet-executorch/releases/download/v0.1.2/scnet_cpu.onnx"
+            ),
+            compliance_note=(
+                "Explicit MIT (starrytong/SCNet + demixr/scnet-executorch ONNX export). "
+                "Fast studio-grade 4-stem separation on CPU & GPU."
+            ),
+            approx_size_mb=52.3,
+            inference_profile=ModelInferenceProfile(
+                model_sample_rate_hz=44_100,
+                n_fft=4_096,
+                hop_length=1_024,
+                segment_frames=343_980,
+                compensate=1.0,
+                stft_window="rect",
+                stft_normalized=True,
+                stft_standardize=True,
+            ),
+        ),
         ModelCatalogEntry(
             checkpoint=ModelCheckpointRef(
                 model_id="kim-mel-band-roformer-vocals",
-                filename="Kim_MelBandRoformer.ckpt",
-                sha256=_placeholder_sha256("kim/mel_band_roformer:vocals:v1"),
+                filename="melband_roformer_vocals.onnx",
+                sha256="64a4f3bee48fbe7d971b23875adc924ed004c3533f49672592641dddc0f6f561",
                 code_license="MIT",
                 weights_tier=ModelLicenseTier.MIT,
                 attribution="KimberlyJensen (MIT)",
             ),
-            display_name="Kim Mel-Band RoFormer (Vocals)",
+            display_name="Kim Mel-Band RoFormer (Vocals — SOTA)",
             family="mel_band_roformer",
             task=ModelTask.VOCAL_SEPARATION,
             output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
-            compliance_note=(
-                "Explicit MIT (Hugging Face card). Cleared for open-source and commercial "
-                "applications with MIT notice."
+            download_url=(
+                "https://huggingface.co/smank/mel-band-roformer-vocals-onnx/"
+                "resolve/main/melband_roformer_vocals.onnx"
             ),
-            approx_size_mb=913.0,
+            compliance_note=(
+                "Explicit MIT (KimberleyJSN Mel-Band RoFormer + smank MIT ONNX conversion, "
+                "SDR 10.98 on MUSDB18HQ). Cleared for open-source and commercial apps."
+            ),
+            approx_size_mb=953.3,
+            inference_profile=ModelInferenceProfile(
+                model_sample_rate_hz=44_100,
+                segment_frames=352_800,
+            ),
+        ),
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="kim-vocal-2-mdx",
+                filename="Kim_Vocal_2.onnx",
+                sha256="ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b",
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+                attribution="KimberlyJensen (MIT)",
+            ),
+            display_name="Kim Vocal 2 (Fast MDX-Net Vocals)",
+            family="mdx_net",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            download_url=f"{_UVR_RELEASE_BASE}/Kim_Vocal_2.onnx",
+            compliance_note=(
+                "Author-cleared permissive weights (KimberlyJensen); fast, high-clarity "
+                "MDX-Net vocal isolation suitable for CPU and GPU."
+            ),
+            approx_size_mb=66.8,
+            inference_profile=ModelInferenceProfile(
+                model_sample_rate_hz=44_100,
+                n_fft=7_680,
+                hop_length=1_024,
+                compensate=1.009,
+            ),
         ),
         ModelCatalogEntry(
             checkpoint=ModelCheckpointRef(
                 model_id="kuielab-mdx-net-vocals",
                 filename="kuielab_a_vocals.onnx",
-                sha256=_placeholder_sha256("kuielab/mdx_net:vocals:v1"),
+                sha256="daba83c2ee1afee9139766ad64c9b6808d6b6f092fff04bed3338be50baac721",
                 code_license="MIT",
                 weights_tier=ModelLicenseTier.MIT,
                 attribution="kuielab MDX-Net (MIT)",
@@ -409,16 +550,23 @@ def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
             family="mdx_net",
             task=ModelTask.VOCAL_SEPARATION,
             output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            download_url=f"{_UVR_RELEASE_BASE}/kuielab_a_vocals.onnx",
             compliance_note=(
                 "Explicit MIT weights. Cleared for open-source and commercial apps with MIT notice."
             ),
-            approx_size_mb=29.8,
+            approx_size_mb=29.7,
+            inference_profile=ModelInferenceProfile(
+                model_sample_rate_hz=44_100,
+                n_fft=6_144,
+                hop_length=1_024,
+                compensate=1.035,
+            ),
         ),
         ModelCatalogEntry(
             checkpoint=ModelCheckpointRef(
                 model_id="cpjku-beat-this-small0",
                 filename="beat_this_small0.onnx",
-                sha256=_placeholder_sha256("cpjku/beat_this:small0:onnx:v1"),
+                sha256="53fda6e96afae7f44d898fa5f020272eda967a92839306bf7a3d0898fb8a0d9a",
                 code_license="MIT",
                 weights_tier=ModelLicenseTier.MIT,
                 attribution="CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
@@ -427,37 +575,108 @@ def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
             family="beat_this",
             task=ModelTask.BEAT_TRACKING,
             output_stems=(),
+            download_url=(
+                "https://huggingface.co/nilsbc/beat-this-onnx/resolve/main/beat_this_small0.onnx"
+            ),
             compliance_note=BEAT_THIS_TRAINING_DATA_NOTE,
             license_notice=BEAT_THIS_TRAINING_DATA_NOTE,
-            approx_size_mb=8.1,
+            approx_size_mb=10.6,
         ),
         ModelCatalogEntry(
             checkpoint=ModelCheckpointRef(
                 model_id="cpjku-beat-this-final0",
-                filename="beat_this_final0.ckpt",
-                sha256=_placeholder_sha256("cpjku/beat_this:final0:ckpt:v1"),
+                filename="beat_this_final0.onnx",
+                sha256="a7e2c68b27f9db6a73416017f784ea8551a01373f4955a98db018827760c4a14",
                 code_license="MIT",
                 weights_tier=ModelLicenseTier.MIT,
                 attribution="CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
             ),
-            display_name="CPJKU/beat_this final0 (GPU)",
+            display_name="CPJKU/beat_this final0 (ONNX)",
             family="beat_this",
             task=ModelTask.BEAT_TRACKING,
             output_stems=(),
+            download_url=(
+                "https://huggingface.co/nilsbc/beat-this-onnx/resolve/main/beat_this_final0.onnx"
+            ),
             compliance_note=BEAT_THIS_TRAINING_DATA_NOTE,
             license_notice=BEAT_THIS_TRAINING_DATA_NOTE,
-            approx_size_mb=78.0,
+            approx_size_mb=83.2,
+        ),
+        # --- Tier: MIT_ATTRIBUTION (UVR-Team MDX-Net Voc_FT, Inst_HQ_1..5, KARA_2) ---
+        ModelCatalogEntry(
+            checkpoint=ModelCheckpointRef(
+                model_id="uvr-mdx-net-voc-ft",
+                filename="UVR-MDX-NET-Voc_FT.onnx",
+                sha256="534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111",
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
+                attribution=UVR_MANDATORY_CREDIT,
+            ),
+            display_name="UVR-MDX-NET-Voc_FT (Fine-Tuned Vocals)",
+            family="mdx_net",
+            task=ModelTask.VOCAL_SEPARATION,
+            output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            download_url=f"{_UVR_RELEASE_BASE}/UVR-MDX-NET-Voc_FT.onnx",
+            compliance_note=(
+                f"MIT + Mandatory Credit: must display visible in-app credit to "
+                f'"{UVR_MANDATORY_CREDIT}".'
+            ),
+            license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
+            approx_size_mb=66.8,
+            inference_profile=ModelInferenceProfile(
+                model_sample_rate_hz=44_100,
+                n_fft=7_680,
+                hop_length=1_024,
+                compensate=1.021,
+            ),
         ),
     ]
 
     # --- Tier: MIT_ATTRIBUTION (UVR-Team MDX-Net Inst_HQ_1..5, KARA_2, DeEcho-DeReverb) ---
-    for idx in range(1, 6):
+    inst_hq_specs: tuple[tuple[int, str, float, int, float], ...] = (
+        (
+            1,
+            "38a045c4ded87e3bf97b609ec5be7910e8a7cecec455f507227ab12b5e29f7f9",
+            66.8,
+            6_144,
+            1.035,
+        ),
+        (
+            2,
+            "197f8ab296df850f961e68c595f6649acb7d9e621b5600b460f3458967299112",
+            66.8,
+            6_144,
+            1.033,
+        ),
+        (
+            3,
+            "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc",
+            66.8,
+            6_144,
+            1.022,
+        ),
+        (
+            4,
+            "3c4b5b9b05090fdf238f38ba5046813982d50e2a652e9cb3324ea79720c3c9c8",
+            59.1,
+            5_120,
+            1.019,
+        ),
+        (
+            5,
+            "811cb24095d865763752310848b7ec86aeede0626cb05749ab35350e46897000",
+            59.1,
+            5_120,
+            1.010,
+        ),
+    )
+    for idx, sha_hex, size_mb, n_fft_val, comp_val in inst_hq_specs:
         entries.append(
             ModelCatalogEntry(
                 checkpoint=ModelCheckpointRef(
                     model_id=f"uvr-mdx-net-inst-hq-{idx}",
                     filename=f"UVR-MDX-NET-Inst_HQ_{idx}.onnx",
-                    sha256=_placeholder_sha256(f"uvr/mdx_net:Inst_HQ_{idx}:onnx:v1"),
+                    sha256=sha_hex,
                     code_license="MIT",
                     weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
                     attribution=UVR_MANDATORY_CREDIT,
@@ -466,12 +685,19 @@ def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
                 family="mdx_net",
                 task=ModelTask.INSTRUMENTAL_SEPARATION,
                 output_stems=(StemKind.INSTRUMENTAL, StemKind.VOCALS),
+                download_url=f"{_UVR_RELEASE_BASE}/UVR-MDX-NET-Inst_HQ_{idx}.onnx",
                 compliance_note=(
                     f"MIT + Mandatory Credit: must display visible in-app credit to "
                     f'"{UVR_MANDATORY_CREDIT}".'
                 ),
                 license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
-                approx_size_mb=58.5,
+                approx_size_mb=size_mb,
+                inference_profile=ModelInferenceProfile(
+                    model_sample_rate_hz=44_100,
+                    n_fft=n_fft_val,
+                    hop_length=1_024,
+                    compensate=comp_val,
+                ),
             )
         )
 
@@ -481,7 +707,7 @@ def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
                 checkpoint=ModelCheckpointRef(
                     model_id="uvr-mdxnet-kara-2",
                     filename="UVR_MDXNET_KARA_2.onnx",
-                    sha256=_placeholder_sha256("uvr/mdx_net:KARA_2:onnx:v1"),
+                    sha256="bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4",
                     code_license="MIT",
                     weights_tier=ModelLicenseTier.MIT_ATTRIBUTION,
                     attribution=UVR_MANDATORY_CREDIT,
@@ -490,12 +716,20 @@ def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
                 family="mdx_net",
                 task=ModelTask.KARAOKE_LEAD_BACKING,
                 output_stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+                download_url=f"{_UVR_RELEASE_BASE}/UVR_MDXNET_KARA_2.onnx",
                 compliance_note=(
                     f"MIT + Mandatory Credit: must display visible in-app credit to "
                     f'"{UVR_MANDATORY_CREDIT}".'
                 ),
                 license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
-                approx_size_mb=54.4,
+                approx_size_mb=52.8,
+                inference_profile=ModelInferenceProfile(
+                    model_sample_rate_hz=44_100,
+                    n_fft=5_120,
+                    hop_length=1_024,
+                    compensate=1.065,
+                    invert_primary_output=True,
+                ),
             ),
             ModelCatalogEntry(
                 checkpoint=ModelCheckpointRef(
@@ -515,7 +749,7 @@ def _build_builtin_catalog() -> tuple[ModelCatalogEntry, ...]:
                     f'"{UVR_MANDATORY_CREDIT}".'
                 ),
                 license_notice=f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
-                approx_size_mb=62.2,
+                approx_size_mb=223.7,
             ),
             # --- Tier: GPL_EXTERNAL_DATA (Opt-in Mere Aggregation Only) ---
             ModelCatalogEntry(
@@ -1966,6 +2200,7 @@ __all__ = [
     "DEFAULT_ALLOWED_TIERS",
     "EXCLUDED_MODEL_AUDIT_CATALOG",
     "GPL_EXTERNAL_DATA_NOTICE",
+    "RECOMMENDED_PACK_MODEL_IDS",
     "TRACK_B_EXCLUDED_MODEL_FAMILIES",
     "UNSTATED_COMMERCIAL_VERIFY_NOTICE",
     "UVR_MANDATORY_CREDIT",
@@ -1973,6 +2208,7 @@ __all__ = [
     "ModelCatalogEntry",
     "ModelDownloadCancelledError",
     "ModelDownloader",
+    "ModelInferenceProfile",
     "ModelManager",
     "ModelTask",
     "ModelVerificationResult",

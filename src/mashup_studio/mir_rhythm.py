@@ -71,6 +71,8 @@ BEAT_THIS_F_MIN_HZ: Final[float] = 30.0
 BEAT_THIS_F_MAX_HZ: Final[float] = 11_000.0
 BEAT_THIS_LOG_MULTIPLIER: Final[float] = 1_000.0
 BEAT_THIS_PEAK_WINDOW_FRAMES: Final[int] = 7
+BEAT_THIS_MAX_CHUNK_FRAMES: Final[int] = 1_500  # 30 s at 50 FPS (CPJKU/beat_this RoPE window)
+BEAT_THIS_CHUNK_BORDER_FRAMES: Final[int] = 6
 
 _DEFAULT_FALLBACK_BPM: Final[float] = 120.0
 _MAX_POLYPHASE_FACTOR: Final[int] = 2_048
@@ -175,7 +177,7 @@ class BeatThisModelSpec:
 BEAT_THIS_SMALL0_CHECKPOINT: Final[ModelCheckpointRef] = ModelCheckpointRef(
     model_id="cpjku-beat-this-small0",
     filename="beat_this_small0.onnx",
-    sha256=hashlib.sha256(b"cpjku/beat_this:small0:onnx:v1").hexdigest(),
+    sha256="53fda6e96afae7f44d898fa5f020272eda967a92839306bf7a3d0898fb8a0d9a",
     code_license="MIT",
     weights_tier=ModelLicenseTier.MIT,
     attribution="CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
@@ -183,8 +185,8 @@ BEAT_THIS_SMALL0_CHECKPOINT: Final[ModelCheckpointRef] = ModelCheckpointRef(
 
 BEAT_THIS_FINAL0_CHECKPOINT: Final[ModelCheckpointRef] = ModelCheckpointRef(
     model_id="cpjku-beat-this-final0",
-    filename="beat_this_final0.ckpt",
-    sha256=hashlib.sha256(b"cpjku/beat_this:final0:ckpt:v1").hexdigest(),
+    filename="beat_this_final0.onnx",
+    sha256="a7e2c68b27f9db6a73416017f784ea8551a01373f4955a98db018827760c4a14",
     code_license="MIT",
     weights_tier=ModelLicenseTier.MIT,
     attribution="CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
@@ -1896,31 +1898,27 @@ def create_onnx_inference_session(
     )
 
 
-def _run_onnx_beat_inference(
+def _run_onnx_beat_chunk(
     session: _OnnxInferenceSessionProtocol,
-    log_mel: NDArray[np.float32],
+    input_meta: _OnnxNodeArgProtocol,
+    log_mel_chunk: NDArray[np.float32],
 ) -> BeatActivations:
-    inputs = session.get_inputs()
-    if not inputs:
-        raise AudioProcessingError("ONNX beat_this model declares no input tensors.")
-
-    input_meta = inputs[0]
     input_shape = tuple(input_meta.shape)
-    num_frames = int(log_mel.shape[0])
+    num_frames = int(log_mel_chunk.shape[0])
 
     feed: NDArray[np.float32]
     if len(input_shape) == 3:
         if input_shape[1] == BEAT_THIS_N_MELS and input_shape[2] != BEAT_THIS_N_MELS:
-            feed = np.ascontiguousarray(log_mel.T[np.newaxis, :, :], dtype=np.float32)
+            feed = np.ascontiguousarray(log_mel_chunk.T[np.newaxis, :, :], dtype=np.float32)
         else:
-            feed = np.ascontiguousarray(log_mel[np.newaxis, :, :], dtype=np.float32)
+            feed = np.ascontiguousarray(log_mel_chunk[np.newaxis, :, :], dtype=np.float32)
     elif len(input_shape) == 2:
         if input_shape[0] == BEAT_THIS_N_MELS and input_shape[1] != BEAT_THIS_N_MELS:
-            feed = np.ascontiguousarray(log_mel.T, dtype=np.float32)
+            feed = np.ascontiguousarray(log_mel_chunk.T, dtype=np.float32)
         else:
-            feed = np.ascontiguousarray(log_mel, dtype=np.float32)
+            feed = np.ascontiguousarray(log_mel_chunk, dtype=np.float32)
     else:
-        feed = np.ascontiguousarray(log_mel[np.newaxis, :, :], dtype=np.float32)
+        feed = np.ascontiguousarray(log_mel_chunk[np.newaxis, :, :], dtype=np.float32)
 
     try:
         raw_outputs = session.run(None, {input_meta.name: feed})
@@ -1929,6 +1927,67 @@ def _run_onnx_beat_inference(
 
     output_metas = session.get_outputs()
     return _parse_model_outputs(raw_outputs, output_metas, expected_frames=num_frames)
+
+
+def _run_onnx_beat_inference(
+    session: _OnnxInferenceSessionProtocol,
+    log_mel: NDArray[np.float32],
+    *,
+    chunk_size: int = BEAT_THIS_MAX_CHUNK_FRAMES,
+    border_size: int = BEAT_THIS_CHUNK_BORDER_FRAMES,
+) -> BeatActivations:
+    inputs = session.get_inputs()
+    if not inputs:
+        raise AudioProcessingError("ONNX beat_this model declares no input tensors.")
+
+    input_meta = inputs[0]
+    num_frames = int(log_mel.shape[0])
+    if num_frames <= chunk_size:
+        return _run_onnx_beat_chunk(session, input_meta, log_mel)
+
+    # CPJKU/beat_this windowed chunking (<= 1500 frames per call) prevents RoPE degradation
+    # on full-length 3-60 minute DJ tracks while discarding border edge artifacts cleanly.
+    step = max(1, chunk_size - (2 * border_size))
+    starts: list[int] = []
+    pos = 0
+    while pos < num_frames:
+        end = min(num_frames, pos + chunk_size)
+        if end == num_frames and num_frames >= chunk_size:
+            pos = num_frames - chunk_size
+        starts.append(pos)
+        if pos + chunk_size >= num_frames:
+            break
+        pos += step
+
+    beat_out = np.zeros(num_frames, dtype=np.float32)
+    downbeat_out = np.zeros(num_frames, dtype=np.float32)
+    written = np.zeros(num_frames, dtype=np.bool_)
+
+    for idx, start in enumerate(starts):
+        end = min(num_frames, start + chunk_size)
+        chunk_act = _run_onnx_beat_chunk(session, input_meta, log_mel[start:end])
+        left_trim = 0 if idx == 0 else border_size
+        right_trim = 0 if idx == (len(starts) - 1) else border_size
+        valid_lo = start + left_trim
+        valid_hi = end - right_trim
+        if valid_hi <= valid_lo:
+            continue
+        src_lo = left_trim
+        src_hi = (end - start) - right_trim
+        # Keep-first aggregation inside overlap border (matches CPJKU/beat_this reference)
+        dest_mask = ~written[valid_lo:valid_hi]
+        if np.any(dest_mask):
+            beat_slice = chunk_act.beat_logits[src_lo:src_hi]
+            db_slice = chunk_act.downbeat_logits[src_lo:src_hi]
+            beat_out[valid_lo:valid_hi][dest_mask] = beat_slice[dest_mask]
+            downbeat_out[valid_lo:valid_hi][dest_mask] = db_slice[dest_mask]
+            written[valid_lo:valid_hi][dest_mask] = True
+
+    return BeatActivations(
+        beat_logits=np.ascontiguousarray(beat_out, dtype=np.float32),
+        downbeat_logits=np.ascontiguousarray(downbeat_out, dtype=np.float32),
+        fps=BEAT_THIS_FPS,
+    )
 
 
 def _squeeze_1d_logits(array_obj: object, expected_frames: int, label: str) -> NDArray[np.float32]:

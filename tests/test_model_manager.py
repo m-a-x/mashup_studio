@@ -1199,3 +1199,63 @@ def test_pass3_unloaded_custom_overwrite_guard_and_url_port_validation(
         headers["Location"] = bad_loc
         with pytest.raises(ContractValidationError, match="Invalid redirect URL"):
             rh.http_error_302(req, io.BytesIO(b""), 302, "Found", headers)
+
+
+def test_builtin_onnx_models_have_verified_https_urls_and_inference_profiles(
+    tmp_path: Path,
+) -> None:
+    """All default Track-B ONNX checkpoints have real HTTPS URLs, profiles, and pack wiring."""
+    from mashup_studio.model_manager import (
+        RECOMMENDED_PACK_MODEL_IDS,
+        ModelInferenceProfile,
+    )
+
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    entries = {e.model_id: e for e in mgr.list_models()}
+
+    # Best-of-the-best Track-B ONNX entries are present and ONNX Runtime ready
+    for mid in (
+        "scnet-4stem-onnx",
+        "kim-mel-band-roformer-vocals",
+        "kim-vocal-2-mdx",
+        "uvr-mdx-net-voc-ft",
+        "kuielab-mdx-net-vocals",
+        "cpjku-beat-this-small0",
+        "cpjku-beat-this-final0",
+        "uvr-mdx-net-inst-hq-3",
+        "uvr-mdxnet-kara-2",
+    ):
+        assert mid in entries
+        ent = entries[mid]
+        assert ent.is_onnx_runtime_ready is True
+        assert ent.has_download_url is True
+        assert ent.download_url is not None
+        assert ent.download_url.startswith("https://")
+
+    # Recommended pack contains exclusively default-tier ONNX-ready downloadable models
+    assert len(RECOMMENDED_PACK_MODEL_IDS) >= 5
+    for mid in RECOMMENDED_PACK_MODEL_IDS:
+        ent = entries[mid]
+        assert ent.is_onnx_runtime_ready is True
+        assert ent.has_download_url is True
+
+    # SCNet 4-stem profile uses rectangular ortho STFT + scalar standardization at 44.1 kHz
+    scnet = entries["scnet-4stem-onnx"]
+    assert scnet.output_stems == (StemKind.DRUMS, StemKind.BASS, StemKind.OTHER, StemKind.VOCALS)
+    assert scnet.inference_profile is not None
+    assert scnet.inference_profile.model_sample_rate_hz == 44_100
+    assert scnet.inference_profile.stft_window == "rect"
+    assert scnet.inference_profile.stft_normalized is True
+    assert scnet.inference_profile.stft_standardize is True
+
+    # Karaoke 2 profile marks invert_primary_output=True and n_fft=5120
+    kara2 = entries["uvr-mdxnet-kara-2"]
+    assert kara2.inference_profile is not None
+    assert kara2.inference_profile.n_fft == 5_120
+    assert kara2.inference_profile.invert_primary_output is True
+
+    # Invalid ModelInferenceProfile parameters are rejected cleanly
+    with pytest.raises(ContractValidationError, match="stft_window"):
+        ModelInferenceProfile(stft_window="blackman")
+    with pytest.raises(ContractValidationError, match="n_fft"):
+        ModelInferenceProfile(n_fft=2049)

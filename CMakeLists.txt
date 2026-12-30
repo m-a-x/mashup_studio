@@ -101,6 +101,9 @@ nanobind_add_module(
 
 target_compile_features(_rt_audio PRIVATE cxx_std_17)
 target_link_libraries(_rt_audio PRIVATE portaudio Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(_rt_audio PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_compile_definitions(_rt_audio PRIVATE _USE_MATH_DEFINES NOMINMAX)
 
 if(APPLE)

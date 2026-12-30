@@ -154,6 +154,7 @@ from mashup_studio.model_manager import (
     BEAT_THIS_TRAINING_DATA_NOTE,
     BUILTIN_MODEL_CATALOG,
     GPL_EXTERNAL_DATA_NOTICE,
+    RECOMMENDED_PACK_MODEL_IDS,
     UNSTATED_COMMERCIAL_VERIFY_NOTICE,
     UVR_MANDATORY_CREDIT,
     ModelCatalogEntry,
@@ -4614,6 +4615,13 @@ class ModelManagerDialog(QtWidgets.QDialog):
         self._file_picker = file_picker
         self._downloader = downloader
         self._download_handle: _ActiveBackgroundHandle | None = None
+        self._dl_cancel_requested = False
+        self._dl_progress_lock = threading.Lock()
+        self._dl_progress_pct: int = -1
+        self._dl_progress_msg: str | None = None
+        self._dl_poll_timer = QtCore.QTimer(self)
+        self._dl_poll_timer.setInterval(80)
+        self._dl_poll_timer.timeout.connect(self._poll_download_progress)
         self._closed = False
         self._alive_flag: list[bool] = [True]
         self.destroyed.connect(lambda _obj=None, flag=self._alive_flag: flag.__setitem__(0, False))
@@ -4771,18 +4779,26 @@ class ModelManagerDialog(QtWidgets.QDialog):
 
         act_row = QtWidgets.QHBoxLayout()
         act_row.setSpacing(8)
+        self._download_pack_btn = QtWidgets.QPushButton("Download Recommended Pack", cat_tab)
+        self._download_pack_btn.setObjectName("PrimaryButton")
+        self._download_pack_btn.setToolTip(
+            "Download & SHA-256 verify the curated Track-B ONNX pack "
+            "(SCNet 4-Stem, Kim Vocal 2, Inst HQ 3, Karaoke 2, Beat This small0)."
+        )
+        _no_focus(self._download_pack_btn)
+        act_row.addWidget(self._download_pack_btn)
+
+        self._download_btn = QtWidgets.QPushButton("Download Selected", cat_tab)
+        _no_focus(self._download_btn)
+        act_row.addWidget(self._download_btn)
+
         self._install_file_btn = QtWidgets.QPushButton("Install from Local File...", cat_tab)
-        self._install_file_btn.setObjectName("PrimaryButton")
         _no_focus(self._install_file_btn)
         act_row.addWidget(self._install_file_btn)
 
         self._register_onnx_btn = QtWidgets.QPushButton("Register Local ONNX...", cat_tab)
         _no_focus(self._register_onnx_btn)
         act_row.addWidget(self._register_onnx_btn)
-
-        self._download_btn = QtWidgets.QPushButton("Download / Install", cat_tab)
-        _no_focus(self._download_btn)
-        act_row.addWidget(self._download_btn)
 
         self._verify_btn = QtWidgets.QPushButton("Verify Selected SHA-256", cat_tab)
         _no_focus(self._verify_btn)
@@ -4856,6 +4872,7 @@ class ModelManagerDialog(QtWidgets.QDialog):
         # Wire interactive buttons non-blockingly off the Qt GUI thread
         self._opt_gpl_check.toggled.connect(self._on_opt_in_changed)
         self._opt_unstated_check.toggled.connect(self._on_opt_in_changed)
+        self._download_pack_btn.clicked.connect(self.start_download_recommended_pack_async)
         self._install_file_btn.clicked.connect(self.start_install_selected_from_file_async)
         self._register_onnx_btn.clicked.connect(self.start_register_custom_onnx_async)
         self._download_btn.clicked.connect(self.start_download_selected_async)
@@ -4926,6 +4943,10 @@ class ModelManagerDialog(QtWidgets.QDialog):
         return self._download_btn
 
     @property
+    def download_recommended_pack_button(self) -> QtWidgets.QPushButton:
+        return self._download_pack_btn
+
+    @property
     def register_onnx_button(self) -> QtWidgets.QPushButton:
         return self._register_onnx_btn
 
@@ -4936,8 +4957,12 @@ class ModelManagerDialog(QtWidgets.QDialog):
     def _is_ui_alive(self) -> bool:
         return (not self._closed) and self._alive_flag[0] and _qobject_alive(self)
 
+    def _is_dl_cancel_requested(self) -> bool:
+        return self._dl_cancel_requested
+
     def _set_busy(self, busy: bool) -> None:
         for widget in (
+            self._download_pack_btn,
             self._install_file_btn,
             self._register_onnx_btn,
             self._download_btn,
@@ -4947,7 +4972,21 @@ class ModelManagerDialog(QtWidgets.QDialog):
             self._opt_unstated_check,
         ):
             widget.setEnabled(not busy)
+        if not busy:
+            self._progress_bar.setRange(0, 0)
         self._progress_bar.setVisible(busy)
+
+    def _poll_download_progress(self) -> None:
+        if not self._is_ui_alive():
+            return
+        with self._dl_progress_lock:
+            pct = self._dl_progress_pct
+            msg = self._dl_progress_msg
+        if pct >= 0:
+            self._progress_bar.setRange(0, 100)
+            self._progress_bar.setValue(min(100, pct))
+        if msg:
+            self._set_status(msg, severity="info")
 
     def _on_catalog_selection_changed(self) -> None:
         if self.is_downloading:
@@ -5508,17 +5547,43 @@ class ModelManagerDialog(QtWidgets.QDialog):
         manager = self._manager
         downloader = self._downloader
 
+        self._dl_cancel_requested = False
         self._set_busy(True)
+        with self._dl_progress_lock:
+            self._dl_progress_pct = 0
+            self._dl_progress_msg = f"Downloading and SHA-256 verifying {entry.display_name}..."
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
         self._set_status(
             f"Downloading and SHA-256 verifying {entry.display_name}...",
             severity="info",
         )
+        self._dl_poll_timer.start()
 
         handle_box: list[_ActiveBackgroundHandle] = []
 
+        def _on_progress(downloaded: int, total: int | None) -> None:
+            if total is not None and total > 0:
+                pct = min(99, round(100.0 * float(downloaded) / float(total)))
+                mb_done = downloaded / 1_048_576.0
+                mb_tot = total / 1_048_576.0
+                txt = (
+                    f"Downloading {entry.display_name}: {mb_done:.1f} / {mb_tot:.1f} MB ({pct}%)..."
+                )
+            else:
+                pct = -1
+                txt = f"Downloading {entry.display_name}: {downloaded / 1_048_576.0:.1f} MB..."
+            with self._dl_progress_lock:
+                self._dl_progress_pct = pct
+                self._dl_progress_msg = txt
+
         def _on_ok(installed_obj: object) -> None:
+            if handle_box and self._download_handle is handle_box[0]:
+                self._download_handle = None
             if not self._is_ui_alive():
                 return
+            with contextlib.suppress(RuntimeError):
+                self._dl_poll_timer.stop()
             self._set_busy(False)
             self._catalog_model.mark_model_status(entry.model_id, ModelStatusKind.VERIFIED_OK)
             size_b = int(getattr(installed_obj, "size_bytes", 0))
@@ -5529,8 +5594,12 @@ class ModelManagerDialog(QtWidgets.QDialog):
             self.download_finished.emit(True, entry.model_id)
 
         def _on_err(err_obj: object) -> None:
+            if handle_box and self._download_handle is handle_box[0]:
+                self._download_handle = None
             if not self._is_ui_alive():
                 return
+            with contextlib.suppress(RuntimeError):
+                self._dl_poll_timer.stop()
             self._set_busy(False)
             self._reconcile_status_after_error(
                 entry,
@@ -5552,6 +5621,8 @@ class ModelManagerDialog(QtWidgets.QDialog):
                 downloader=downloader,
                 overwrite=True,
                 quarantine_corrupted=True,
+                progress_callback=_on_progress if downloader is None else None,
+                cancel_check=self._is_dl_cancel_requested,
             ),
             on_ok=_on_ok,
             on_err=_on_err,
@@ -5562,10 +5633,173 @@ class ModelManagerDialog(QtWidgets.QDialog):
         self._download_handle = handle
         return True
 
+    def start_download_recommended_pack_async(self) -> bool:
+        """Download and SHA-256 verify all missing Track-B Recommended Pack ONNX models."""
+        if self.is_downloading:
+            return False
+        manager = self._manager
+        downloader = self._downloader
+        targets: list[ModelCatalogEntry] = []
+        for mid in RECOMMENDED_PACK_MODEL_IDS:
+            with contextlib.suppress(KeyError, LicenseComplianceError):
+                ent = manager.get_entry(mid)
+                if ent.has_download_url or downloader is not None:
+                    targets.append(ent)
+
+        if not targets:
+            self._set_status(
+                "No downloadable Track-B Recommended Pack models available in current tier policy.",
+                severity="error",
+            )
+            self.download_finished.emit(False, "__recommended_pack__")
+            return False
+
+        self._dl_cancel_requested = False
+        self._set_busy(True)
+        with self._dl_progress_lock:
+            self._dl_progress_pct = 0
+            self._dl_progress_msg = (
+                f"Downloading Track-B Recommended Pack (1/{len(targets)}): "
+                f"{targets[0].display_name}..."
+            )
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._set_status(self._dl_progress_msg or "", severity="info")
+        self._dl_poll_timer.start()
+
+        handle_box: list[_ActiveBackgroundHandle] = []
+
+        def _work_pack() -> tuple[list[str], list[tuple[str, str]]]:
+            installed_ids: list[str] = []
+            failures: list[tuple[str, str]] = []
+            total_count = len(targets)
+            for idx, ent in enumerate(targets):
+                if self._is_dl_cancel_requested():
+                    break
+                base_pct = (100.0 * idx) / float(total_count)
+                span_pct = 100.0 / float(total_count)
+
+                def _cb(
+                    downloaded: int,
+                    total: int | None,
+                    *,
+                    _idx: int = idx,
+                    _ent: ModelCatalogEntry = ent,
+                    _base: float = base_pct,
+                    _span: float = span_pct,
+                ) -> None:
+                    frac = (
+                        min(1.0, float(downloaded) / float(total))
+                        if (total is not None and total > 0)
+                        else 0.0
+                    )
+                    pct = min(99, round(_base + (_span * frac)))
+                    mb_done = downloaded / 1_048_576.0
+                    size_note = (
+                        f"{mb_done:.1f} / {total / 1_048_576.0:.1f} MB"
+                        if (total is not None and total > 0)
+                        else f"{mb_done:.1f} MB"
+                    )
+                    with self._dl_progress_lock:
+                        self._dl_progress_pct = pct
+                        self._dl_progress_msg = (
+                            f"Downloading Pack ({_idx + 1}/{total_count}): "
+                            f"{_ent.display_name} ({size_note})..."
+                        )
+
+                try:
+                    # Verify existing file via SHA-256 first; quarantine & re-download if corrupt.
+                    if manager.is_installed(ent.model_id):
+                        try:
+                            manager.verify_installed(
+                                ent.model_id,
+                                remove_corrupted=False,
+                                quarantine_corrupted=True,
+                            )
+                            installed_ids.append(ent.model_id)
+                            continue
+                        except CacheIntegrityError:
+                            pass
+                    manager.download_model(
+                        ent.model_id,
+                        downloader=downloader,
+                        overwrite=False,
+                        quarantine_corrupted=True,
+                        progress_callback=_cb if downloader is None else None,
+                        cancel_check=self._is_dl_cancel_requested,
+                    )
+                    installed_ids.append(ent.model_id)
+                except (MashupStudioError, KeyError, OSError) as err:
+                    if self._is_dl_cancel_requested():
+                        break
+                    failures.append((ent.display_name, str(err)))
+            return (installed_ids, failures)
+
+        def _on_ok(res_obj: object) -> None:
+            if handle_box and self._download_handle is handle_box[0]:
+                self._download_handle = None
+            if not self._is_ui_alive():
+                return
+            with contextlib.suppress(RuntimeError):
+                self._dl_poll_timer.stop()
+            self._set_busy(False)
+            installed_ids: list[str] = []
+            failures: list[tuple[str, str]] = []
+            if isinstance(res_obj, tuple) and len(res_obj) == 2:
+                installed_ids, failures = res_obj
+            for mid in installed_ids:
+                self._catalog_model.mark_model_status(mid, ModelStatusKind.VERIFIED_OK)
+            if not failures:
+                self._set_status(
+                    f"Installed and SHA-256 verified {len(installed_ids)} Track-B Recommended "
+                    "Pack model(s).",
+                    severity="ok",
+                )
+                self.download_finished.emit(True, "__recommended_pack__")
+            else:
+                first_name, first_err = failures[0]
+                self._set_status(
+                    f"Installed {len(installed_ids)} model(s); {len(failures)} failed "
+                    f"({first_name}: {first_err}).",
+                    severity="error",
+                )
+                self.download_finished.emit(False, "__recommended_pack__")
+
+        def _on_err(err_obj: object) -> None:
+            if handle_box and self._download_handle is handle_box[0]:
+                self._download_handle = None
+            if not self._is_ui_alive():
+                return
+            with contextlib.suppress(RuntimeError):
+                self._dl_poll_timer.stop()
+            self._set_busy(False)
+            self._set_status(f"Recommended Pack download failed: {err_obj}", severity="error")
+            self.download_finished.emit(False, "__recommended_pack__")
+
+        def _on_done() -> None:
+            if not self._alive_flag[0]:
+                return
+            if handle_box and self._download_handle is handle_box[0]:
+                self._download_handle = None
+
+        handle = _launch_background_task(
+            _work_pack,
+            on_ok=_on_ok,
+            on_err=_on_err,
+            on_done=_on_done,
+            name="mashup-model-dl-pack",
+        )
+        handle_box.append(handle)
+        self._download_handle = handle
+        return True
+
     def _finish_closing(self) -> None:
         self._closed = True
+        self._dl_cancel_requested = True
+        with contextlib.suppress(RuntimeError):
+            self._dl_poll_timer.stop()
         if self._download_handle is not None:
-            self._download_handle.join_briefly(0.15)
+            self._download_handle.join_briefly(0.25)
 
     def accept(self) -> None:
         self._finish_closing()
@@ -6902,6 +7136,10 @@ class StemSeparationDialog(QtWidgets.QDialog):
         self.destroyed.connect(lambda _obj=None, flag=self._alive_flag: flag.__setitem__(0, False))
         self._resource_lock = threading.Lock()
         self._sep_handle: _ActiveBackgroundHandle | None = None
+        self._pack_dl_handle: _ActiveBackgroundHandle | None = None
+        self._pack_dl_lock = threading.Lock()
+        self._pack_dl_pct: int = -1
+        self._pack_dl_msg: str | None = None
         self._temp_dirs: list[tempfile.TemporaryDirectory[str]] = []
         self._last_stems: dict[StemKind, NDArray[np.float32]] | None = None
         self._last_stem_keys: dict[StemKind, StemCacheKey] = {}
@@ -6986,27 +7224,38 @@ class StemSeparationDialog(QtWidgets.QDialog):
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Preferred,
         )
-        nm_lay = QtWidgets.QHBoxLayout(self._no_models_card)
+        nm_lay = QtWidgets.QVBoxLayout(self._no_models_card)
         nm_lay.setContentsMargins(12, 10, 12, 10)
-        nm_lay.setSpacing(10)
+        nm_lay.setSpacing(8)
         nm_lbl = QtWidgets.QLabel(
-            "No Track-B separation checkpoint is currently installed. Open Model Manager to "
-            "install an ONNX stem separation model (MIT / UVR MIT+Credit).",
+            "No Track-B separation checkpoint is currently installed. Click 'Download Best "
+            "Models' for one-click setup (SCNet 4-Stem, Kim Vocal 2, Inst HQ 3, Karaoke 2, "
+            "Beat This), or open Model Manager for individual checkpoints.",
             self._no_models_card,
         )
         nm_lbl.setWordWrap(True)
         nm_lbl.setAlignment(
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
         )
-        nm_lbl.setMinimumHeight(44)
-        nm_lay.addWidget(nm_lbl, stretch=1)
+        nm_lbl.setMinimumHeight(40)
+        nm_lay.addWidget(nm_lbl)
+
+        nm_btns = QtWidgets.QHBoxLayout()
+        nm_btns.setSpacing(8)
+        self._download_pack_cta_btn = QtWidgets.QPushButton(
+            "Download Best Models (~250 MB)", self._no_models_card
+        )
+        self._download_pack_cta_btn.setObjectName("PrimaryButton")
+        _no_focus(self._download_pack_cta_btn)
+        nm_btns.addWidget(self._download_pack_cta_btn)
 
         self._open_models_cta_btn = QtWidgets.QPushButton(
             "Open Model Manager...", self._no_models_card
         )
-        self._open_models_cta_btn.setObjectName("PrimaryButton")
         _no_focus(self._open_models_cta_btn)
-        nm_lay.addWidget(self._open_models_cta_btn)
+        nm_btns.addWidget(self._open_models_cta_btn)
+        nm_btns.addStretch(1)
+        nm_lay.addLayout(nm_btns)
         mc_lay.addWidget(self._no_models_card)
         root.addWidget(model_card)
 
@@ -7093,6 +7342,7 @@ class StemSeparationDialog(QtWidgets.QDialog):
         # Wire controls
         self._manage_models_btn.clicked.connect(self._on_open_model_manager)
         self._open_models_cta_btn.clicked.connect(self._on_open_model_manager)
+        self._download_pack_cta_btn.clicked.connect(self.start_download_recommended_pack_async)
         self._separate_btn.clicked.connect(self.start_separation)
         self._cancel_btn.clicked.connect(self._on_cancel_clicked)
 
@@ -7125,6 +7375,10 @@ class StemSeparationDialog(QtWidgets.QDialog):
         return self._open_models_cta_btn
 
     @property
+    def download_best_models_button(self) -> QtWidgets.QPushButton:
+        return self._download_pack_cta_btn
+
+    @property
     def separate_button(self) -> QtWidgets.QPushButton:
         return self._separate_btn
 
@@ -7142,7 +7396,9 @@ class StemSeparationDialog(QtWidgets.QDialog):
 
     @property
     def is_running(self) -> bool:
-        return self._sep_handle is not None and self._sep_handle.is_running
+        sep_busy = self._sep_handle is not None and self._sep_handle.is_running
+        dl_busy = self._pack_dl_handle is not None and self._pack_dl_handle.is_running
+        return sep_busy or dl_busy
 
     @property
     def last_stems(self) -> dict[StemKind, NDArray[np.float32]] | None:
@@ -7181,6 +7437,16 @@ class StemSeparationDialog(QtWidgets.QDialog):
             ModelTask.KARAOKE_LEAD_BACKING: 4,
             ModelTask.DEREVERB: 5,
         }
+        preferred_model_rank: dict[str, int] = {
+            "scnet-4stem-onnx": 0,
+            "kim-mel-band-roformer-vocals": 1,
+            "kim-vocal-2-mdx": 2,
+            "uvr-mdx-net-voc-ft": 3,
+            "uvr-mdx-net-inst-hq-3": 4,
+            "uvr-mdx-net-inst-hq-5": 5,
+            "uvr-mdx-net-inst-hq-4": 6,
+            "kuielab-mdx-net-vocals": 7,
+        }
         installed_entries: list[ModelCatalogEntry] = [
             entry
             for entry in self._model_manager.list_models()
@@ -7191,6 +7457,7 @@ class StemSeparationDialog(QtWidgets.QDialog):
             key=lambda e: (
                 0 if e.is_onnx_runtime_ready else 1,
                 task_priority.get(e.task, 9),
+                preferred_model_rank.get(e.model_id, 50),
                 e.display_name.lower(),
             )
         )
@@ -7277,8 +7544,179 @@ class StemSeparationDialog(QtWidgets.QDialog):
         self._owns_separator = True
         return self._separator
 
+    def start_download_recommended_pack_async(
+        self,
+        *,
+        downloader: ModelDownloader | None = None,
+    ) -> bool:
+        """One-click download & SHA-256 verification of the curated Track-B ONNX pack."""
+        if self.is_running:
+            return False
+        manager = self._model_manager
+        targets: list[ModelCatalogEntry] = []
+        for mid in RECOMMENDED_PACK_MODEL_IDS:
+            with contextlib.suppress(KeyError, LicenseComplianceError):
+                ent = manager.get_entry(mid)
+                if ent.has_download_url or downloader is not None:
+                    targets.append(ent)
+        if not targets:
+            self.refresh_installed_models()
+            return False
+
+        self._cancel_requested = False
+        with self._pack_dl_lock:
+            self._pack_dl_pct = 0
+            self._pack_dl_msg = (
+                f"Downloading Track-B Pack (1/{len(targets)}): {targets[0].display_name}..."
+            )
+        self._set_running_ui(True)
+        self._download_pack_cta_btn.setEnabled(False)
+        self._open_models_cta_btn.setEnabled(False)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._set_status(self._pack_dl_msg or "", severity="info")
+
+        handle_box: list[_ActiveBackgroundHandle] = []
+
+        def _work_dl() -> tuple[int, list[tuple[str, str]]]:
+            ok_count = 0
+            failures: list[tuple[str, str]] = []
+            total_count = len(targets)
+            for idx, ent in enumerate(targets):
+                if self._is_cancel_requested():
+                    break
+                base_pct = (100.0 * idx) / float(total_count)
+                span_pct = 100.0 / float(total_count)
+
+                def _cb(
+                    downloaded: int,
+                    total: int | None,
+                    *,
+                    _idx: int = idx,
+                    _ent: ModelCatalogEntry = ent,
+                    _base: float = base_pct,
+                    _span: float = span_pct,
+                ) -> None:
+                    frac = (
+                        min(1.0, float(downloaded) / float(total))
+                        if (total is not None and total > 0)
+                        else 0.0
+                    )
+                    pct = min(99, round(_base + (_span * frac)))
+                    mb_done = downloaded / 1_048_576.0
+                    size_note = (
+                        f"{mb_done:.1f} / {total / 1_048_576.0:.1f} MB"
+                        if (total is not None and total > 0)
+                        else f"{mb_done:.1f} MB"
+                    )
+                    with self._pack_dl_lock:
+                        self._pack_dl_pct = pct
+                        self._pack_dl_msg = (
+                            f"Downloading Pack ({_idx + 1}/{total_count}): "
+                            f"{_ent.display_name} ({size_note})..."
+                        )
+
+                try:
+                    if manager.is_installed(ent.model_id):
+                        try:
+                            manager.verify_installed(
+                                ent.model_id,
+                                remove_corrupted=False,
+                                quarantine_corrupted=True,
+                            )
+                            ok_count += 1
+                            continue
+                        except CacheIntegrityError:
+                            pass
+                    manager.download_model(
+                        ent.model_id,
+                        downloader=downloader,
+                        overwrite=False,
+                        quarantine_corrupted=True,
+                        progress_callback=_cb if downloader is None else None,
+                        cancel_check=self._is_cancel_requested,
+                    )
+                    ok_count += 1
+                except (MashupStudioError, KeyError, OSError) as err:
+                    if self._is_cancel_requested():
+                        break
+                    failures.append((ent.display_name, str(err)))
+            return (ok_count, failures)
+
+        def _on_ok(res_obj: object) -> None:
+            if handle_box and self._pack_dl_handle is handle_box[0]:
+                self._pack_dl_handle = None
+            if not self._is_ui_alive():
+                return
+            with contextlib.suppress(RuntimeError):
+                self._poll_timer.stop()
+            self._download_pack_cta_btn.setEnabled(True)
+            self._open_models_cta_btn.setEnabled(True)
+            self._set_running_ui(False)
+            self.refresh_installed_models()
+            ok_count = 0
+            failures: list[tuple[str, str]] = []
+            if isinstance(res_obj, tuple) and len(res_obj) == 2:
+                ok_count, failures = res_obj
+            if self._cancel_requested:
+                self._set_status("Model pack download cancelled.", severity="info")
+            elif not failures:
+                self._set_status(
+                    f"Installed and SHA-256 verified {ok_count} Track-B model(s). "
+                    "Ready to separate!",
+                    severity="ok",
+                )
+            else:
+                first_name, first_err = failures[0]
+                self._set_status(
+                    f"Installed {ok_count} model(s); {len(failures)} failed "
+                    f"({first_name}: {first_err}).",
+                    severity="error",
+                )
+
+        def _on_err(err_obj: object) -> None:
+            if handle_box and self._pack_dl_handle is handle_box[0]:
+                self._pack_dl_handle = None
+            if not self._is_ui_alive():
+                return
+            with contextlib.suppress(RuntimeError):
+                self._poll_timer.stop()
+            self._download_pack_cta_btn.setEnabled(True)
+            self._open_models_cta_btn.setEnabled(True)
+            self._set_running_ui(False)
+            self.refresh_installed_models()
+            self._set_status(f"Model pack download failed: {err_obj}", severity="error")
+
+        def _on_done() -> None:
+            if not self._alive_flag[0]:
+                return
+            if handle_box and self._pack_dl_handle is handle_box[0]:
+                self._pack_dl_handle = None
+
+        self._poll_timer.start()
+        handle = _launch_background_task(
+            _work_dl,
+            on_ok=_on_ok,
+            on_err=_on_err,
+            on_done=_on_done,
+            name="mashup-sep-dl-pack",
+        )
+        handle_box.append(handle)
+        self._pack_dl_handle = handle
+        return True
+
     def _poll_job_progress(self) -> None:
         if not self._is_ui_alive() or self._cancel_requested:
+            return
+        if self._pack_dl_handle is not None and self._pack_dl_handle.is_running:
+            with self._pack_dl_lock:
+                pct = self._pack_dl_pct
+                msg = self._pack_dl_msg
+            if pct >= 0:
+                self._progress_bar.setRange(0, 100)
+                self._progress_bar.setValue(min(100, pct))
+            if msg:
+                self._set_status(msg, severity="info")
             return
         job = self._active_job
         if job is None:
@@ -7532,7 +7970,10 @@ class StemSeparationDialog(QtWidgets.QDialog):
             with contextlib.suppress(Exception):
                 job.cancel()
         if self.is_running and self._is_ui_alive():
-            self._set_status("Cancelling stem separation worker...", severity="info")
+            if self._pack_dl_handle is not None and self._pack_dl_handle.is_running:
+                self._set_status("Cancelling model pack download...", severity="info")
+            else:
+                self._set_status("Cancelling stem separation worker...", severity="info")
 
     def _on_cancel_clicked(self) -> None:
         if self.is_running:
@@ -7561,6 +8002,8 @@ class StemSeparationDialog(QtWidgets.QDialog):
             self.cancel_active_separation()
             if self._sep_handle is not None:
                 self._sep_handle.join_briefly(1.5)
+            if self._pack_dl_handle is not None:
+                self._pack_dl_handle.join_briefly(0.5)
         if self._sep_handle is None or not self._sep_handle.thread.is_alive():
             self._release_owned_resources()
 

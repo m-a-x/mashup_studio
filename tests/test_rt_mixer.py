@@ -3462,3 +3462,43 @@ def test_pass3_concurrent_close_guards_swap_wait_and_remove_lane(
         assert "r" in mixer._lanes
         assert mixer._lanes["r"].removed is False
         mixer._closed = False
+
+
+def test_pulseaudio_backend_constant_and_live_stream_when_available() -> None:
+    """Verify Linux PulseAudio/PipeWire dynamic backend exposes valid device or rejects cleanly."""
+    assert isinstance(_rt_audio.PULSEAUDIO_DEVICE_INDEX, int)
+    assert _rt_audio.PULSEAUDIO_DEVICE_INDEX > 0
+
+    devices = list_audio_devices()
+    for dev in devices:
+        assert dev.index >= 0
+        assert dev.host_api_name != ""
+        assert dev.default_sample_rate > 0.0
+
+    pulse_devs = [d for d in devices if d.index == _rt_audio.PULSEAUDIO_DEVICE_INDEX]
+    sr = 48_000
+    silence = np.zeros((sr // 4, 2), dtype=np.float32)
+
+    if pulse_devs:
+        pulse = pulse_devs[0]
+        assert pulse.max_output_channels >= 2
+        assert "PulseAudio" in pulse.host_api_name
+        with MashupMixer(sample_rate_hz=sr) as mixer:
+            mixer.add_lane("silent", silence)
+            mixer.play()
+            mixer.start_feeder()
+            mixer.start_audio_stream(device_index=pulse.index)
+            active_before_stop = bool(mixer._engine.is_stream_active)
+            assert active_before_stop is True
+            time.sleep(0.08)
+            stats = mixer.stats
+            mixer.stop_audio_stream()
+            mixer.stop_feeder()
+            active_after_stop = bool(mixer._engine.is_stream_active)
+            assert active_after_stop is False
+            assert stats.callback_count >= 1
+            assert stats.ftz_daz_active is True
+    else:
+        # Without a running PulseAudio/PipeWire server, synthetic index must fail cleanly.
+        with MashupMixer(sample_rate_hz=sr) as mixer, pytest.raises(AudioProcessingError):
+            mixer.start_audio_stream(device_index=_rt_audio.PULSEAUDIO_DEVICE_INDEX)

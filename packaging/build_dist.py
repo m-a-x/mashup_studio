@@ -146,6 +146,8 @@ BUNDLED_AUDIO_CODEC_LIB_PREFIXES: Final[tuple[str, ...]] = (
     "mpg123",
     "libportaudio",
     "portaudio",
+    "libpulse-simple",
+    "libpulse",
 )
 
 _GPL_LICENSE_RE: Final[re.Pattern[str]] = re.compile(
@@ -757,7 +759,14 @@ def _discover_bundled_binaries(
         for entry in candidates:
             lname = entry.name.lower()
             is_dlopen_runtime = lname.startswith(
-                ("libsndfile", "sndfile", "libportaudio", "portaudio")
+                (
+                    "libsndfile",
+                    "sndfile",
+                    "libportaudio",
+                    "portaudio",
+                    "libpulse-simple",
+                    "libpulse",
+                )
             )
             is_ffmpeg_lib = any(lname.startswith(pfx) for pfx in ffmpeg_lib_prefixes)
             # Keep major SONAME (libsndfile.so.1) AND unversioned alias (libsndfile.so /

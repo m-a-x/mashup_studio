@@ -31,7 +31,11 @@ from mashup_studio.contracts import (
     ContractValidationError,
     ModelCheckpointRef,
 )
-from mashup_studio.mir_rhythm import OnnxSessionHandle, create_onnx_inference_session
+from mashup_studio.mir_rhythm import (
+    OnnxSessionHandle,
+    create_onnx_inference_session,
+    resample_audio,
+)
 from mashup_studio.model_manager import (
     BUILTIN_MODEL_CATALOG,
     TRACK_B_EXCLUDED_MODEL_FAMILIES,
@@ -1159,11 +1163,77 @@ def _run_onnx_post_stage(
     audio_2d: NDArray[np.float64],
     *,
     stage_name: str,
+    sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ,
+    model_sample_rate_hz: int | None = None,
+    n_fft: int = DEFAULT_STFT_N_FFT,
+    hop_length: int = DEFAULT_STFT_HOP_LENGTH,
+    compensate: float = 1.0,
+    invert_primary_output: bool = False,
+    max_chunk_frames: int | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Execute an ONNX Runtime post-processing stage with NumPy STFT/iSTFT outside the graph."""
+    orig_frames = int(audio_2d.shape[0])
+    needs_resample = (
+        model_sample_rate_hz is not None
+        and model_sample_rate_hz > 0
+        and model_sample_rate_hz != sample_rate_hz
+    )
+    if needs_resample:
+        assert model_sample_rate_hz is not None
+        resampled = resample_audio(
+            np.ascontiguousarray(audio_2d, dtype=np.float32),
+            sample_rate_hz,
+            model_sample_rate_hz,
+        )
+        proc_in = np.ascontiguousarray(resampled, dtype=np.float64)
+    else:
+        proc_in = audio_2d
+
+    target_2d, residual_2d = _run_onnx_post_stage_native(
+        handle,
+        proc_in,
+        stage_name=stage_name,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        max_chunk_frames=max_chunk_frames,
+    )
+
+    if abs(compensate - 1.0) > 1e-9:
+        target_2d = target_2d * float(compensate)
+        residual_2d = proc_in - target_2d
+
+    if needs_resample:
+        assert model_sample_rate_hz is not None
+        t_back = resample_audio(
+            np.ascontiguousarray(target_2d, dtype=np.float32),
+            model_sample_rate_hz,
+            sample_rate_hz,
+        ).astype(np.float64)
+        if t_back.shape[0] > orig_frames:
+            t_back = t_back[:orig_frames]
+        elif t_back.shape[0] < orig_frames:
+            pad_n = orig_frames - int(t_back.shape[0])
+            t_back = np.pad(t_back, ((0, pad_n), (0, 0)), mode="constant")
+        target_2d = t_back
+        residual_2d = audio_2d - target_2d
+
+    if invert_primary_output:
+        # E.g. UVR_MDXNET_KARA_2.onnx outputs the karaoke/backing stem as its primary tensor;
+        # lead vocal is recovered as mix - backing so lead + backing == vocal_mix.
+        return residual_2d, target_2d
+    return target_2d, residual_2d
+
+
+def _run_onnx_post_stage_native(
+    handle: OnnxSessionHandle,
+    audio_2d: NDArray[np.float64],
+    *,
+    stage_name: str,
     n_fft: int = DEFAULT_STFT_N_FFT,
     hop_length: int = DEFAULT_STFT_HOP_LENGTH,
     max_chunk_frames: int | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Execute an ONNX Runtime post-processing stage with NumPy STFT/iSTFT outside the graph."""
+    """Execute an ONNX Runtime post-processing stage at the model's native sample rate."""
     session = handle.session
     inputs = session.get_inputs()
     if not inputs:
@@ -1428,10 +1498,47 @@ class DryVocalPipeline:
         allow_cpu_fallback: bool = True,
         n_fft: int = DEFAULT_STFT_N_FFT,
         hop_length: int = DEFAULT_STFT_HOP_LENGTH,
+        karaoke_n_fft: int | None = None,
+        karaoke_hop_length: int | None = None,
+        karaoke_compensate: float = 1.0,
+        karaoke_invert_primary_output: bool = False,
+        karaoke_model_sample_rate_hz: int | None = None,
+        dereverb_n_fft: int | None = None,
+        dereverb_hop_length: int | None = None,
+        dereverb_compensate: float = 1.0,
+        dereverb_invert_primary_output: bool = False,
+        dereverb_model_sample_rate_hz: int | None = None,
     ) -> None:
         _validate_stft_params(n_fft, hop_length)
         self._n_fft = n_fft
         self._hop_length = hop_length
+        self._karaoke_n_fft = n_fft if karaoke_n_fft is None else karaoke_n_fft
+        self._karaoke_hop_length = hop_length if karaoke_hop_length is None else karaoke_hop_length
+        _validate_stft_params(self._karaoke_n_fft, self._karaoke_hop_length)
+        self._karaoke_compensate = _require_finite_positive_float(
+            karaoke_compensate, "karaoke_compensate"
+        )
+        self._karaoke_invert_primary_output = bool(karaoke_invert_primary_output)
+        self._karaoke_model_sample_rate_hz = (
+            _require_positive_int(karaoke_model_sample_rate_hz, "karaoke_model_sample_rate_hz")
+            if karaoke_model_sample_rate_hz is not None
+            else None
+        )
+
+        self._dereverb_n_fft = n_fft if dereverb_n_fft is None else dereverb_n_fft
+        self._dereverb_hop_length = (
+            hop_length if dereverb_hop_length is None else dereverb_hop_length
+        )
+        _validate_stft_params(self._dereverb_n_fft, self._dereverb_hop_length)
+        self._dereverb_compensate = _require_finite_positive_float(
+            dereverb_compensate, "dereverb_compensate"
+        )
+        self._dereverb_invert_primary_output = bool(dereverb_invert_primary_output)
+        self._dereverb_model_sample_rate_hz = (
+            _require_positive_int(dereverb_model_sample_rate_hz, "dereverb_model_sample_rate_hz")
+            if dereverb_model_sample_rate_hz is not None
+            else None
+        )
 
         if karaoke_model_path is not None and karaoke_fn is not None:
             raise ContractValidationError(
@@ -1588,8 +1695,12 @@ class DryVocalPipeline:
                 self._karaoke_onnx,
                 vocal_2d,
                 stage_name="karaoke",
-                n_fft=self._n_fft,
-                hop_length=self._hop_length,
+                sample_rate_hz=sr,
+                model_sample_rate_hz=self._karaoke_model_sample_rate_hz,
+                n_fft=self._karaoke_n_fft,
+                hop_length=self._karaoke_hop_length,
+                compensate=self._karaoke_compensate,
+                invert_primary_output=self._karaoke_invert_primary_output,
             )
         elif self._karaoke_fn is not None:
             stage1_lead_2d, backing_2d = _invoke_stage_callable(
@@ -1610,8 +1721,12 @@ class DryVocalPipeline:
                 self._dereverb_onnx,
                 stage1_lead_2d,
                 stage_name="dereverb",
-                n_fft=self._n_fft,
-                hop_length=self._hop_length,
+                sample_rate_hz=sr,
+                model_sample_rate_hz=self._dereverb_model_sample_rate_hz,
+                n_fft=self._dereverb_n_fft,
+                hop_length=self._dereverb_hop_length,
+                compensate=self._dereverb_compensate,
+                invert_primary_output=self._dereverb_invert_primary_output,
             )
         elif self._dereverb_fn is not None:
             dry_lead_2d, reverb_resid_2d = _invoke_stage_callable(
@@ -1657,6 +1772,16 @@ def extract_dry_lead_vocal(
     allow_cpu_fallback: bool = True,
     n_fft: int = DEFAULT_STFT_N_FFT,
     hop_length: int = DEFAULT_STFT_HOP_LENGTH,
+    karaoke_n_fft: int | None = None,
+    karaoke_hop_length: int | None = None,
+    karaoke_compensate: float = 1.0,
+    karaoke_invert_primary_output: bool = False,
+    karaoke_model_sample_rate_hz: int | None = None,
+    dereverb_n_fft: int | None = None,
+    dereverb_hop_length: int | None = None,
+    dereverb_compensate: float = 1.0,
+    dereverb_invert_primary_output: bool = False,
+    dereverb_model_sample_rate_hz: int | None = None,
 ) -> DryVocalResult:
     """Convenience wrapper executing ``DryVocalPipeline`` (Karaoke -> Dereverb)."""
     pipeline = DryVocalPipeline(
@@ -1674,6 +1799,16 @@ def extract_dry_lead_vocal(
         allow_cpu_fallback=allow_cpu_fallback,
         n_fft=n_fft,
         hop_length=hop_length,
+        karaoke_n_fft=karaoke_n_fft,
+        karaoke_hop_length=karaoke_hop_length,
+        karaoke_compensate=karaoke_compensate,
+        karaoke_invert_primary_output=karaoke_invert_primary_output,
+        karaoke_model_sample_rate_hz=karaoke_model_sample_rate_hz,
+        dereverb_n_fft=dereverb_n_fft,
+        dereverb_hop_length=dereverb_hop_length,
+        dereverb_compensate=dereverb_compensate,
+        dereverb_invert_primary_output=dereverb_invert_primary_output,
+        dereverb_model_sample_rate_hz=dereverb_model_sample_rate_hz,
     )
     return pipeline.process(vocal_stem, sample_rate_hz=sample_rate_hz)
 

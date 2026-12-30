@@ -2625,3 +2625,98 @@ def test_pass2_post_stage_path_validation_and_unlimited_quota_put_stems_rollback
     assert not unlimited_store.resolve_path(key1).exists()
     assert not unlimited_store.resolve_path(key2).exists()
     assert unlimited_store.contains(existing_key)
+
+
+def test_scnet_rect_ortho_stft_standardization_resampling_and_invert_primary(
+    tmp_path: Path,
+) -> None:
+    """Verify SCNet rect/ortho STFT, 48->44.1->48 kHz resampling, and Karaoke inversion."""
+    sr = 48_000
+    n_frames = 8_192
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    sig = np.column_stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.3 * np.sin(2.0 * np.pi * 660.0 * t)]
+    ).astype(np.float32)
+
+    # 1. Rectangular ortho STFT/iSTFT round-trip matches torch.stft(..., normalized=True)
+    spec = numpy_stft(
+        sig,
+        n_fft=1_024,
+        hop_length=256,
+        center=True,
+        window_type="rect",
+        normalized=True,
+    )
+    rec = numpy_istft(
+        spec,
+        n_fft=1_024,
+        hop_length=256,
+        length=n_frames,
+        center=True,
+        window_type="rect",
+        normalized=True,
+    )
+    assert rec.shape == sig.shape
+    np.testing.assert_allclose(rec, sig, atol=1e-5)
+
+    # 2. STFT standardization + 48->44.1->48 kHz resampling + invert_primary_output
+    dummy_onnx = tmp_path / "kara_scale_stft.onnx"
+    scale = np.full((1, 4, 1, 1), 0.25, dtype=np.float32)
+    graph = (
+        _pb_field_bytes(1, _onnx_node("Mul", ["input", "k"], ["output"], "mul_k"))
+        + _pb_field_str(2, "kara_scale_stft")
+        + _pb_field_bytes(5, _onnx_tensor_f32("k", scale))
+        + _pb_field_bytes(11, _onnx_value_info("input", [1, 4, 513, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("output", [1, 4, 513, "T"]))
+    )
+    dummy_onnx.write_bytes(_wrap_onnx_model(graph))
+
+    engine = OnnxStemEngine(
+        dummy_onnx,
+        config=SeparationEngineConfig(
+            segment_frames=4_096,
+            n_fft=1_024,
+            hop_length=256,
+            model_sample_rate_hz=44_100,
+            stft_window="rect",
+            stft_normalized=True,
+            stft_standardize=True,
+            invert_primary_output=True,
+            output_stem_order=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+            prefer_gpu=False,
+        ),
+    )
+    out = engine.separate_array(
+        sig,
+        stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+    )
+    lead = out.stems[StemKind.LEAD_VOCALS]
+    backing = out.stems[StemKind.BACKING_VOCALS]
+    assert lead.shape == sig.shape
+    assert backing.shape == sig.shape
+    # Backing got the 0.25x neural output; lead got mix - backing (~0.75x)
+    assert float(np.sqrt(np.mean(lead**2))) > float(np.sqrt(np.mean(backing**2))) * 2.0
+    np.testing.assert_allclose(lead + backing, sig, atol=1e-4)
+
+    # 3. DryVocalPipeline Stage 1 honors karaoke_invert_primary_output=True + 44.1 kHz resampling
+    from mashup_studio.stem_post import DryVocalPipeline
+
+    dry_pipe = DryVocalPipeline(
+        karaoke_model_path=dummy_onnx,
+        karaoke_n_fft=1_024,
+        karaoke_hop_length=256,
+        karaoke_compensate=1.0,
+        karaoke_invert_primary_output=True,
+        karaoke_model_sample_rate_hz=44_100,
+        prefer_gpu=False,
+    )
+    dry_res = dry_pipe.process(sig, sample_rate_hz=sr)
+    assert dry_res.stage1_lead_vocals.shape == sig.shape
+    assert dry_res.backing_vocals.shape == sig.shape
+    assert float(np.sqrt(np.mean(dry_res.stage1_lead_vocals**2))) > (
+        float(np.sqrt(np.mean(dry_res.backing_vocals**2))) * 2.0
+    )
+    np.testing.assert_allclose(dry_res.stage1_lead_vocals + dry_res.backing_vocals, sig, atol=1e-5)

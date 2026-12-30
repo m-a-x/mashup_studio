@@ -6176,3 +6176,107 @@ def test_pass3_high1_high2_medium1_shell_mid_drag_commits_and_slider_clip_switch
             win.dispose()
             win.close()
             qt_app.processEvents()
+
+
+def test_one_click_recommended_pack_download_in_model_manager_and_separation_dialog(
+    qt_app: QtWidgets.QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify 1-click Track-B Recommended Pack download works in both dialogs cleanly."""
+    from mashup_studio.model_manager import RECOMMENDED_PACK_MODEL_IDS
+
+    models_dir = tmp_path / "models"
+    mm = ModelManager(models_dir=models_dir)
+    # Override recommended pack entries with tiny local payloads matching SHA-256
+    payloads: dict[str, bytes] = {}
+    for mid in RECOMMENDED_PACK_MODEL_IDS:
+        orig = mm.get_entry(mid)
+        raw = f"verified-pack-payload-{mid}".encode()
+        payloads[mid] = raw
+        mm.register_model(
+            ModelCatalogEntry(
+                checkpoint=ModelCheckpointRef(
+                    model_id=orig.model_id,
+                    filename=orig.filename,
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                    code_license=orig.checkpoint.code_license,
+                    weights_tier=orig.weights_tier,
+                    attribution=orig.attribution,
+                ),
+                display_name=orig.display_name,
+                family=orig.family,
+                task=orig.task,
+                output_stems=orig.output_stems,
+                download_url=orig.download_url,
+                compliance_note=orig.compliance_note,
+                license_notice=orig.license_notice,
+                approx_size_mb=orig.approx_size_mb,
+                inference_profile=orig.inference_profile,
+            ),
+            overwrite=True,
+        )
+
+    def _fake_dl(entry: ModelCatalogEntry, dst: Path) -> None:
+        dst.write_bytes(payloads[entry.model_id])
+
+    # 1. StemSeparationDialog one-click pack install unlocks Separate Stems with SCNet first
+    sr = 48_000
+    trk = SourceTrackRef(
+        track_id="trk-pack-test",
+        audio_sha256="a" * 64,
+        original_filename="Club_Mix_128.wav",
+        duration_frames=sr,
+        sample_rate_hz=sr,
+    )
+    audio = np.zeros((sr, 2), dtype=np.float32)
+    sdlg = StemSeparationDialog(trk, audio, mm)
+    try:
+        assert sdlg.separate_button.isEnabled() is False
+        assert sdlg.download_best_models_button.isEnabled() is True
+        assert sdlg.start_download_recommended_pack_async(downloader=_fake_dl) is True
+        deadline = time.monotonic() + 5.0
+        while sdlg.is_running and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        qt_app.processEvents()
+        assert sdlg.separate_button.isEnabled() is True
+        selected = sdlg.selected_entry()
+        assert selected is not None
+        assert selected.model_id == "scnet-4stem-onnx"
+    finally:
+        sdlg.close()
+        sdlg.deleteLater()
+        qt_app.processEvents()
+
+    # 2. Recommended Pack verifies SHA-256 and auto-heals a corrupted checkpoint!
+    corrupt_target = models_dir / mm.get_entry(RECOMMENDED_PACK_MODEL_IDS[0]).filename
+    corrupt_target.write_bytes(b"corrupted-tampered-checkpoint-bytes")
+    dl_calls: list[str] = []
+
+    def _tracking_dl(entry: ModelCatalogEntry, dst: Path) -> None:
+        dl_calls.append(entry.model_id)
+        dst.write_bytes(payloads[entry.model_id])
+
+    mdlg = ModelManagerDialog(mm, downloader=_tracking_dl)
+    try:
+        done_events: list[tuple[bool, str]] = []
+        mdlg.download_finished.connect(lambda ok, mid: done_events.append((ok, mid)))
+        assert mdlg.download_recommended_pack_button.isEnabled() is True
+        assert mdlg.start_download_recommended_pack_async() is True
+        deadline = time.monotonic() + 5.0
+        while mdlg.is_downloading and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        qt_app.processEvents()
+        assert done_events == [(True, "__recommended_pack__")]
+        # Only the corrupted model was re-downloaded; the other 4 valid models were cache hits!
+        assert dl_calls == [RECOMMENDED_PACK_MODEL_IDS[0]]
+        assert mm.verify_installed(RECOMMENDED_PACK_MODEL_IDS[0]).is_file()
+        assert (
+            mdlg.catalog_model.status_for_model(RECOMMENDED_PACK_MODEL_IDS[0])
+            is ModelStatusKind.VERIFIED_OK
+        )
+    finally:
+        mdlg.close()
+        mdlg.deleteLater()
+        qt_app.processEvents()

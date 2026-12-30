@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -46,6 +47,12 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
 #include <xmmintrin.h>
@@ -79,6 +86,9 @@ constexpr std::uint32_t kMaxCallbackFrames = 4096;
 constexpr std::uint64_t kMinRingFrames = 64;
 constexpr std::uint64_t kMaxRingFrames = 1ULL << 22;  // 4M frames
 constexpr int kPocketUpdateStride = 16;               // 0.33 ms at 48 kHz
+constexpr int kPulseAudioDeviceIndex = 10000;
+constexpr int kPulseAudioHostApiTypeId = 1001;
+constexpr int kPulseAudioHostPriority = 85;  // Below JACK (90), above raw ALSA (80)
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
 constexpr double kInvSqrt2 = 0.707106781186547524400844362104849039;
@@ -902,11 +912,53 @@ struct alignas(kCacheLineSize) LaneSlot {
 // Reference-Counted PortAudio Lifecycle Guard (Control Thread Only)
 // ---------------------------------------------------------------------------
 
+#if defined(__linux__)
+// Silence noisy ALSA stderr probing diagnostics (e.g. "cannot find card '0'" on WSLg / PipeWire)
+// strictly during Pa_Initialize(), restoring ALSA's default handler immediately afterward.
+class ScopedAlsaErrorSilencer {
+public:
+    using AlsaErrorHandlerFn = void (*)(const char*, int, const char*, int, const char*, ...);
+    using SetHandlerFn = int (*)(AlsaErrorHandlerFn);
+
+    ScopedAlsaErrorSilencer() noexcept {
+        handle_ = dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL);
+        if (handle_ != nullptr) {
+            set_handler_ =
+                reinterpret_cast<SetHandlerFn>(dlsym(handle_, "snd_lib_error_set_handler"));
+            if (set_handler_ != nullptr) {
+                set_handler_(&noop_handler);
+            }
+        }
+    }
+
+    ~ScopedAlsaErrorSilencer() noexcept {
+        if (set_handler_ != nullptr) {
+            set_handler_(nullptr);
+        }
+        if (handle_ != nullptr) {
+            dlclose(handle_);
+        }
+    }
+
+    ScopedAlsaErrorSilencer(const ScopedAlsaErrorSilencer&) = delete;
+    ScopedAlsaErrorSilencer& operator=(const ScopedAlsaErrorSilencer&) = delete;
+
+private:
+    static void noop_handler(const char*, int, const char*, int, const char*, ...) noexcept {}
+
+    void* handle_{nullptr};
+    SetHandlerFn set_handler_{nullptr};
+};
+#endif
+
 class PortAudioSession {
 public:
     PortAudioSession() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (ref_count_ == 0) {
+#if defined(__linux__)
+            ScopedAlsaErrorSilencer alsa_silencer;
+#endif
             const PaError err = Pa_Initialize();
             if (err != paNoError) {
                 throw std::runtime_error(
@@ -985,19 +1037,261 @@ struct AudioDeviceRecord {
     bool is_default_output{false};
 };
 
+#if defined(__linux__)
+// ---------------------------------------------------------------------------
+// Dynamic Linux PulseAudio / PipeWire-Pulse Backend (LGPL-2.1 via dlopen)
+// ---------------------------------------------------------------------------
+// Provides native zero-GIL real-time audio playback on WSLg, PipeWire-pulse,
+// and PulseAudio Linux desktops where conda-forge PortAudio only builds ALSA.
+
+struct pa_simple;
+
+enum pa_stream_direction_t : int {
+    PA_STREAM_NODIRECTION = 0,
+    PA_STREAM_PLAYBACK = 1,
+};
+
+enum pa_sample_format_t : int {
+    PA_SAMPLE_FLOAT32LE = 5,
+    PA_SAMPLE_FLOAT32BE = 6,
+};
+
+struct pa_sample_spec {
+    pa_sample_format_t format;
+    std::uint32_t rate;
+    std::uint8_t channels;
+};
+
+struct pa_buffer_attr {
+    std::uint32_t maxlength;
+    std::uint32_t tlength;
+    std::uint32_t prebuf;
+    std::uint32_t minreq;
+    std::uint32_t fragsize;
+};
+
+class PulseSimpleApi {
+public:
+    using NewFn = pa_simple* (*)(
+        const char* server,
+        const char* name,
+        pa_stream_direction_t dir,
+        const char* dev,
+        const char* stream_name,
+        const pa_sample_spec* ss,
+        const void* map,
+        const pa_buffer_attr* attr,
+        int* error
+    );
+    using WriteFn = int (*)(pa_simple* s, const void* data, std::size_t bytes, int* error);
+    using DrainFn = int (*)(pa_simple* s, int* error);
+    using FlushFn = int (*)(pa_simple* s, int* error);
+    using FreeFn = void (*)(pa_simple* s);
+    using StrerrorFn = const char* (*)(int error);
+
+    NewFn simple_new{nullptr};
+    WriteFn simple_write{nullptr};
+    DrainFn simple_drain{nullptr};
+    FlushFn simple_flush{nullptr};
+    FreeFn simple_free{nullptr};
+    StrerrorFn strerror_fn{nullptr};
+
+    static const PulseSimpleApi& get() noexcept {
+        static const PulseSimpleApi instance;
+        return instance;
+    }
+
+    bool loaded() const noexcept {
+        return simple_new != nullptr
+            && simple_write != nullptr
+            && simple_flush != nullptr
+            && simple_free != nullptr;
+    }
+
+    std::string error_string(int err) const {
+        if (err == -1) {
+            return "PulseAudio client library (libpulse-simple.so.0) not loaded";
+        }
+        if (err == -2) {
+            return "No PulseAudio/PipeWire server socket detected";
+        }
+        if (strerror_fn != nullptr && err > 0) {
+            const char* msg = strerror_fn(err);
+            if (msg != nullptr && msg[0] != '\0') {
+                return std::string(msg);
+            }
+        }
+        return "PulseAudio error code " + std::to_string(err);
+    }
+
+private:
+    PulseSimpleApi() noexcept {
+        std::vector<std::string> candidates = {
+            "libpulse-simple.so.0",
+            "libpulse-simple.so",
+        };
+        if (const char* conda_prefix = std::getenv("CONDA_PREFIX");
+            conda_prefix != nullptr && conda_prefix[0] != '\0') {
+            candidates.push_back(std::string(conda_prefix) + "/lib/libpulse-simple.so.0");
+        }
+        for (const auto& path : candidates) {
+            handle_ = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (handle_ != nullptr) {
+                break;
+            }
+        }
+        if (handle_ == nullptr) {
+            return;
+        }
+        simple_new = reinterpret_cast<NewFn>(dlsym(handle_, "pa_simple_new"));
+        simple_write = reinterpret_cast<WriteFn>(dlsym(handle_, "pa_simple_write"));
+        simple_drain = reinterpret_cast<DrainFn>(dlsym(handle_, "pa_simple_drain"));
+        simple_flush = reinterpret_cast<FlushFn>(dlsym(handle_, "pa_simple_flush"));
+        simple_free = reinterpret_cast<FreeFn>(dlsym(handle_, "pa_simple_free"));
+
+        pulse_handle_ = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (pulse_handle_ == nullptr) {
+            if (const char* conda_prefix = std::getenv("CONDA_PREFIX");
+                conda_prefix != nullptr && conda_prefix[0] != '\0') {
+                const std::string p = std::string(conda_prefix) + "/lib/libpulse.so.0";
+                pulse_handle_ = dlopen(p.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            }
+        }
+        if (pulse_handle_ != nullptr) {
+            strerror_fn = reinterpret_cast<StrerrorFn>(dlsym(pulse_handle_, "pa_strerror"));
+        }
+    }
+
+    void* handle_{nullptr};
+    void* pulse_handle_{nullptr};
+};
+
+bool path_exists_stat(const std::string& p) noexcept {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0;
+}
+
+std::pair<bool, std::string> detect_pulse_server() {
+    if (const char* env_srv = std::getenv("PULSE_SERVER");
+        env_srv != nullptr && env_srv[0] != '\0') {
+        return {true, ""};
+    }
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+        xdg != nullptr && xdg[0] != '\0') {
+        if (path_exists_stat(std::string(xdg) + "/pulse/native")) {
+            return {true, ""};
+        }
+    }
+    const std::string uid_sock =
+        "/run/user/" + std::to_string(static_cast<unsigned long>(geteuid())) + "/pulse/native";
+    if (path_exists_stat(uid_sock)) {
+        return {true, ""};
+    }
+    if (path_exists_stat("/mnt/wslg/PulseServer")) {
+        return {true, "unix:/mnt/wslg/PulseServer"};
+    }
+    return {false, ""};
+}
+
+pa_simple* open_pulse_playback_stream(
+    int sample_rate_hz,
+    std::uint32_t frames_per_buffer,
+    double target_latency_s,
+    const char* stream_name,
+    int* out_err
+) {
+    const auto& api = PulseSimpleApi::get();
+    if (!api.loaded()) {
+        if (out_err != nullptr) {
+            *out_err = -1;
+        }
+        return nullptr;
+    }
+    const auto [has_server, server_override] = detect_pulse_server();
+    if (!has_server) {
+        if (out_err != nullptr) {
+            *out_err = -2;
+        }
+        return nullptr;
+    }
+
+    pa_sample_spec spec{};
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    spec.format = PA_SAMPLE_FLOAT32BE;
+#else
+    spec.format = PA_SAMPLE_FLOAT32LE;
+#endif
+    spec.rate = static_cast<std::uint32_t>(sample_rate_hz);
+    spec.channels = static_cast<std::uint8_t>(kStereoChannels);
+
+    const double clamped_lat = std::clamp(target_latency_s, 0.010, 0.250);
+    const std::uint32_t target_frames = std::max<std::uint32_t>(
+        frames_per_buffer * 2u,
+        static_cast<std::uint32_t>(std::llround(clamped_lat * static_cast<double>(sample_rate_hz)))
+    );
+    const std::uint32_t bytes_per_frame =
+        static_cast<std::uint32_t>(kStereoChannels) * static_cast<std::uint32_t>(sizeof(float));
+    const std::uint32_t tlength = target_frames * bytes_per_frame;
+    const std::uint32_t minreq = frames_per_buffer * bytes_per_frame;
+
+    pa_buffer_attr attr{};
+    attr.maxlength = 0xFFFFFFFFu;
+    attr.tlength = tlength;
+    attr.prebuf = 0xFFFFFFFFu;
+    attr.minreq = minreq;
+    attr.fragsize = 0xFFFFFFFFu;
+
+    const char* srv_cstr = server_override.empty() ? nullptr : server_override.c_str();
+    int local_err = 0;
+    pa_simple* s = api.simple_new(
+        srv_cstr,
+        "Mashup Studio",
+        PA_STREAM_PLAYBACK,
+        nullptr,
+        stream_name,
+        &spec,
+        nullptr,
+        &attr,
+        &local_err
+    );
+    if (out_err != nullptr) {
+        *out_err = local_err;
+    }
+    return s;
+}
+
+bool probe_pulseaudio_available() {
+    const auto& api = PulseSimpleApi::get();
+    if (!api.loaded()) {
+        return false;
+    }
+    int err = 0;
+    pa_simple* s = open_pulse_playback_stream(48000, 256, 0.020, "Audio Output Probe", &err);
+    if (s == nullptr) {
+        return false;
+    }
+    api.simple_free(s);
+    return true;
+}
+#endif
+
 std::vector<nb::dict> list_host_apis_py() {
     std::vector<HostApiRecord> records;
     {
         nb::gil_scoped_release release;
         PortAudioSession session;
         const PaHostApiIndex count = Pa_GetHostApiCount();
+        bool has_pa_output_device = false;
         if (count > 0) {
             const PaHostApiIndex default_api = Pa_GetDefaultHostApi();
-            records.reserve(static_cast<std::size_t>(count));
+            records.reserve(static_cast<std::size_t>(count) + 1);
             for (PaHostApiIndex idx = 0; idx < count; ++idx) {
                 const PaHostApiInfo* info = Pa_GetHostApiInfo(idx);
                 if (info == nullptr) {
                     continue;
+                }
+                if (info->defaultOutputDevice != paNoDevice) {
+                    has_pa_output_device = true;
                 }
                 HostApiRecord rec;
                 rec.index = static_cast<int>(idx);
@@ -1010,6 +1304,21 @@ std::vector<nb::dict> list_host_apis_py() {
                 records.push_back(std::move(rec));
             }
         }
+#if defined(__linux__)
+        if (probe_pulseaudio_available()) {
+            HostApiRecord pulse_rec;
+            pulse_rec.index = (count > 0) ? static_cast<int>(count) : 0;
+            pulse_rec.type_id = kPulseAudioHostApiTypeId;
+            pulse_rec.name = "PulseAudio / PipeWire";
+            pulse_rec.device_count = 1;
+            pulse_rec.default_output_device = kPulseAudioDeviceIndex;
+            pulse_rec.is_default = !has_pa_output_device;
+            pulse_rec.low_latency_priority = kPulseAudioHostPriority;
+            records.push_back(std::move(pulse_rec));
+        }
+#else
+        (void)has_pa_output_device;
+#endif
     }
 
     std::vector<nb::dict> result;
@@ -1034,15 +1343,21 @@ std::vector<nb::dict> list_audio_devices_py() {
         nb::gil_scoped_release release;
         PortAudioSession session;
         const PaDeviceIndex count = Pa_GetDeviceCount();
+        const PaHostApiIndex api_count = Pa_GetHostApiCount();
+        bool has_pa_default_stereo_output = false;
         if (count > 0) {
             const PaDeviceIndex default_out = Pa_GetDefaultOutputDevice();
-            records.reserve(static_cast<std::size_t>(count));
+            records.reserve(static_cast<std::size_t>(count) + 1);
             for (PaDeviceIndex idx = 0; idx < count; ++idx) {
                 const PaDeviceInfo* info = Pa_GetDeviceInfo(idx);
                 if (info == nullptr) {
                     continue;
                 }
                 const PaHostApiInfo* api_info = Pa_GetHostApiInfo(info->hostApi);
+                const bool is_def = (idx == default_out);
+                if (is_def && info->maxOutputChannels >= kStereoChannels) {
+                    has_pa_default_stereo_output = true;
+                }
                 AudioDeviceRecord rec;
                 rec.index = static_cast<int>(idx);
                 rec.name = info->name ? info->name : "";
@@ -1055,10 +1370,31 @@ std::vector<nb::dict> list_audio_devices_py() {
                 rec.default_low_output_latency = info->defaultLowOutputLatency;
                 rec.default_high_output_latency = info->defaultHighOutputLatency;
                 rec.default_sample_rate = info->defaultSampleRate;
-                rec.is_default_output = (idx == default_out);
+                rec.is_default_output = is_def;
                 records.push_back(std::move(rec));
             }
         }
+#if defined(__linux__)
+        if (probe_pulseaudio_available()) {
+            AudioDeviceRecord pulse_dev;
+            pulse_dev.index = kPulseAudioDeviceIndex;
+            pulse_dev.name = "System Default Output";
+            pulse_dev.host_api_index = (api_count > 0) ? static_cast<int>(api_count) : 0;
+            pulse_dev.host_api_name = "PulseAudio / PipeWire";
+            pulse_dev.host_api_type_id = kPulseAudioHostApiTypeId;
+            pulse_dev.low_latency_priority = kPulseAudioHostPriority;
+            pulse_dev.max_input_channels = 0;
+            pulse_dev.max_output_channels = kStereoChannels;
+            pulse_dev.default_low_output_latency = 0.020;
+            pulse_dev.default_high_output_latency = 0.060;
+            pulse_dev.default_sample_rate = 48000.0;
+            pulse_dev.is_default_output = !has_pa_default_stereo_output;
+            records.push_back(std::move(pulse_dev));
+        }
+#else
+        (void)api_count;
+        (void)has_pa_default_stereo_output;
+#endif
     }
 
     std::vector<nb::dict> result;
@@ -1512,11 +1848,35 @@ public:
 
         nb::gil_scoped_release release;
         std::lock_guard<std::mutex> lock(stream_mutex_);
-        if (pa_stream_ != nullptr || headless_running_.load(std::memory_order_acquire)) {
+        if (pa_stream_ != nullptr
+            || pulse_running_.load(std::memory_order_acquire)
+            || headless_running_.load(std::memory_order_acquire)) {
             throw std::runtime_error("An audio or headless stream is already active.");
         }
+#if defined(__linux__)
+        if (pulse_thread_.joinable()) {
+            pulse_stop_requested_.store(true, std::memory_order_release);
+            pulse_thread_.join();
+        }
+
+        const bool explicit_pulse =
+            device_index.has_value() && (*device_index == kPulseAudioDeviceIndex);
+        if (explicit_pulse) {
+            start_pulse_stream_locked(frames_per_buffer, suggested_latency);
+            return;
+        }
+#endif
 
         auto session = std::make_unique<PortAudioSession>();
+#if defined(__linux__)
+        if (!device_index.has_value()
+            && !has_portaudio_default_stereo_output()
+            && probe_pulseaudio_available()) {
+            session.reset();
+            start_pulse_stream_locked(frames_per_buffer, suggested_latency);
+            return;
+        }
+#endif
         const PaDeviceIndex chosen_device = select_output_device(device_index);
         const PaDeviceInfo* dev_info = Pa_GetDeviceInfo(chosen_device);
         if (dev_info == nullptr || dev_info->maxOutputChannels < kStereoChannels) {
@@ -1617,7 +1977,8 @@ public:
     bool is_stream_active() const {
         nb::gil_scoped_release release;
         std::lock_guard<std::mutex> lock(stream_mutex_);
-        return pa_stream_ != nullptr && Pa_IsStreamActive(pa_stream_) == 1;
+        return (pa_stream_ != nullptr && Pa_IsStreamActive(pa_stream_) == 1)
+            || pulse_running_.load(std::memory_order_acquire);
     }
 
     // -----------------------------------------------------------------------
@@ -1633,7 +1994,9 @@ public:
         {
             nb::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(stream_mutex_);
-            if (pa_stream_ != nullptr || headless_running_.load(std::memory_order_acquire)) {
+            if (pa_stream_ != nullptr
+                || pulse_running_.load(std::memory_order_acquire)
+                || headless_running_.load(std::memory_order_acquire)) {
                 throw std::runtime_error(
                     "Cannot call render_callback_block while an audio or headless stream is active."
                 );
@@ -1677,7 +2040,9 @@ public:
 
         nb::gil_scoped_release release;
         std::lock_guard<std::mutex> lock(stream_mutex_);
-        if (pa_stream_ != nullptr || headless_running_.load(std::memory_order_acquire)) {
+        if (pa_stream_ != nullptr
+            || pulse_running_.load(std::memory_order_acquire)
+            || headless_running_.load(std::memory_order_acquire)) {
             throw std::runtime_error("An audio or headless stream is already active.");
         }
 
@@ -1819,6 +2184,67 @@ public:
     }
 
 private:
+#if defined(__linux__)
+    void start_pulse_stream_locked(
+        std::uint32_t frames_per_buffer,
+        std::optional<double> suggested_latency
+    ) {
+        const auto& api = PulseSimpleApi::get();
+        if (!api.loaded()) {
+            throw std::runtime_error(
+                "PulseAudio client library (libpulse-simple.so.0) is unavailable on this host."
+            );
+        }
+        int pa_err = 0;
+        pa_simple* stream = open_pulse_playback_stream(
+            sample_rate_hz_,
+            frames_per_buffer,
+            suggested_latency.value_or(0.020),
+            "Master Output",
+            &pa_err
+        );
+        if (stream == nullptr) {
+            throw std::runtime_error(
+                "Failed to open PulseAudio output stream: " + api.error_string(pa_err)
+            );
+        }
+
+        pulse_stop_requested_.store(false, std::memory_order_release);
+        pulse_running_.store(true, std::memory_order_release);
+        try {
+            pulse_thread_ = std::thread([this, stream, frames_per_buffer]() {
+                const auto& pa_api = PulseSimpleApi::get();
+                std::vector<float> block_buf(
+                    static_cast<std::size_t>(frames_per_buffer) * kStereoChannels, 0.0f
+                );
+                const std::size_t block_bytes = block_buf.size() * sizeof(float);
+                int write_err = 0;
+                while (!pulse_stop_requested_.load(std::memory_order_acquire)) {
+                    pa_stream_callback(
+                        nullptr,
+                        block_buf.data(),
+                        frames_per_buffer,
+                        nullptr,
+                        0,
+                        this
+                    );
+                    if (pa_api.simple_write(stream, block_buf.data(), block_bytes, &write_err) < 0) {
+                        break;
+                    }
+                }
+                int flush_err = 0;
+                pa_api.simple_flush(stream, &flush_err);
+                pa_api.simple_free(stream);
+                pulse_running_.store(false, std::memory_order_release);
+            });
+        } catch (...) {
+            pulse_running_.store(false, std::memory_order_release);
+            api.simple_free(stream);
+            throw;
+        }
+    }
+#endif
+
     void stop_stream_nogil() {
         {
             std::lock_guard<std::mutex> lock(stream_mutex_);
@@ -1828,6 +2254,13 @@ private:
                 pa_stream_ = nullptr;
                 pa_session_.reset();
             }
+#if defined(__linux__)
+            if (pulse_thread_.joinable()) {
+                pulse_stop_requested_.store(true, std::memory_order_release);
+                pulse_thread_.join();
+            }
+            pulse_running_.store(false, std::memory_order_release);
+#endif
         }
         reclaim_all();
     }
@@ -1851,6 +2284,15 @@ private:
                 + std::to_string(lane_index) + "."
             );
         }
+    }
+
+    bool has_portaudio_default_stereo_output() const noexcept {
+        const PaDeviceIndex default_out = Pa_GetDefaultOutputDevice();
+        if (default_out == paNoDevice) {
+            return false;
+        }
+        const PaDeviceInfo* info = Pa_GetDeviceInfo(default_out);
+        return info != nullptr && info->maxOutputChannels >= kStereoChannels;
     }
 
     PaDeviceIndex select_output_device(std::optional<int> explicit_device) const {
@@ -2671,6 +3113,11 @@ private:
     mutable std::mutex stream_mutex_;
     std::unique_ptr<PortAudioSession> pa_session_;
     PaStream* pa_stream_{nullptr};
+    std::atomic<bool> pulse_running_{false};
+#if defined(__linux__)
+    std::atomic<bool> pulse_stop_requested_{false};
+    std::thread pulse_thread_;
+#endif
 
     // Native C++ headless driver thread & pre-allocated capture ring
     mutable std::mutex capture_read_mutex_;
@@ -2700,6 +3147,7 @@ NB_MODULE(_rt_audio, m) {
     m.attr("MAX_CALLBACK_FRAMES") = kMaxCallbackFrames;
     m.attr("PORTAUDIO_VERSION") = Pa_GetVersion();
     m.attr("PORTAUDIO_VERSION_TEXT") = std::string(Pa_GetVersionText());
+    m.attr("PULSEAUDIO_DEVICE_INDEX") = kPulseAudioDeviceIndex;
 
 #if defined(__OPTIMIZE__) || defined(MASHUP_RT_AUDIO_MSVC_OPTIMIZED)
     m.attr("BUILD_OPTIMIZED") = true;

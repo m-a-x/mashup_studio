@@ -38,7 +38,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 
 import numpy as np
 
@@ -56,9 +56,10 @@ from mashup_studio.contracts import (
     StemSeparationParams,
     validate_sha256,
 )
-from mashup_studio.mir_rhythm import decode_audio_file
+from mashup_studio.mir_rhythm import decode_audio_file, resample_audio
 from mashup_studio.mixer import open_stem_memmap, write_stem_memmap
 from mashup_studio.model_manager import (
+    ModelInferenceProfile,
     ModelManager,
     ModelTask,
     compute_streaming_sha256,
@@ -219,8 +220,23 @@ class SeparationEngineConfig:
     available_providers: tuple[str, ...] | None = None
     output_stem_order: tuple[StemKind, ...] | None = None
     compensate: float = 1.0
+    model_sample_rate_hz: int | None = None
+    stft_window: str = "hann"
+    stft_normalized: bool = False
+    stft_standardize: bool = False
+    invert_primary_output: bool = False
     karaoke_model_path: str | None = None
+    karaoke_n_fft: int | None = None
+    karaoke_hop_length: int | None = None
+    karaoke_compensate: float = 1.0
+    karaoke_invert_primary_output: bool = False
+    karaoke_model_sample_rate_hz: int | None = None
     dereverb_model_path: str | None = None
+    dereverb_n_fft: int | None = None
+    dereverb_hop_length: int | None = None
+    dereverb_compensate: float = 1.0
+    dereverb_invert_primary_output: bool = False
+    dereverb_model_sample_rate_hz: int | None = None
 
     def __post_init__(self) -> None:
         _require_positive_int(self.segment_frames, "segment_frames")
@@ -257,6 +273,12 @@ class SeparationEngineConfig:
         ):
             raise ContractValidationError(
                 f"compensate must be a positive finite float, got {self.compensate!r}."
+            )
+        if self.model_sample_rate_hz is not None:
+            _require_positive_int(self.model_sample_rate_hz, "model_sample_rate_hz")
+        if self.stft_window not in ("hann", "rect"):
+            raise ContractValidationError(
+                f"stft_window must be 'hann' or 'rect', got {self.stft_window!r}."
             )
         if self.karaoke_model_path is not None:
             validate_track_b_model_path(self.karaoke_model_path)
@@ -1260,14 +1282,18 @@ def numpy_stft(
     n_fft: int = DEFAULT_STFT_N_FFT,
     hop_length: int = DEFAULT_STFT_HOP_LENGTH,
     center: bool = True,
+    window_type: str = "hann",
+    normalized: bool = False,
 ) -> NDArray[np.complex64]:
-    """Compute multi-channel STFT purely in NumPy using a periodic Hann window.
+    """Compute multi-channel STFT purely in NumPy using a periodic Hann or rectangular window.
 
     Args:
         audio: Floating-point audio of shape ``(frames,)`` or ``(frames, channels)``.
         n_fft: Even FFT size.
-        hop_length: Frame hop in samples (``<= n_fft``).
+        hop_length: Frame hop in samples (``<= n_fft // 2``).
         center: When True, pads ``n_fft // 2`` samples on both edges so frames align on sample 0.
+        window_type: ``"hann"`` (periodic Hann, default) or ``"rect"`` (boxcar/SCNet).
+        normalized: When True, applies ``1 / sqrt(n_fft)`` ortho scaling (matching ``torch.stft``).
 
     Returns:
         Complex64 STFT tensor of shape ``(channels, n_fft // 2 + 1, n_frames)``.
@@ -1281,6 +1307,8 @@ def numpy_stft(
             f"hop_length ({hop_length}) must be <= n_fft // 2 ({n_fft // 2}) "
             "for Hann COLA overlap-add."
         )
+    if window_type not in ("hann", "rect"):
+        raise ContractValidationError(f"window_type must be 'hann' or 'rect', got {window_type!r}.")
 
     arr = np.asarray(audio)
     if not np.issubdtype(arr.dtype, np.floating):
@@ -1321,7 +1349,11 @@ def numpy_stft(
         padded_len = int(padded.shape[1])
         num_frames = 1 + ((padded_len - n_fft) // hop_length)
 
-    window = np.hanning(n_fft + 1)[:-1].astype(np.float64)
+    if window_type == "rect":
+        window = np.ones(n_fft, dtype=np.float64)
+    else:
+        window = np.hanning(n_fft + 1)[:-1].astype(np.float64)
+    fft_norm: Literal["backward", "ortho", "forward"] | None = "ortho" if normalized else None
 
     n_freqs = (n_fft // 2) + 1
     out = np.empty((channels, n_freqs, num_frames), dtype=np.complex64)
@@ -1334,7 +1366,7 @@ def numpy_stft(
             writeable=False,
         )
         _ = stride_c
-        spec = np.fft.rfft(frames * window[np.newaxis, :], n=n_fft, axis=-1)
+        spec = np.fft.rfft(frames * window[np.newaxis, :], n=n_fft, axis=-1, norm=fft_norm)
         out[ch] = spec.T.astype(np.complex64)
     return np.ascontiguousarray(out, dtype=np.complex64)
 
@@ -1346,10 +1378,12 @@ def numpy_istft(
     hop_length: int = DEFAULT_STFT_HOP_LENGTH,
     length: int | None = None,
     center: bool = True,
+    window_type: str = "hann",
+    normalized: bool = False,
 ) -> NDArray[np.float32]:
     """Invert a multi-channel ``(channels, n_freqs, n_frames)`` STFT purely in NumPy.
 
-    Uses squared periodic Hann COLA normalization to achieve near-machine-precision
+    Uses squared window COLA normalization to achieve near-machine-precision
     reconstruction across arbitrary signal lengths.
     """
     _require_positive_int(n_fft, "n_fft")
@@ -1361,6 +1395,8 @@ def numpy_istft(
             f"hop_length ({hop_length}) must be <= n_fft // 2 ({n_fft // 2}) "
             "for Hann COLA overlap-add."
         )
+    if window_type not in ("hann", "rect"):
+        raise ContractValidationError(f"window_type must be 'hann' or 'rect', got {window_type!r}.")
     if length is not None:
         _require_positive_int(length, "length")
 
@@ -1381,15 +1417,20 @@ def numpy_istft(
     if not np.all(np.isfinite(spec.real)) or not np.all(np.isfinite(spec.imag)):
         raise AudioProcessingError("STFT tensor contains NaN or Inf values.")
 
-    window = np.hanning(n_fft + 1)[:-1].astype(np.float64)
+    if window_type == "rect":
+        window = np.ones(n_fft, dtype=np.float64)
+    else:
+        window = np.hanning(n_fft + 1)[:-1].astype(np.float64)
     window_sq = window * window
     out_len = n_fft + (num_frames - 1) * hop_length
+    fft_norm: Literal["backward", "ortho", "forward"] | None = "ortho" if normalized else None
 
     recon = np.zeros((channels, out_len), dtype=np.float64)
     envelope = np.zeros(out_len, dtype=np.float64)
 
     # Vectorized per-channel inverse rFFT: (channels, n_frames, n_fft)
-    time_frames = np.fft.irfft(spec.transpose(0, 2, 1), n=n_fft, axis=-1)
+    spec_f64 = spec.astype(np.complex128, copy=False).transpose(0, 2, 1)
+    time_frames = np.fft.irfft(spec_f64, n=n_fft, axis=-1, norm=fft_norm)
     time_frames *= window[np.newaxis, np.newaxis, :]
 
     for frame_idx in range(num_frames):
@@ -1649,8 +1690,12 @@ class OnnxStemEngine:
             hop_length = min(hop_length, n_fft // 2)
 
         if dim_t is not None:
-            # With center=True STFT, num_frames == 1 + (seg_len // hop_length).
-            eff_seg = max(1, (dim_t - 1) * hop_length) if dim_t > 1 else max(1, hop_length // 2)
+            # SCNet uses a fixed audio segment (e.g. 343,980 samples right-padded to match dim_t);
+            # standard MDX-Net models derive exact segment length from (dim_t - 1) * hop_length.
+            if self._config.stft_standardize:
+                eff_seg = cfg_seg
+            else:
+                eff_seg = max(1, (dim_t - 1) * hop_length) if dim_t > 1 else max(1, hop_length // 2)
         else:
             eff_seg = cfg_seg
         return (n_fft, hop_length, dim_f, dim_t, eff_seg)
@@ -1766,11 +1811,26 @@ class OnnxStemEngine:
         bleed_gate_enabled: bool = False,
     ) -> dict[StemKind, NDArray[np.float32]]:
         seg_len, channels = segment.shape
+        seg_for_stft = segment
+        if self._config.stft_standardize:
+            # Official SCNet right-padding so centered STFT yields an even frame count (e.g. 338).
+            hop = self._stft_hop_length
+            scnet_pad = hop - (seg_len % hop)
+            if ((seg_len + scnet_pad) // hop) % 2 == 0:
+                scnet_pad += hop
+            seg_for_stft = np.pad(
+                segment,
+                ((0, scnet_pad), (0, 0)),
+                mode="constant",
+            )
+
         spec = numpy_stft(
-            segment,
+            seg_for_stft,
             n_fft=self._stft_n_fft,
             hop_length=self._stft_hop_length,
             center=True,
+            window_type=self._config.stft_window,
+            normalized=self._config.stft_normalized,
         )
         inputs = self._handle.session.get_inputs()
         input_meta = inputs[0]
@@ -1799,8 +1859,25 @@ class OnnxStemEngine:
                 spec_in = padded_t
 
         feed = stft_to_onnx_tensor(spec_in)
+        spec_mean = 0.0
+        spec_std = 1.0
+        if self._config.stft_standardize:
+            feed_f64 = feed.astype(np.float64, copy=False)
+            spec_mean = float(np.mean(feed_f64))
+            spec_std = float(np.std(feed_f64, ddof=1)) if feed_f64.size > 1 else 0.0
+            feed = np.ascontiguousarray(
+                (feed_f64 - spec_mean) / (1e-5 + spec_std), dtype=np.float32
+            )
 
         raw_outputs = self._run_session_with_runtime_fallback(input_meta.name, feed)
+        if self._config.stft_standardize:
+            raw_outputs = [
+                np.ascontiguousarray(
+                    np.asarray(out, dtype=np.float64) * spec_std + spec_mean,
+                    dtype=np.float32,
+                )
+                for out in raw_outputs
+            ]
         output_metas = self._handle.session.get_outputs()
         stem_specs = self._map_stft_outputs(
             raw_outputs,
@@ -1837,12 +1914,29 @@ class OnnxStemEngine:
                 hop_length=self._stft_hop_length,
                 length=seg_len,
                 center=True,
+                window_type=self._config.stft_window,
+                normalized=self._config.stft_normalized,
             )
             if abs(self._compensate - 1.0) > 1e-9:
                 reconstructed = np.ascontiguousarray(
                     reconstructed * np.float32(self._compensate), dtype=np.float32
                 )
             stem_arrays[stem_kind] = reconstructed
+        if self._config.invert_primary_output and len(stem_arrays) == 1:
+            # E.g. UVR_MDXNET_KARA_2.onnx emits the karaoke/backing stem as its single output;
+            # map it to secondary (BACKING_VOCALS) and recover primary as mix - out.
+            sole_kind, sole_audio = next(iter(stem_arrays.items()))
+            if (
+                self._config.output_stem_order is not None
+                and len(self._config.output_stem_order) >= 2
+                and sole_kind is self._config.output_stem_order[0]
+            ):
+                primary_kind = self._config.output_stem_order[0]
+                secondary_kind = self._config.output_stem_order[1]
+                stem_arrays = {
+                    secondary_kind: sole_audio,
+                    primary_kind: np.ascontiguousarray(segment + (-sole_audio), dtype=np.float32),
+                }
         return self._finalize_requested_stems(
             stem_arrays,
             mix_segment=segment,
@@ -2138,6 +2232,17 @@ class OnnxStemEngine:
         stereo = _ensure_stereo_f32(audio)
         total_frames, channels = stereo.shape
 
+        # Resample to the model's native training rate (e.g. 44.1 kHz for SCNet/MDX/RoFormer)
+        # so learned frequency bands align accurately even on 48 kHz DJ studio projects.
+        model_sr = self._config.model_sample_rate_hz
+        needs_model_resample = model_sr is not None and model_sr != sr
+        if needs_model_resample:
+            assert model_sr is not None
+            proc_audio = _ensure_stereo_f32(resample_audio(stereo, sr, model_sr))
+        else:
+            proc_audio = stereo
+        proc_total_frames = int(proc_audio.shape[0])
+
         seg_frames = self._effective_segment_frames
         eff_chunk_frames = max(
             self._config.chunk_frames,
@@ -2145,7 +2250,7 @@ class OnnxStemEngine:
             2 * self._config.crossfade_frames,
         )
         chunks = split_overlapping_chunks(
-            stereo,
+            proc_audio,
             chunk_frames=eff_chunk_frames,
             crossfade_frames=self._config.crossfade_frames,
         )
@@ -2220,11 +2325,23 @@ class OnnxStemEngine:
 
         stitched_stems: dict[StemKind, NDArray[np.float32]] = {}
         for stem_kind, stem_chunks in per_stem_chunks.items():
-            stitched_stems[stem_kind] = stitch_crossfaded_chunks(
+            stitched = stitch_crossfaded_chunks(
                 stem_chunks,
                 crossfade_frames=self._config.crossfade_frames,
-                total_frames=total_frames,
+                total_frames=proc_total_frames,
             )
+            if needs_model_resample:
+                assert model_sr is not None
+                back = _ensure_stereo_f32(resample_audio(stitched, model_sr, sr))
+                if back.shape[0] > total_frames:
+                    back = np.ascontiguousarray(back[:total_frames], dtype=np.float32)
+                elif back.shape[0] < total_frames:
+                    pad_n = total_frames - int(back.shape[0])
+                    back = np.ascontiguousarray(
+                        np.pad(back, ((0, pad_n), (0, 0)), mode="constant"), dtype=np.float32
+                    )
+                stitched = back
+            stitched_stems[stem_kind] = stitched
 
         # Preserve Stage-0 full vocal stem before post-processing modifies vocal buffers
         raw_stage0_vocals = (
@@ -2246,6 +2363,16 @@ class OnnxStemEngine:
                 sample_rate_hz=sr,
                 karaoke_model_path=self._config.karaoke_model_path,
                 dereverb_model_path=self._config.dereverb_model_path,
+                karaoke_n_fft=self._config.karaoke_n_fft,
+                karaoke_hop_length=self._config.karaoke_hop_length,
+                karaoke_compensate=self._config.karaoke_compensate,
+                karaoke_invert_primary_output=self._config.karaoke_invert_primary_output,
+                karaoke_model_sample_rate_hz=self._config.karaoke_model_sample_rate_hz,
+                dereverb_n_fft=self._config.dereverb_n_fft,
+                dereverb_hop_length=self._config.dereverb_hop_length,
+                dereverb_compensate=self._config.dereverb_compensate,
+                dereverb_invert_primary_output=self._config.dereverb_invert_primary_output,
+                dereverb_model_sample_rate_hz=self._config.dereverb_model_sample_rate_hz,
             )
             stitched_stems[StemKind.LEAD_VOCALS] = dry_result.dry_lead_vocals
             # Do NOT overwrite StemKind.VOCALS with dry_lead_vocals when LEAD_VOCALS is also
@@ -2301,6 +2428,22 @@ class OnnxStemEngine:
             if final_vocal_ref is not None:
                 stitched_stems[StemKind.INSTRUMENTAL] = np.ascontiguousarray(
                     stereo + (-final_vocal_ref), dtype=np.float32
+                )
+        elif (
+            phase_exact_subtraction
+            and not two_stage_dry_vocal
+            and StemKind.LEAD_VOCALS in requested
+            and StemKind.BACKING_VOCALS in requested
+            and StemKind.LEAD_VOCALS in stitched_stems
+            and StemKind.BACKING_VOCALS in stitched_stems
+        ):
+            if self._config.invert_primary_output:
+                stitched_stems[StemKind.LEAD_VOCALS] = np.ascontiguousarray(
+                    stereo + (-stitched_stems[StemKind.BACKING_VOCALS]), dtype=np.float32
+                )
+            else:
+                stitched_stems[StemKind.BACKING_VOCALS] = np.ascontiguousarray(
+                    stereo + (-stitched_stems[StemKind.LEAD_VOCALS]), dtype=np.float32
                 )
         elif phase_exact_subtraction and StemKind.OTHER in requested:
             other_members = [
@@ -2970,8 +3113,10 @@ class SubprocessStemSeparator:
     def __exit__(self, *_exc_info: object) -> None:
         self.close(cancel_active=True)
 
-    def _resolve_installed_onnx_for_task(self, task: ModelTask) -> tuple[str, str] | None:
-        """Return ``(model_path, sha256)`` for the first verified ONNX model serving ``task``."""
+    def _resolve_installed_onnx_for_task(
+        self, task: ModelTask
+    ) -> tuple[str, str, ModelInferenceProfile | None] | None:
+        """Return ``(path, sha256, profile)`` for the first verified ONNX model for ``task``."""
         for entry in self._model_manager.list_models(task=task):
             if not entry.is_onnx_runtime_ready:
                 continue
@@ -2979,7 +3124,7 @@ class SubprocessStemSeparator:
                 continue
             with contextlib.suppress(CacheIntegrityError, LicenseComplianceError, KeyError):
                 verified = self._model_manager.activate_model(entry.model_id)
-                return (str(verified.path), verified.sha256)
+                return (str(verified.path), verified.sha256, verified.entry.inference_profile)
         return None
 
     def _resolve_effective_params_and_config(
@@ -2995,8 +3140,49 @@ class SubprocessStemSeparator:
             if (cfg.output_stem_order is None and installed.entry.output_stems)
             else cfg.output_stem_order
         )
+        profile = installed.entry.inference_profile
+        n_fft = cfg.n_fft
+        hop_length = cfg.hop_length
+        segment_frames = cfg.segment_frames
+        compensate = cfg.compensate
+        model_sample_rate_hz = cfg.model_sample_rate_hz
+        stft_window = cfg.stft_window
+        stft_normalized = cfg.stft_normalized
+        stft_standardize = cfg.stft_standardize
+        invert_primary_output = cfg.invert_primary_output
+        if profile is not None:
+            if n_fft == DEFAULT_STFT_N_FFT and profile.n_fft is not None:
+                n_fft = profile.n_fft
+            if hop_length == DEFAULT_STFT_HOP_LENGTH and profile.hop_length is not None:
+                hop_length = profile.hop_length
+            if segment_frames == DEFAULT_SEGMENT_FRAMES and profile.segment_frames is not None:
+                segment_frames = profile.segment_frames
+            if abs(compensate - 1.0) < 1e-9 and abs(profile.compensate - 1.0) > 1e-9:
+                compensate = profile.compensate
+            if model_sample_rate_hz is None and profile.model_sample_rate_hz is not None:
+                model_sample_rate_hz = profile.model_sample_rate_hz
+            if stft_window == "hann" and profile.stft_window != "hann":
+                stft_window = profile.stft_window
+            if not stft_normalized and profile.stft_normalized:
+                stft_normalized = True
+            if not stft_standardize and profile.stft_standardize:
+                stft_standardize = True
+            if not invert_primary_output and profile.invert_primary_output:
+                invert_primary_output = True
+
         karaoke_path = cfg.karaoke_model_path
+        karaoke_n_fft = cfg.karaoke_n_fft
+        karaoke_hop_length = cfg.karaoke_hop_length
+        karaoke_compensate = cfg.karaoke_compensate
+        karaoke_invert = cfg.karaoke_invert_primary_output
+        karaoke_sr = cfg.karaoke_model_sample_rate_hz
+
         dereverb_path = cfg.dereverb_model_path
+        dereverb_n_fft = cfg.dereverb_n_fft
+        dereverb_hop_length = cfg.dereverb_hop_length
+        dereverb_compensate = cfg.dereverb_compensate
+        dereverb_invert = cfg.dereverb_invert_primary_output
+        dereverb_sr = cfg.dereverb_model_sample_rate_hz
         effective_params = params
 
         if params.two_stage_dry_vocal:
@@ -3008,7 +3194,18 @@ class SubprocessStemSeparator:
                     ModelTask.KARAOKE_LEAD_BACKING
                 )
                 if resolved_kara is not None:
-                    karaoke_path, karaoke_sha = resolved_kara
+                    karaoke_path, karaoke_sha, kara_prof = resolved_kara
+                    if kara_prof is not None:
+                        if karaoke_n_fft is None:
+                            karaoke_n_fft = kara_prof.n_fft
+                        if karaoke_hop_length is None:
+                            karaoke_hop_length = kara_prof.hop_length
+                        if abs(karaoke_compensate - 1.0) < 1e-9:
+                            karaoke_compensate = kara_prof.compensate
+                        if not karaoke_invert:
+                            karaoke_invert = kara_prof.invert_primary_output
+                        if karaoke_sr is None:
+                            karaoke_sr = kara_prof.model_sample_rate_hz
             else:
                 validate_track_b_model_path(karaoke_path)
                 karaoke_sha = compute_streaming_sha256(Path(karaoke_path))
@@ -3016,7 +3213,18 @@ class SubprocessStemSeparator:
             if dereverb_path is None:
                 resolved_derev = self._resolve_installed_onnx_for_task(ModelTask.DEREVERB)
                 if resolved_derev is not None:
-                    dereverb_path, dereverb_sha = resolved_derev
+                    dereverb_path, dereverb_sha, derev_prof = resolved_derev
+                    if derev_prof is not None:
+                        if dereverb_n_fft is None:
+                            dereverb_n_fft = derev_prof.n_fft
+                        if dereverb_hop_length is None:
+                            dereverb_hop_length = derev_prof.hop_length
+                        if abs(dereverb_compensate - 1.0) < 1e-9:
+                            dereverb_compensate = derev_prof.compensate
+                        if not dereverb_invert:
+                            dereverb_invert = derev_prof.invert_primary_output
+                        if dereverb_sr is None:
+                            dereverb_sr = derev_prof.model_sample_rate_hz
             else:
                 validate_track_b_model_path(dereverb_path)
                 dereverb_sha = compute_streaming_sha256(Path(dereverb_path))
@@ -3039,28 +3247,38 @@ class SubprocessStemSeparator:
                     extra_options=sorted_extra,
                 )
 
-        if (
-            output_stem_order != cfg.output_stem_order
-            or karaoke_path != cfg.karaoke_model_path
-            or dereverb_path != cfg.dereverb_model_path
-        ):
-            cfg = SeparationEngineConfig(
-                segment_frames=cfg.segment_frames,
-                chunk_frames=cfg.chunk_frames,
-                crossfade_frames=cfg.crossfade_frames,
-                input_domain=cfg.input_domain,
-                n_fft=cfg.n_fft,
-                hop_length=cfg.hop_length,
-                preferred_providers=cfg.preferred_providers,
-                prefer_gpu=cfg.prefer_gpu,
-                allow_cpu_fallback=cfg.allow_cpu_fallback,
-                platform_name=cfg.platform_name,
-                available_providers=cfg.available_providers,
-                output_stem_order=output_stem_order,
-                compensate=cfg.compensate,
-                karaoke_model_path=karaoke_path,
-                dereverb_model_path=dereverb_path,
-            )
+        cfg = SeparationEngineConfig(
+            segment_frames=segment_frames,
+            chunk_frames=cfg.chunk_frames,
+            crossfade_frames=cfg.crossfade_frames,
+            input_domain=cfg.input_domain,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            preferred_providers=cfg.preferred_providers,
+            prefer_gpu=cfg.prefer_gpu,
+            allow_cpu_fallback=cfg.allow_cpu_fallback,
+            platform_name=cfg.platform_name,
+            available_providers=cfg.available_providers,
+            output_stem_order=output_stem_order,
+            compensate=compensate,
+            model_sample_rate_hz=model_sample_rate_hz,
+            stft_window=stft_window,
+            stft_normalized=stft_normalized,
+            stft_standardize=stft_standardize,
+            invert_primary_output=invert_primary_output,
+            karaoke_model_path=karaoke_path,
+            karaoke_n_fft=karaoke_n_fft,
+            karaoke_hop_length=karaoke_hop_length,
+            karaoke_compensate=karaoke_compensate,
+            karaoke_invert_primary_output=karaoke_invert,
+            karaoke_model_sample_rate_hz=karaoke_sr,
+            dereverb_model_path=dereverb_path,
+            dereverb_n_fft=dereverb_n_fft,
+            dereverb_hop_length=dereverb_hop_length,
+            dereverb_compensate=dereverb_compensate,
+            dereverb_invert_primary_output=dereverb_invert,
+            dereverb_model_sample_rate_hz=dereverb_sr,
+        )
 
         return effective_params, cfg
 

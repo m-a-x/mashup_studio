@@ -36,7 +36,7 @@ On headless servers without a display, prefix GUI checks with `QT_QPA_PLATFORM=o
 ## Studio Workflow & Shortcuts
 
 1. **Import & Analyze (`Ctrl+I`)** — Decodes audio (44.1/48 kHz), estimates BPM/downbeats (`beat_this` ONNX or DSP fallback), concert pitch (A440 cent detuning), Camelot key, and loudness (-16 LUFS reference), persisted in SQLite (`track_analysis.sqlite3`).
-2. **Separate Stems (`Ctrl+Shift+T`)** — Runs cancellable subprocess ONNX separation (DirectML/CUDA/CPU) with phase-exact instrumental subtraction, two-stage dry lead vocals, bleed gating, and stem-fed phrase alignment. Download/register SHA-256 verified checkpoints in **Tools → Model Manager** (no weights are bundled in the repo).
+2. **Separate Stems (`Ctrl+Shift+T`)** — Runs cancellable subprocess ONNX separation (DirectML/CUDA/CPU) with phase-exact instrumental subtraction, two-stage dry lead vocals, bleed gating, and stem-fed phrase alignment. Use one-click **Download Recommended Pack** in **Tools → Model Manager** (or directly inside **Separate Stems**) to install the 5-model Track-B starter pack (`SCNet 4-Stem`, `Kim Vocal 2`, `UVR Inst HQ 3`, `UVR Karaoke 2`, `CPJKU/beat_this small0`), or download flagship checkpoints such as `Kim Mel-Band RoFormer` individually (no weights are bundled in the repo).
 3. **Align, Warp & Mix** — Arrange stems with magnetic 4/8/16-bar phrase snapping, non-destructive edge trimming, beatgrid slipping, elastic warp anchors, interactive 24-key Camelot Wheel & Split-Transposition, 100 Hz vocal HPF, 3-band full-kill LR4 isolators (246 Hz / 2.5 kHz), dynamic Vocal Pocket Carve EQ, and Mono Club Check.
 4. **Master & Export (`Ctrl+E`)** — Applies two-pass ITU-R BS.1770-4 normalization (`-14` / `-11` / `-9` LUFS presets) with a `-1.0 dBTP` true-peak lookahead limiter and exports 24-bit WAV/FLAC, 320 kbps CBR MP3 (ID3v2.3/v2.4), 5-track `.stem.mp4`/`.stem.m4a` (Mixxx 2.6 / Traktor), and Rekordbox XML beatgrid + hot-cue sidecars.
 
@@ -74,7 +74,7 @@ QT_QPA_PLATFORM=offscreen pixi run test   # Full pytest suite (run sequentially 
 |---|---|
 | `src/mashup_studio/contracts.py` | Frozen immutable dataclasses, Protocols, `.mashup` JSON manifest schema, Camelot math |
 | `src/mashup_studio/_dsp_stretch.cpp`, `stretch.py` | C++17 nanobind + vendored MIT Signalsmith Stretch (constant-pitch warp, micro-tuning, formants) |
-| `src/mashup_studio/_rt_audio.cpp`, `mixer.py` | Lock-free C++ PortAudio mixer (FTZ/DAZ, 64B SPSC rings, atomic swaps, HPF/LR4/Pocket Carve) + `memmap` feeder |
+| `src/mashup_studio/_rt_audio.cpp`, `mixer.py` | Lock-free C++ PortAudio & Linux PulseAudio/PipeWire mixer (FTZ/DAZ, 64B SPSC rings, atomic swaps, HPF/LR4/Pocket Carve) + `memmap` feeder |
 | `src/mashup_studio/mir_rhythm.py`, `mir_harmony.py`, `storage.py` | Beat/downbeat tracking, A440 detuning, 36-bin HPCP key detection, Camelot solver, SQLite WAL store |
 | `src/mashup_studio/model_manager.py`, `sep_worker.py`, `stem_post.py`, `phrase_align.py` | Track-B SHA-256 Model Manager, subprocess ONNX separation pool, post-processing, phrase snapping |
 | `src/mashup_studio/mipmap.py`, `timeline_state.py`, `timeline_wgpu.py` | 10-level Bessel 3-band RGB `memmap` mipmaps, timeline state/undo engine, WGSL WebGPU renderer |
