@@ -1816,13 +1816,17 @@ def test_rekordbox_xml_variable_tempo_negative_clip_shift_no_duplicate_zero_iniz
     inizios = [float(node.attrib["Inizio"]) for node in tempo_nodes]
     bpms = [float(node.attrib["Bpm"]) for node in tempo_nodes]
 
-    # Must emit EXACTLY ONE Inizio=0.000 entry carrying the last tempo <= 0.0 (136.0 BPM),
-    # followed strictly by positive transitions (144.0 BPM at ~1.602 s).
-    assert inizios.count(0.0) == 1
+    # Pre-zero beats (<= -1e-9) are skipped rather than clamped to 0.000, so the first visible
+    # beat (beat_times[5] at 136.0 BPM, Battito=2) lands at its true shifted position (~0.279 s),
+    # followed strictly by the 144.0 BPM transition at beat_times[8] - 2.1 (~1.602 s, Battito=1).
     assert inizios == sorted(inizios)
     assert len(set(inizios)) == len(inizios)
+    assert all(not node.attrib["Inizio"].startswith("-") for node in tempo_nodes)
     assert bpms == [pytest.approx(136.0, abs=0.05), pytest.approx(144.0, abs=0.05)]
-    assert inizios[1] == pytest.approx(beat_times[8] - 2.1, abs=0.01)
+    assert inizios[0] == pytest.approx(beat_times[5] - 2.1, abs=0.002)
+    assert tempo_nodes[0].attrib["Battito"] == "2"
+    assert inizios[1] == pytest.approx(beat_times[8] - 2.1, abs=0.002)
+    assert tempo_nodes[1].attrib["Battito"] == "1"
 
     # Boundary case: a transition shifted to +0.0002 s rounds to 0.000 and must NOT duplicate 0.000
     near_zero_in = round((beat_times[4] - 0.0002) * sr)
@@ -1857,7 +1861,8 @@ def test_rekordbox_xml_variable_tempo_negative_clip_shift_no_duplicate_zero_iniz
     assert len(set(near_inizios)) == len(near_inizios)
     assert all(not node.attrib["Inizio"].startswith("-") for node in near_nodes)
 
-    # Boundary case: all beats shifted <= 0.0 keeps only the final tempo clamped to 0.000
+    # Boundary case: all beats shifted < 0.0 advances forward by whole beats at the final tempo
+    # (144.0 BPM) to emit the first beat >= 0.0 with its true Battito instead of clamping to 0.0.
     all_neg_in = round((beat_times[-2] + 0.1) * sr)
     clip_all_neg = StemClip(
         clip_id="clip-var-all-neg",
@@ -1886,7 +1891,10 @@ def test_rekordbox_xml_variable_tempo_negative_clip_shift_no_duplicate_zero_iniz
     )
     all_neg_nodes = ET.parse(xml_all_neg).getroot().findall(".//TRACK/TEMPO")
     assert len(all_neg_nodes) == 1
-    assert float(all_neg_nodes[0].attrib["Inizio"]) == 0.0
+    assert float(all_neg_nodes[0].attrib["Inizio"]) == pytest.approx(
+        (60.0 / 144.0) - 0.1, abs=0.002
+    )
+    assert all_neg_nodes[0].attrib["Battito"] == "1"
     assert not all_neg_nodes[0].attrib["Inizio"].startswith("-")
     assert float(all_neg_nodes[0].attrib["Bpm"]) == pytest.approx(144.0, abs=0.05)
 
@@ -1928,3 +1936,1221 @@ def test_rekordbox_xml_variable_tempo_negative_clip_shift_no_duplicate_zero_iniz
     ]
     assert ta_inizios.count(0.0) == 1
     assert len(set(ta_inizios)) == len(ta_inizios)
+
+
+def test_h11_trimmed_clip_emits_true_battito_and_inizio_not_clamped_to_beat_1(
+    tmp_path: Path,
+) -> None:
+    """H-11: Trimming mid-bar emits true (Inizio, Battito) instead of clamping to (0.000, 1)."""
+    sr = 48_000
+    total_frames = sr * 10
+    wav_path = tmp_path / "h11.wav"
+    soundfile.write(str(wav_path), np.zeros((sr * 8, 2), dtype=np.float32), sr)
+    # 120 BPM constant grid: 0.5 s/beat, Beat 1 at 0.0, Beat 2 at 0.5, Beat 3 at 1.0, Beat 4 at 1.5
+    beats = tuple(
+        BeatMarker(
+            time_seconds=0.5 * i,
+            sample_frame=round(0.5 * i * sr),
+            beat_in_bar=(i % 4) + 1,
+            bar_index=i // 4,
+            is_downbeat=(i % 4) == 0,
+            confidence=0.95,
+        )
+        for i in range(20)
+    )
+    grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=120.0,
+        beats=beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+    )
+    track = SourceTrackRef(
+        track_id="trk-h11",
+        audio_sha256="1" * 64,
+        original_filename="h11.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        channels=2,
+        beat_grid=grid,
+    )
+    meta = ExportMetadata(title="H11 Trim", artist="Tester", bpm=120.0)
+
+    # Trim starting at 0.25 s (halfway between Beat 1 and Beat 2) -> first visible beat at 0.250 s,
+    # which is Beat 2 (Battito="2")!
+    clip_mid = StemClip(
+        clip_id="clip-mid",
+        track_id="trk-h11",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=round(0.25 * sr),
+        source_out_frame=total_frames,
+        timeline_offset_frames=0,
+    )
+    manifest_mid = MashupProjectManifest(
+        project_id="proj-h11-mid",
+        title="H11 Mid",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(track,),
+        clips=(clip_mid,),
+    )
+    xml_mid = tmp_path / "h11_mid.xml"
+    export_rekordbox_xml(
+        xml_mid,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=8.0,
+        sample_rate_hz=sr,
+        manifest=manifest_mid,
+    )
+    tempo_mid = ET.parse(xml_mid).getroot().findall(".//TRACK/TEMPO")
+    assert len(tempo_mid) == 1
+    assert float(tempo_mid[0].attrib["Inizio"]) == pytest.approx(0.25, abs=1e-3)
+    assert tempo_mid[0].attrib["Battito"] == "2"
+
+    # Trim starting exactly on Beat 3 (1.0 s) -> Inizio="0.000", Battito="3"
+    clip_b3 = StemClip(
+        clip_id="clip-b3",
+        track_id="trk-h11",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=round(1.0 * sr),
+        source_out_frame=total_frames,
+        timeline_offset_frames=0,
+    )
+    manifest_b3 = MashupProjectManifest(
+        project_id="proj-h11-b3",
+        title="H11 Beat3",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(track,),
+        clips=(clip_b3,),
+    )
+    xml_b3 = tmp_path / "h11_b3.xml"
+    export_rekordbox_xml(
+        xml_b3,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=8.0,
+        sample_rate_hz=sr,
+        manifest=manifest_b3,
+    )
+    tempo_b3 = ET.parse(xml_b3).getroot().findall(".//TRACK/TEMPO")
+    assert len(tempo_b3) == 1
+    assert float(tempo_b3[0].attrib["Inizio"]) == pytest.approx(0.0, abs=1e-3)
+    assert tempo_b3[0].attrib["Battito"] == "3"
+
+
+def test_h12_variable_tempo_and_pickup_grid_syncs_cues_and_phrases(tmp_path: Path) -> None:
+    """H-12: Pickup Bar-1 origin, variable-tempo CueMarkers, and pickup/variable Phrases align."""
+    sr = 48_000
+    # 2 pickup beats (0.0, 0.5 -> Bar 0 beats 3,4); Bar 1 at 1.0 s (120 BPM, 0.5s/beat -> Bar 2 at
+    # 3.0 s); then accelerates to 150 BPM (0.4s/beat -> Bar 3 at 4.6 s, Bar 4 at 6.2 s).
+    beat_specs = [
+        (0.0, 3, 0, False),
+        (0.5, 4, 0, False),
+        (1.0, 1, 1, True),
+        (1.5, 2, 1, False),
+        (2.0, 3, 1, False),
+        (2.5, 4, 1, False),
+        (3.0, 1, 2, True),
+        (3.4, 2, 2, False),
+        (3.8, 3, 2, False),
+        (4.2, 4, 2, False),
+        (4.6, 1, 3, True),
+        (5.0, 2, 3, False),
+        (5.4, 3, 3, False),
+        (5.8, 4, 3, False),
+        (6.2, 1, 4, True),
+    ]
+    total_frames = round(8.0 * sr)
+    beats = tuple(
+        BeatMarker(
+            time_seconds=t,
+            sample_frame=round(t * sr),
+            beat_in_bar=bib,
+            bar_index=bar,
+            is_downbeat=is_db,
+            confidence=0.95,
+        )
+        for t, bib, bar, is_db in beat_specs
+    )
+    var_grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=120.0,
+        beats=beats,
+        beats_per_bar=4,
+        first_downbeat_frame=round(1.0 * sr),
+        is_variable_tempo=True,
+    )
+    phrases = (
+        # Partial pickup after 0.30 s silence before Bar 1 (rel_bars == -1)
+        PhraseSegment(
+            label=PhraseLabel.INTRO,
+            start_seconds=0.30,
+            end_seconds=1.00,
+            start_frame=round(0.30 * sr),
+            end_frame=round(1.00 * sr),
+            start_bar=0,
+            end_bar=1,
+            confidence=0.9,
+            snapped_to_downbeat=False,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.DROP,
+            start_seconds=4.60,
+            end_seconds=6.20,
+            start_frame=round(4.60 * sr),
+            end_frame=round(6.20 * sr),
+            start_bar=3,
+            end_bar=4,
+            confidence=0.95,
+            snapped_to_downbeat=True,
+        ),
+    )
+    cues = (
+        CueMarker(cue_id="c1", label="Bar1Cue", position_beats=0.0, kind=CueKind.HOT_CUE),
+        CueMarker(cue_id="c2", label="Bar3Cue", position_beats=8.0, kind=CueKind.HOT_CUE),
+    )
+    track = SourceTrackRef(
+        track_id="trk-h12",
+        audio_sha256="2" * 64,
+        original_filename="h12.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        channels=2,
+        beat_grid=var_grid,
+        phrases=phrases,
+    )
+    wav_path = tmp_path / "h12.wav"
+    soundfile.write(str(wav_path), np.zeros((total_frames, 2), dtype=np.float32), sr)
+    manifest = MashupProjectManifest(
+        project_id="proj-h12",
+        title="H12 VarGrid",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(track,),
+        cue_markers=cues,
+    )
+    xml_out = tmp_path / "h12.xml"
+    export_rekordbox_xml(
+        xml_out,
+        audio_path=wav_path,
+        metadata=ExportMetadata(title="H12", artist="DJ", bpm=120.0),
+        duration_seconds=8.0,
+        sample_rate_hz=sr,
+        manifest=manifest,
+    )
+    marks = {
+        node.attrib["Name"]: float(node.attrib["Start"])
+        for node in ET.parse(xml_out).getroot().findall(".//TRACK/POSITION_MARK")
+    }
+    # Bar 1 cue lands at 1.000 s (NOT pickup 0.000 s!)
+    assert marks["Bar1Cue"] == pytest.approx(1.0, abs=1e-3)
+    # Bar 3 cue lands at variable-tempo 4.600 s (NOT constant-BPM 5.000 s!)
+    assert marks["Bar3Cue"] == pytest.approx(4.6, abs=1e-3)
+    # Pickup intro phrase preserves 0.300 s (NOT clamped to 0.000 s by subtracting full bar!)
+    assert marks["Intro"] == pytest.approx(0.3, abs=1e-3)
+    # Bar 3 Drop phrase lands at variable-tempo 4.600 s (displayed as "Chorus Drop")
+    assert marks["Chorus Drop"] == pytest.approx(4.6, abs=1e-3)
+
+
+def test_m11_id3_unsync_dli_corrupt_frames_multiple_comm_and_riff_flac_hardening(
+    tmp_path: Path,
+) -> None:
+    """M-11: ID3 unsync/DLI/malformed frames, multi-COMM preservation, RIFF & FLAC hardening."""
+    from mashup_studio.exporters import _encode_synchsafe
+
+    # 1. ID3v2.3 tag-level unsynchronisation (flags=0x80) with 0xFF 0x00 inside UTF-16LE BOM
+    raw_v23 = build_id3v2_tag(
+        ExportMetadata(
+            title="Unsync Title",
+            artist="Artist",
+            comment="User Note",
+            id3_version=Id3Version.ID3V2_3,
+        ),
+    )
+    body_v23 = raw_v23[10:]
+    # Apply ID3v2.3 unsynchronisation (insert 0x00 after every 0xFF)
+    unsync_body = bytearray()
+    for byte in body_v23:
+        unsync_body.append(byte)
+        if byte == 0xFF:
+            unsync_body.append(0x00)
+    v23_unsync = b"ID3\x03\x00\x80" + _encode_synchsafe(len(unsync_body)) + bytes(unsync_body)
+    parsed_v23 = parse_id3v2_tag(v23_unsync)
+    assert parsed_v23.frames["TIT2"] == "Unsync Title"
+    assert parsed_v23.frames["COMM"] == "User Note"
+
+    # 2. ID3v2.4 frame-level Data Length Indicator (flags2=0x01) + multiple COMM frames
+    payload_tit2 = b"\x03DLI Track"
+    dli_body = _encode_synchsafe(len(payload_tit2)) + payload_tit2
+    frame_tit2 = b"TIT2" + _encode_synchsafe(len(dli_body)) + b"\x00\x01" + dli_body
+    comm_user = b"\x03eng\x00Main Comment"
+    comm_itunes = b"\x03engiTunNORM\x00 00000100"
+    frame_comm1 = b"COMM" + _encode_synchsafe(len(comm_user)) + b"\x00\x00" + comm_user
+    frame_comm2 = b"COMM" + _encode_synchsafe(len(comm_itunes)) + b"\x00\x00" + comm_itunes
+    v24_body = frame_tit2 + frame_comm1 + frame_comm2
+    v24_tag = b"ID3\x04\x00\x00" + _encode_synchsafe(len(v24_body)) + v24_body
+    parsed_v24 = parse_id3v2_tag(v24_tag)
+    assert parsed_v24.frames["TIT2"] == "DLI Track"
+    assert parsed_v24.frames["COMM"] == "Main Comment"
+    assert parsed_v24.frames["COMM:iTunNORM"] == " 00000100"
+
+    # 3. Corrupt ID3v2.4 extended header (ext_size=4 < 6) raises AudioProcessingError
+    bad_ext = b"ID3\x04\x00\x40" + _encode_synchsafe(6) + _encode_synchsafe(4) + b"\x00\x00"
+    with pytest.raises(AudioProcessingError, match="extended header"):
+        parse_id3v2_tag(bad_ext)
+
+    # 4. Truncated ID3 frame payload raises AudioProcessingError
+    trunc_frame = b"TIT2" + _encode_synchsafe(50) + b"\x00\x00" + b"\x03short"
+    trunc_tag = b"ID3\x04\x00\x00" + _encode_synchsafe(len(trunc_frame)) + trunc_frame
+    with pytest.raises(AudioProcessingError, match="Truncated ID3v2 frame"):
+        parse_id3v2_tag(trunc_tag)
+
+    # 5. Malformed UTF-8 in ID3v2.4 text frame raises AudioProcessingError (not UnicodeDecodeError)
+    bad_utf8_frame = b"TIT2" + _encode_synchsafe(3) + b"\x00\x00" + b"\x03\xff\xfe"
+    bad_utf8_tag = b"ID3\x04\x00\x00" + _encode_synchsafe(len(bad_utf8_frame)) + bad_utf8_frame
+    with pytest.raises(AudioProcessingError, match=r"(?i)utf-8"):
+        parse_id3v2_tag(bad_utf8_tag)
+
+    # 6. RIFF WAV chunk whose size exceeds RIFF declared_end raises AudioProcessingError
+    bad_wav = tmp_path / "bad_riff.wav"
+    # Declared RIFF size = 20 (ends at byte 28), inner junk chunk claims 100 bytes
+    bad_wav.write_bytes(
+        b"RIFF" + struct.pack("<I", 20) + b"WAVE" + b"JUNK" + struct.pack("<I", 100) + b"\x00" * 8
+    )
+    with pytest.raises(AudioProcessingError, match="exceeds"):
+        read_wav_metadata(bad_wav)
+
+    # 7. FLAC Vorbis comment with malformed UTF-8 raises AudioProcessingError
+    bad_flac = tmp_path / "bad_vorbis.flac"
+    vendor = b"test"
+    bad_comment = b"TITLE=\xff\xfe"
+    vc_payload = (
+        struct.pack("<I", len(vendor))
+        + vendor
+        + struct.pack("<I", 1)
+        + struct.pack("<I", len(bad_comment))
+        + bad_comment
+    )
+    # Minimal STREAMINFO (34 bytes) + last VORBIS_COMMENT block (type 4 | 0x80)
+    streaminfo_hdr = bytes([0, 0, 0, 34]) + (b"\x00" * 34)
+    vc_hdr = bytes([0x84]) + len(vc_payload).to_bytes(3, "big") + vc_payload
+    bad_flac.write_bytes(b"fLaC" + streaminfo_hdr + vc_hdr)
+    with pytest.raises(AudioProcessingError, match=r"(?i)utf-8"):
+        read_flac_vorbis_comments(bad_flac)
+
+
+def test_m12_multitrack_phrase_shift_loop_validation_and_duration_clamping(tmp_path: Path) -> None:
+    """M-12: Multi-track phrase shift, missing loop_length_beats rejection, & duration clamping."""
+    sr = 48_000
+    total_frames = sr * 10
+    wav_path = tmp_path / "m12.wav"
+    soundfile.write(str(wav_path), np.zeros((sr * 8, 2), dtype=np.float32), sr)
+
+    beats = tuple(
+        BeatMarker(
+            time_seconds=0.5 * i,
+            sample_frame=round(0.5 * i * sr),
+            beat_in_bar=(i % 4) + 1,
+            bar_index=i // 4,
+            is_downbeat=(i % 4) == 0,
+            confidence=0.95,
+        )
+        for i in range(20)
+    )
+    grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=120.0,
+        beats=beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+    )
+    # Track 1 has the beat grid (no phrases), placed at timeline_offset +0.5 s
+    trk1 = SourceTrackRef(
+        track_id="trk-grid",
+        audio_sha256="3" * 64,
+        original_filename="grid.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        channels=2,
+        beat_grid=grid,
+    )
+    # Track 2 has phrases (starting at Bar 1 = 2.0 s), placed at timeline_offset +2.0 s
+    trk2 = SourceTrackRef(
+        track_id="trk-phrases",
+        audio_sha256="4" * 64,
+        original_filename="phrases.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        channels=2,
+        beat_grid=grid,
+        phrases=(
+            PhraseSegment(
+                label=PhraseLabel.CHORUS,
+                start_seconds=2.0,
+                end_seconds=4.0,
+                start_frame=2 * sr,
+                end_frame=4 * sr,
+                start_bar=1,
+                end_bar=2,
+                confidence=0.95,
+                snapped_to_downbeat=True,
+            ),
+        ),
+    )
+    clip1 = StemClip(
+        clip_id="c-grid",
+        track_id="trk-grid",
+        stem_kind=StemKind.INSTRUMENTAL,
+        source_in_frame=0,
+        source_out_frame=total_frames,
+        timeline_offset_frames=round(0.5 * sr),
+    )
+    clip2 = StemClip(
+        clip_id="c-phrases",
+        track_id="trk-phrases",
+        stem_kind=StemKind.VOCALS,
+        source_in_frame=0,
+        source_out_frame=total_frames,
+        timeline_offset_frames=round(2.0 * sr),
+    )
+    # Include a loop cue beyond duration_seconds to verify clamping & End > Start
+    late_loop = CueMarker(
+        cue_id="loop-late",
+        label="LateLoop",
+        position_beats=20.0,  # 10.5 s > duration_seconds=8.0 s -> clamped inside [0, 8.0]
+        kind=CueKind.LOOP,
+        loop_length_beats=4.0,
+    )
+    manifest = MashupProjectManifest(
+        project_id="proj-m12",
+        title="M12 MultiTrack",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(trk1, trk2),
+        clips=(clip1, clip2),
+        cue_markers=(late_loop,),
+    )
+    xml_out = tmp_path / "m12.xml"
+    export_rekordbox_xml(
+        xml_out,
+        audio_path=wav_path,
+        metadata=ExportMetadata(title="M12", artist="DJ", bpm=120.0),
+        duration_seconds=8.0,
+        sample_rate_hz=sr,
+        manifest=manifest,
+    )
+    nodes = ET.parse(xml_out).getroot().findall(".//TRACK/POSITION_MARK")
+    by_name = {n.attrib["Name"]: n for n in nodes}
+    # Chorus phrase from Track 2 uses Track 2's +2.0 s shift (2.0 + 2.0 == 4.0 s, NOT 2.5 s!)
+    assert float(by_name["Chorus Drop"].attrib["Start"]) == pytest.approx(4.0, abs=1e-3)
+    # LateLoop is clamped to <= duration_seconds (8.0) and strictly satisfies End > Start
+    loop_node = by_name["LateLoop"]
+    loop_start = float(loop_node.attrib["Start"])
+    loop_end = float(loop_node.attrib["End"])
+    assert 0.0 <= loop_start < loop_end <= 8.0
+
+    # CueKind.LOOP without loop_length_beats raises ContractValidationError
+    bad_loop_manifest = MashupProjectManifest(
+        project_id="proj-m12-bad-loop",
+        title="M12 Bad Loop",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(trk1,),
+        cue_markers=(
+            CueMarker(
+                cue_id="bad-loop",
+                label="NoLenLoop",
+                position_beats=4.0,
+                kind=CueKind.LOOP,
+                loop_length_beats=None,
+            ),
+        ),
+    )
+    with pytest.raises(ContractValidationError, match="loop_length_beats"):
+        export_rekordbox_xml(
+            tmp_path / "m12_bad.xml",
+            audio_path=wav_path,
+            metadata=ExportMetadata(title="M12 Bad", artist="DJ", bpm=120.0),
+            duration_seconds=8.0,
+            sample_rate_hz=sr,
+            manifest=bad_loop_manifest,
+        )
+
+
+def test_pass2_trimmed_clip_aligns_cues_and_phrases_to_shifted_tempo_grid(
+    tmp_path: Path,
+) -> None:
+    """Pass-2 #1: 0.25s and 8.0s trimmed clips align CueMarkers & PhraseSegments to TEMPO grid."""
+    sr = 48_000
+    total_frames = sr * 30
+    wav_path = tmp_path / "trim_sync.wav"
+    soundfile.write(str(wav_path), np.zeros((sr * 24, 2), dtype=np.float32), sr)
+
+    # 120 BPM constant grid: 0.5 s/beat, 2.0 s/bar (60 beats = 30.0 s)
+    beats = tuple(
+        BeatMarker(
+            time_seconds=0.5 * i,
+            sample_frame=round(0.5 * i * sr),
+            beat_in_bar=(i % 4) + 1,
+            bar_index=i // 4,
+            is_downbeat=(i % 4) == 0,
+            confidence=0.95,
+        )
+        for i in range(60)
+    )
+    grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=120.0,
+        beats=beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+    )
+    phrases = (
+        PhraseSegment(
+            label=PhraseLabel.INTRO,
+            start_seconds=0.0,
+            end_seconds=8.0,
+            start_frame=0,
+            end_frame=round(8.0 * sr),
+            start_bar=0,
+            end_bar=4,
+            confidence=0.95,
+            snapped_to_downbeat=True,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.DROP,
+            start_seconds=8.0,
+            end_seconds=16.0,
+            start_frame=round(8.0 * sr),
+            end_frame=round(16.0 * sr),
+            start_bar=4,
+            end_bar=8,
+            confidence=0.95,
+            snapped_to_downbeat=True,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.BREAKDOWN,
+            start_seconds=16.0,
+            end_seconds=24.0,
+            start_frame=round(16.0 * sr),
+            end_frame=round(24.0 * sr),
+            start_bar=8,
+            end_bar=12,
+            confidence=0.95,
+            snapped_to_downbeat=True,
+        ),
+    )
+    track = SourceTrackRef(
+        track_id="trk-trim-sync",
+        audio_sha256="5" * 64,
+        original_filename="trim_sync.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        channels=2,
+        beat_grid=grid,
+        phrases=phrases,
+    )
+    meta = ExportMetadata(title="Trim Sync", artist="DJ", bpm=120.0)
+
+    # --- Case A: 0.25 s trim (mid-beat 1 -> TEMPO Inizio=0.250, Battito=2) ---
+    cues_a = (
+        CueMarker(cue_id="c-bar1", label="Bar1Pre", position_beats=0.0, kind=CueKind.HOT_CUE),
+        CueMarker(cue_id="c-bar2", label="Bar2Cue", position_beats=4.0, kind=CueKind.HOT_CUE),
+        CueMarker(cue_id="c-bar3", label="Bar3Cue", position_beats=8.0, kind=CueKind.HOT_CUE),
+    )
+    manifest_025 = MashupProjectManifest(
+        project_id="proj-trim-025",
+        title="Trim 0.25s",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(track,),
+        clips=(
+            StemClip(
+                clip_id="clip-025",
+                track_id="trk-trim-sync",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(0.25 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+        cue_markers=cues_a,
+    )
+    xml_025 = tmp_path / "trim_025.xml"
+    export_rekordbox_xml(
+        xml_025,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=24.0,
+        sample_rate_hz=sr,
+        manifest=manifest_025,
+    )
+    root_025 = ET.parse(xml_025).getroot()
+    tempos_025 = root_025.findall(".//TRACK/TEMPO")
+    assert len(tempos_025) == 1
+    inizio_025 = float(tempos_025[0].attrib["Inizio"])
+    assert inizio_025 == pytest.approx(0.25, abs=1e-3)
+    assert tempos_025[0].attrib["Battito"] == "2"
+
+    marks_025 = {
+        n.attrib["Name"]: float(n.attrib["Start"])
+        for n in root_025.findall(".//TRACK/POSITION_MARK")
+    }
+    # Pre-trim Bar1 cue & active Intro phrase clamp to 0.000
+    assert marks_025["Bar1Pre"] == pytest.approx(0.0, abs=1e-3)
+    assert marks_025["Intro"] == pytest.approx(0.0, abs=1e-3)
+    # Post-trim cues & phrases align to exact shifted grid (0.25 + k*0.5), NOT unshifted!
+    assert marks_025["Bar2Cue"] == pytest.approx(1.75, abs=1e-3)
+    assert marks_025["Bar3Cue"] == pytest.approx(3.75, abs=1e-3)
+    assert marks_025["Chorus Drop"] == pytest.approx(7.75, abs=1e-3)
+    assert marks_025["Breakdown"] == pytest.approx(15.75, abs=1e-3)
+    for name in ("Bar2Cue", "Bar3Cue", "Chorus Drop", "Breakdown"):
+        beats_from_grid = (marks_025[name] - inizio_025) / 0.5
+        assert beats_from_grid == pytest.approx(round(beats_from_grid), abs=1e-3)
+
+    # --- Case B: 8.0 s intro trim (4 full bars trimmed -> TEMPO Inizio=0.000, Battito=1) ---
+    cues_b = (
+        CueMarker(cue_id="c-bar5", label="Bar5DropCue", position_beats=16.0, kind=CueKind.HOT_CUE),
+        CueMarker(cue_id="c-bar6", label="Bar6Cue", position_beats=20.0, kind=CueKind.HOT_CUE),
+    )
+    manifest_8s = MashupProjectManifest(
+        project_id="proj-trim-8s",
+        title="Trim 8.0s",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(track,),
+        clips=(
+            StemClip(
+                clip_id="clip-8s",
+                track_id="trk-trim-sync",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(8.0 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+        cue_markers=cues_b,
+    )
+    xml_8s = tmp_path / "trim_8s.xml"
+    export_rekordbox_xml(
+        xml_8s,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=22.0,
+        sample_rate_hz=sr,
+        manifest=manifest_8s,
+    )
+    root_8s = ET.parse(xml_8s).getroot()
+    tempos_8s = root_8s.findall(".//TRACK/TEMPO")
+    assert len(tempos_8s) == 1
+    assert float(tempos_8s[0].attrib["Inizio"]) == pytest.approx(0.0, abs=1e-3)
+    assert tempos_8s[0].attrib["Battito"] == "1"
+
+    marks_8s = {
+        n.attrib["Name"]: float(n.attrib["Start"])
+        for n in root_8s.findall(".//TRACK/POSITION_MARK")
+    }
+    # Fully pre-trim Intro (0.0..8.0 s -> shifted end == 0.0) must be skipped cleanly!
+    assert "Intro" not in marks_8s
+    assert marks_8s["Bar5DropCue"] == pytest.approx(0.0, abs=1e-3)
+    assert marks_8s["Bar6Cue"] == pytest.approx(2.0, abs=1e-3)
+    assert marks_8s["Chorus Drop"] == pytest.approx(0.0, abs=1e-3)
+    assert marks_8s["Breakdown"] == pytest.approx(8.0, abs=1e-3)
+
+
+def test_pass2_tempo_automation_on_trimmed_clip_aligns_tempo_cues_and_phrases(
+    tmp_path: Path,
+) -> None:
+    """Pass-2 #2: Trimmed tempo_automation avoids beats_to_advance shift and syncs marks."""
+    sr = 48_000
+    total_frames = sr * 20
+    wav_path = tmp_path / "ta_trim.wav"
+    soundfile.write(str(wav_path), np.zeros((sr * 15, 2), dtype=np.float32), sr)
+
+    beats = tuple(
+        BeatMarker(
+            time_seconds=0.5 * i,
+            sample_frame=round(0.5 * i * sr),
+            beat_in_bar=(i % 4) + 1,
+            bar_index=i // 4,
+            is_downbeat=(i % 4) == 0,
+            confidence=0.95,
+        )
+        for i in range(40)
+    )
+    grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=120.0,
+        beats=beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+    )
+    phrases = (
+        PhraseSegment(
+            label=PhraseLabel.DROP,
+            start_seconds=2.0,
+            end_seconds=4.0,
+            start_frame=round(2.0 * sr),
+            end_frame=round(4.0 * sr),
+            start_bar=1,
+            end_bar=2,
+            confidence=0.95,
+            snapped_to_downbeat=True,
+        ),
+        PhraseSegment(
+            label=PhraseLabel.BREAKDOWN,
+            start_seconds=4.0,
+            end_seconds=6.0,
+            start_frame=round(4.0 * sr),
+            end_frame=round(6.0 * sr),
+            start_bar=2,
+            end_bar=3,
+            confidence=0.95,
+            snapped_to_downbeat=True,
+        ),
+    )
+    track = SourceTrackRef(
+        track_id="trk-ta-trim",
+        audio_sha256="6" * 64,
+        original_filename="ta_trim.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        channels=2,
+        beat_grid=grid,
+        phrases=phrases,
+    )
+    meta = ExportMetadata(title="TA Trim", artist="DJ", bpm=120.0)
+
+    # Case 1: 0.25 s trim with automation changes at beat 4 (140 BPM) and beat 8 (150 BPM).
+    # Beat 1 -> 0.250 s (120 BPM, Battito=2)
+    # Beat 4 -> -0.25 + 4*0.5 = 1.750 s (140 BPM, Battito=1)
+    # Beat 8 -> 1.75 + 4*(60/140) = 3.464 s (150 BPM, Battito=1)
+    manifest1 = MashupProjectManifest(
+        project_id="proj-ta-trim-1",
+        title="TA Trim 1",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tempo_automation=(
+            TempoAutomationPoint(position_beats=4.0, bpm=140.0),
+            TempoAutomationPoint(position_beats=8.0, bpm=150.0),
+        ),
+        tracks=(track,),
+        clips=(
+            StemClip(
+                clip_id="clip-ta-1",
+                track_id="trk-ta-trim",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(0.25 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+        cue_markers=(
+            CueMarker(cue_id="c4", label="Beat4Cue", position_beats=4.0, kind=CueKind.HOT_CUE),
+            CueMarker(cue_id="c8", label="Beat8Cue", position_beats=8.0, kind=CueKind.HOT_CUE),
+            CueMarker(cue_id="c12", label="Beat12Cue", position_beats=12.0, kind=CueKind.HOT_CUE),
+        ),
+    )
+    xml1 = tmp_path / "ta_trim_1.xml"
+    export_rekordbox_xml(
+        xml1,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=12.0,
+        sample_rate_hz=sr,
+        manifest=manifest1,
+    )
+    root1 = ET.parse(xml1).getroot()
+    tempos1 = [
+        (float(n.attrib["Inizio"]), float(n.attrib["Bpm"]), int(n.attrib["Battito"]))
+        for n in root1.findall(".//TRACK/TEMPO")
+    ]
+    expected_beat8_sec = round(1.75 + 4.0 * (60.0 / 140.0), 3)
+    expected_beat12_sec = round(1.75 + 4.0 * (60.0 / 140.0) + 4.0 * (60.0 / 150.0), 3)
+    assert len(tempos1) == 3
+    for (got_sec, got_bpm, got_bat), (exp_sec, exp_bpm, exp_bat) in zip(
+        tempos1,
+        [(0.25, 120.0, 2), (1.75, 140.0, 1), (expected_beat8_sec, 150.0, 1)],
+        strict=True,
+    ):
+        assert got_sec == pytest.approx(exp_sec, abs=1e-3)
+        assert got_bpm == pytest.approx(exp_bpm, abs=1e-2)
+        assert got_bat == exp_bat
+    marks1 = {
+        n.attrib["Name"]: float(n.attrib["Start"]) for n in root1.findall(".//TRACK/POSITION_MARK")
+    }
+    assert marks1["Beat4Cue"] == pytest.approx(1.75, abs=1e-3)
+    assert marks1["Chorus Drop"] == pytest.approx(1.75, abs=1e-3)
+    assert marks1["Beat8Cue"] == pytest.approx(expected_beat8_sec, abs=1e-3)
+    assert marks1["Breakdown"] == pytest.approx(expected_beat8_sec, abs=1e-3)
+    assert marks1["Beat12Cue"] == pytest.approx(expected_beat12_sec, abs=1e-3)
+
+    # Case 2: Automation point strictly BEFORE 0.0 (raw_origin=-2.25s; beat 4 at -0.25s @ 150 BPM).
+    # First beat >= 0 is beat 5 at -0.25 + 0.40 = 0.150 s (150 BPM, Battito=2),
+    # followed by beat 8 at -0.25 + 4*0.40 = 1.350 s (140 BPM, Battito=1).
+    manifest2 = MashupProjectManifest(
+        project_id="proj-ta-trim-2",
+        title="TA Trim PreZero",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tempo_automation=(
+            TempoAutomationPoint(position_beats=4.0, bpm=150.0),
+            TempoAutomationPoint(position_beats=8.0, bpm=140.0),
+        ),
+        tracks=(track,),
+        clips=(
+            StemClip(
+                clip_id="clip-ta-2",
+                track_id="trk-ta-trim",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(2.25 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+        cue_markers=(
+            CueMarker(cue_id="c5", label="Beat5Cue", position_beats=5.0, kind=CueKind.HOT_CUE),
+            CueMarker(cue_id="c8b", label="Beat8CueB", position_beats=8.0, kind=CueKind.HOT_CUE),
+        ),
+    )
+    xml2 = tmp_path / "ta_trim_2.xml"
+    export_rekordbox_xml(
+        xml2,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=12.0,
+        sample_rate_hz=sr,
+        manifest=manifest2,
+    )
+    root2 = ET.parse(xml2).getroot()
+    tempos2 = [
+        (float(n.attrib["Inizio"]), float(n.attrib["Bpm"]), int(n.attrib["Battito"]))
+        for n in root2.findall(".//TRACK/TEMPO")
+    ]
+    assert len(tempos2) == 2
+    for (got_sec, got_bpm, got_bat), (exp_sec, exp_bpm, exp_bat) in zip(
+        tempos2,
+        [(0.15, 150.0, 2), (1.35, 140.0, 1)],
+        strict=True,
+    ):
+        assert got_sec == pytest.approx(exp_sec, abs=1e-3)
+        assert got_bpm == pytest.approx(exp_bpm, abs=1e-2)
+        assert got_bat == exp_bat
+    marks2 = {
+        n.attrib["Name"]: float(n.attrib["Start"]) for n in root2.findall(".//TRACK/POSITION_MARK")
+    }
+    assert marks2["Beat5Cue"] == pytest.approx(0.15, abs=1e-3)
+    assert marks2["Beat8CueB"] == pytest.approx(1.35, abs=1e-3)
+
+    # Case 3: Automation point landing in 0.0 <= sec < origin_sec (0.125 s < 0.250 s) stays ordered.
+    manifest3 = MashupProjectManifest(
+        project_id="proj-ta-trim-3",
+        title="TA Trim EarlyPos",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tempo_automation=(
+            TempoAutomationPoint(position_beats=0.75, bpm=150.0),
+            TempoAutomationPoint(position_beats=4.0, bpm=140.0),
+        ),
+        tracks=(track,),
+        clips=(
+            StemClip(
+                clip_id="clip-ta-3",
+                track_id="trk-ta-trim",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(0.25 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+    )
+    xml3 = tmp_path / "ta_trim_3.xml"
+    export_rekordbox_xml(
+        xml3,
+        audio_path=wav_path,
+        metadata=meta,
+        duration_seconds=12.0,
+        sample_rate_hz=sr,
+        manifest=manifest3,
+    )
+    tempos3 = [
+        (float(n.attrib["Inizio"]), float(n.attrib["Bpm"]))
+        for n in ET.parse(xml3).getroot().findall(".//TRACK/TEMPO")
+    ]
+    assert [t[0] for t in tempos3] == sorted(t[0] for t in tempos3)
+    assert all(t[0] >= 0.0 for t in tempos3)
+    assert len(tempos3) == 2
+    for (got_sec, got_bpm), (exp_sec, exp_bpm) in zip(
+        tempos3,
+        [(0.125, 150.0), (1.425, 140.0)],
+        strict=True,
+    ):
+        assert got_sec == pytest.approx(exp_sec, abs=1e-3)
+        assert got_bpm == pytest.approx(exp_bpm, abs=1e-2)
+
+
+def test_pass3_variable_tempo_mid_beat_trim_cross_track_phrases_and_subbar_phrases(
+    tmp_path: Path,
+) -> None:
+    """Pass-3 #5, #6, #7: Variable-tempo mid-beat trim, cross-track phrases, sub-bar phrases."""
+    sr = 48_000
+    wav_path = tmp_path / "pass3_rb.wav"
+    soundfile.write(str(wav_path), np.zeros((sr * 20, 2), dtype=np.float32), sr)
+
+    # --- Finding 5: Mid-beat variable-tempo trim (visible beats AND deep pre-zero fallback) ---
+    beat_times = [0.0]
+    for bpm_seg, count in ((120.0, 4), (150.0, 4)):
+        dt = 60.0 / bpm_seg
+        for _ in range(count):
+            beat_times.append(beat_times[-1] + dt)
+    # beat_times: [0.0, 0.5, 1.0, 1.5, 2.0, 2.4, 2.8, 3.2, 3.6]
+    var_beats = tuple(
+        BeatMarker(
+            sample_frame=round(t_sec * sr),
+            time_seconds=t_sec,
+            bar_index=i // 4,
+            beat_in_bar=(i % 4) + 1,
+            is_downbeat=(i % 4 == 0),
+        )
+        for i, t_sec in enumerate(beat_times)
+    )
+    total_frames = sr * 12
+    var_grid = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=120.0,
+        beats=var_beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+        is_variable_tempo=True,
+    )
+    var_track = SourceTrackRef(
+        track_id="trk-var-mid",
+        audio_sha256="7" * 64,
+        original_filename="var_mid.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        beat_grid=var_grid,
+    )
+    meta_var = ExportMetadata(title="Var Mid Trim", artist="DJ", bpm=120.0)
+
+    # Case 5a: Mid-beat trim at source_in=0.75 s (halfway between beat 1 @ 0.5s & beat 2 @ 1.0s)
+    # First visible beat is beat 2 at 0.250 s (120 BPM, Battito=3), then beat 4 at 1.250 s
+    # (150 BPM, Battito=1). Cue at beat 2 must align exactly to 0.250 s!
+    manifest_5a = MashupProjectManifest(
+        project_id="proj-p3-5a",
+        title="Var Mid 5a",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(var_track,),
+        clips=(
+            StemClip(
+                clip_id="clip-5a",
+                track_id="trk-var-mid",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(0.75 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+        cue_markers=(
+            CueMarker(cue_id="c2", label="Beat2Cue", position_beats=2.0, kind=CueKind.HOT_CUE),
+            CueMarker(cue_id="c4", label="Beat4Cue", position_beats=4.0, kind=CueKind.HOT_CUE),
+        ),
+    )
+    xml_5a = tmp_path / "p3_5a.xml"
+    export_rekordbox_xml(
+        xml_5a,
+        audio_path=wav_path,
+        metadata=meta_var,
+        duration_seconds=10.0,
+        sample_rate_hz=sr,
+        manifest=manifest_5a,
+    )
+    root_5a = ET.parse(xml_5a).getroot()
+    tempos_5a = [
+        (float(n.attrib["Inizio"]), float(n.attrib["Bpm"]), int(n.attrib["Battito"]))
+        for n in root_5a.findall(".//TRACK/TEMPO")
+    ]
+    assert len(tempos_5a) == 2
+    for (got_sec, got_bpm, got_bat), (exp_sec, exp_bpm, exp_bat) in zip(
+        tempos_5a,
+        [(0.25, 120.0, 3), (1.25, 150.0, 1)],
+        strict=True,
+    ):
+        assert got_sec == pytest.approx(exp_sec, abs=1e-3)
+        assert got_bpm == pytest.approx(exp_bpm, abs=1e-2)
+        assert got_bat == exp_bat
+    marks_5a = {
+        n.attrib["Name"]: float(n.attrib["Start"])
+        for n in root_5a.findall(".//TRACK/POSITION_MARK")
+    }
+    assert marks_5a["Beat2Cue"] == pytest.approx(0.25, abs=1e-3)
+    assert marks_5a["Beat4Cue"] == pytest.approx(1.25, abs=1e-3)
+
+    # Case 5b: Deep trim past ALL beats (source_in=3.85 s; last b0 is beat 7 at 3.2 s, Battito=4,
+    # 150 BPM -> dt=0.4s -> pre_sec=-0.65s -> advances 2 whole beats to +0.150 s, Battito=2).
+    manifest_5b = MashupProjectManifest(
+        project_id="proj-p3-5b",
+        title="Var Mid 5b",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(var_track,),
+        clips=(
+            StemClip(
+                clip_id="clip-5b",
+                track_id="trk-var-mid",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(3.85 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+    )
+    xml_5b = tmp_path / "p3_5b.xml"
+    export_rekordbox_xml(
+        xml_5b,
+        audio_path=wav_path,
+        metadata=meta_var,
+        duration_seconds=10.0,
+        sample_rate_hz=sr,
+        manifest=manifest_5b,
+    )
+    tempos_5b = [
+        (float(n.attrib["Inizio"]), float(n.attrib["Bpm"]), int(n.attrib["Battito"]))
+        for n in ET.parse(xml_5b).getroot().findall(".//TRACK/TEMPO")
+    ]
+    assert len(tempos_5b) == 1
+    assert tempos_5b[0][0] == pytest.approx(0.15, abs=1e-3)
+    assert tempos_5b[0][1] == pytest.approx(150.0, abs=1e-2)
+    assert tempos_5b[0][2] == 2
+
+    # --- Finding 6: Cross-track phrases (Track A has beat_grid, Track B has beat_grid=None) ---
+    # Track A has a 3/4 variable-tempo BeatGrid with first_downbeat=2.0 s, slip=+0.5 s, no phrases.
+    # Track B has beat_grid=None, phrases at bars 0..4 and 4..8, placed at timeline_offset=4.0 s.
+    # Track B's phrases must use 4/4 from Track B's own phrase_shift_sec (4.0 s), NEVER inheriting
+    # Track A's 3/4 meter, slip, variable grid, or bar1_origin_sec!
+    grid_a_beats = tuple(
+        BeatMarker(
+            sample_frame=round((2.0 + 0.5 * i) * sr),
+            time_seconds=2.0 + 0.5 * i,
+            bar_index=i // 3,
+            beat_in_bar=(i % 3) + 1,
+            is_downbeat=(i % 3 == 0),
+        )
+        for i in range(18)
+    )
+    grid_a = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=sr * 20,
+        nominal_bpm=120.0,
+        beats=grid_a_beats,
+        beats_per_bar=3,
+        first_downbeat_frame=round(2.0 * sr),
+        slip_offset_frames=round(0.5 * sr),
+        is_variable_tempo=True,
+    )
+    track_a = SourceTrackRef(
+        track_id="trk-a-grid",
+        audio_sha256="8" * 64,
+        original_filename="track_a.wav",
+        duration_frames=sr * 20,
+        sample_rate_hz=sr,
+        beat_grid=grid_a,
+        phrases=(),
+    )
+    track_b = SourceTrackRef(
+        track_id="trk-b-phrases",
+        audio_sha256="9" * 64,
+        original_filename="track_b.wav",
+        duration_frames=sr * 20,
+        sample_rate_hz=sr,
+        beat_grid=None,
+        phrases=(
+            PhraseSegment(
+                label=PhraseLabel.INTRO,
+                start_seconds=0.0,
+                end_seconds=8.0,
+                start_frame=0,
+                end_frame=sr * 8,
+                start_bar=0,
+                end_bar=4,
+                confidence=0.95,
+                snapped_to_downbeat=True,
+            ),
+            PhraseSegment(
+                label=PhraseLabel.DROP,
+                start_seconds=8.0,
+                end_seconds=16.0,
+                start_frame=sr * 8,
+                end_frame=sr * 16,
+                start_bar=4,
+                end_bar=8,
+                confidence=0.95,
+                snapped_to_downbeat=True,
+            ),
+        ),
+    )
+    manifest_6 = MashupProjectManifest(
+        project_id="proj-p3-6",
+        title="Cross Track Phrases",
+        sample_rate_hz=sr,
+        master_bpm=120.0,
+        tracks=(track_a, track_b),
+        clips=(
+            StemClip(
+                clip_id="clip-a",
+                track_id="trk-a-grid",
+                stem_kind=StemKind.DRUMS,
+                source_in_frame=0,
+                source_out_frame=sr * 15,
+                timeline_offset_frames=sr * 1,
+            ),
+            StemClip(
+                clip_id="clip-b",
+                track_id="trk-b-phrases",
+                stem_kind=StemKind.VOCALS,
+                source_in_frame=0,
+                source_out_frame=sr * 16,
+                timeline_offset_frames=sr * 4,
+            ),
+        ),
+    )
+    xml_6 = tmp_path / "p3_6.xml"
+    export_rekordbox_xml(
+        xml_6,
+        audio_path=wav_path,
+        metadata=ExportMetadata(title="Cross Track", artist="DJ", bpm=120.0),
+        duration_seconds=20.0,
+        sample_rate_hz=sr,
+        manifest=manifest_6,
+    )
+    marks_6 = {
+        n.attrib["Name"]: float(n.attrib["Start"])
+        for n in ET.parse(xml_6).getroot().findall(".//TRACK/POSITION_MARK")
+    }
+    assert marks_6["Intro"] == pytest.approx(4.0, abs=1e-3)
+    assert marks_6["Chorus Drop"] == pytest.approx(12.0, abs=1e-3)
+
+    # --- Finding 7: Sub-bar PhraseSegment (end_bar == start_bar) on variable-tempo grid ---
+    subbar_phrase = PhraseSegment(
+        label=PhraseLabel.INTRO,
+        start_seconds=0.0,
+        end_seconds=1.0,
+        start_frame=0,
+        end_frame=sr,
+        start_bar=0,
+        end_bar=0,
+        confidence=0.9,
+        snapped_to_downbeat=True,
+    )
+
+    # Case 7a: nominal_bpm=140 > average_bpm=100 (1.4x ratio) with source_in=1.2 s:
+    # Unstretched phrase end is 1.0 - 1.2 = -0.2 s <= 0 -> MUST be skipped!
+    grid_7a = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=140.0,
+        beats=var_beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+        is_variable_tempo=True,
+    )
+    track_7a = SourceTrackRef(
+        track_id="trk-7a",
+        audio_sha256="a" * 64,
+        original_filename="subbar_7a.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        beat_grid=grid_7a,
+        phrases=(subbar_phrase,),
+    )
+    manifest_7a = MashupProjectManifest(
+        project_id="proj-p3-7a",
+        title="Subbar Skip",
+        sample_rate_hz=sr,
+        master_bpm=100.0,
+        tracks=(track_7a,),
+        clips=(
+            StemClip(
+                clip_id="clip-7a",
+                track_id="trk-7a",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(1.2 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+    )
+    xml_7a = tmp_path / "p3_7a.xml"
+    export_rekordbox_xml(
+        xml_7a,
+        audio_path=wav_path,
+        metadata=ExportMetadata(title="Subbar Skip", artist="DJ", bpm=100.0),
+        duration_seconds=10.0,
+        sample_rate_hz=sr,
+        manifest=manifest_7a,
+    )
+    marks_7a = [
+        n.attrib["Name"] for n in ET.parse(xml_7a).getroot().findall(".//TRACK/POSITION_MARK")
+    ]
+    assert "Intro" not in marks_7a
+
+    # Case 7b: nominal_bpm=80 < average_bpm=140 (0.57x ratio) with source_in=0.8 s:
+    # Unstretched phrase end is 1.0 - 0.8 = +0.2 s > 0 -> MUST be kept at Start=0.0!
+    grid_7b = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=total_frames,
+        nominal_bpm=80.0,
+        beats=var_beats,
+        beats_per_bar=4,
+        first_downbeat_frame=0,
+        is_variable_tempo=True,
+    )
+    track_7b = SourceTrackRef(
+        track_id="trk-7b",
+        audio_sha256="b" * 64,
+        original_filename="subbar_7b.wav",
+        duration_frames=total_frames,
+        sample_rate_hz=sr,
+        beat_grid=grid_7b,
+        phrases=(subbar_phrase,),
+    )
+    manifest_7b = MashupProjectManifest(
+        project_id="proj-p3-7b",
+        title="Subbar Keep",
+        sample_rate_hz=sr,
+        master_bpm=140.0,
+        tracks=(track_7b,),
+        clips=(
+            StemClip(
+                clip_id="clip-7b",
+                track_id="trk-7b",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=round(0.8 * sr),
+                source_out_frame=total_frames,
+                timeline_offset_frames=0,
+            ),
+        ),
+    )
+    xml_7b = tmp_path / "p3_7b.xml"
+    export_rekordbox_xml(
+        xml_7b,
+        audio_path=wav_path,
+        metadata=ExportMetadata(title="Subbar Keep", artist="DJ", bpm=140.0),
+        duration_seconds=10.0,
+        sample_rate_hz=sr,
+        manifest=manifest_7b,
+    )
+    marks_7b = {
+        n.attrib["Name"]: float(n.attrib["Start"])
+        for n in ET.parse(xml_7b).getroot().findall(".//TRACK/POSITION_MARK")
+    }
+    assert marks_7b["Intro"] == pytest.approx(0.0, abs=1e-3)

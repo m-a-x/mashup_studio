@@ -381,6 +381,15 @@ ResolvedTimeMap resolve_time_map(
     return resolved;
 }
 
+// Fold a signed int64 seed into [0, 2^31 - 2] identically on LP64 (Linux/macOS) and
+// LLP64 (Windows) so SignalsmithStretch's `long`-seeded PRNG produces bit-identical
+// sequences across all platforms even when |seed| > INT32_MAX.
+inline long normalize_stretch_seed(std::int64_t seed) noexcept {
+    constexpr std::uint64_t kMinStdMod = 2147483647ULL;
+    const std::uint64_t bits = static_cast<std::uint64_t>(seed);
+    return static_cast<long>(bits % kMinStdMod);
+}
+
 void run_stretch_offline_nogil(
     const float* in_ptr,
     std::int64_t in_frames,
@@ -403,7 +412,7 @@ void run_stretch_offline_nogil(
         return;
     }
 
-    signalsmith::stretch::SignalsmithStretch<float> stretch(static_cast<long>(seed));
+    signalsmith::stretch::SignalsmithStretch<float> stretch(normalize_stretch_seed(seed));
     if (cheap_mode) {
         stretch.presetCheaper(channels, static_cast<float>(sample_rate_hz), split_computation);
     } else {
@@ -563,7 +572,9 @@ class PySignalsmithStretch {
 public:
     explicit PySignalsmithStretch(std::optional<std::int64_t> seed = std::nullopt)
         : stretch_(seed.has_value()
-                       ? signalsmith::stretch::SignalsmithStretch<float>(static_cast<long>(*seed))
+                       ? signalsmith::stretch::SignalsmithStretch<float>(
+                             normalize_stretch_seed(*seed)
+                         )
                        : signalsmith::stretch::SignalsmithStretch<float>()) {}
 
     void preset_default(int channels, double sample_rate_hz, bool split_computation = false) {

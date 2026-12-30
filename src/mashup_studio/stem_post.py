@@ -54,6 +54,7 @@ DEFAULT_STFT_N_FFT: Final[int] = 2_048
 DEFAULT_STFT_HOP_LENGTH: Final[int] = 512
 DEFAULT_CHUNK_SECONDS: Final[float] = 10.0
 DEFAULT_OVERLAP_SECONDS: Final[float] = 0.25
+DEFAULT_ONNX_STAGE_CHUNK_FRAMES: Final[int] = 480_000
 DEFAULT_NULL_MAX_ABS_TOLERANCE: Final[float] = 1e-5
 DEFAULT_NULL_DEPTH_THRESHOLD_DB: Final[float] = -120.0
 
@@ -757,14 +758,15 @@ def _centered_hann_stft_2d(
     n_fft: int,
     hop_length: int,
 ) -> NDArray[np.complex128]:
-    """Centered periodic-Hann STFT matching MDX-Net ``(C, n_fft//2+1, 1 + N//hop)`` layout."""
+    """Centered periodic-Hann STFT matching MDX-Net ``(C, n_fft//2+1, 1 + ceil(N/hop))`` layout."""
     num_frames, num_channels = audio_2d.shape
-    pad = n_fft // 2
-    if num_frames > pad:
-        padded = np.pad(audio_2d, ((pad, pad), (0, 0)), mode="reflect")
+    pad_left = n_fft // 2
+    n_stft_frames = 1 + math.ceil(num_frames / hop_length)
+    pad_right = ((n_stft_frames - 1) * hop_length + n_fft) - (pad_left + num_frames)
+    if num_frames > max(pad_left, pad_right):
+        padded = np.pad(audio_2d, ((pad_left, pad_right), (0, 0)), mode="reflect")
     else:
-        padded = np.pad(audio_2d, ((pad, pad), (0, 0)), mode="constant")
-    n_stft_frames = 1 + ((int(padded.shape[0]) - n_fft) // hop_length)
+        padded = np.pad(audio_2d, ((pad_left, pad_right), (0, 0)), mode="constant")
     window = np.hanning(n_fft + 1)[:-1]
     n_freqs = (n_fft // 2) + 1
     out = np.empty((num_channels, n_freqs, n_stft_frames), dtype=np.complex128)
@@ -852,6 +854,7 @@ def _run_static_onnx_stft_post_stage(
     hop_length: int,
     dim_f: int | None,
     dim_t: int | None,
+    max_chunk_frames: int = DEFAULT_ONNX_STAGE_CHUNK_FRAMES,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
     """Run static-shape 4D MDX-Net ONNX post-stage with Hann overlap-add chunking."""
     session = handle.session
@@ -859,7 +862,11 @@ def _run_static_onnx_stft_post_stage(
     seg_frames = (
         max(1, (dim_t - 1) * hop_length)
         if (dim_t is not None and dim_t > 1)
-        else (max(1, hop_length // 2) if dim_t == 1 else num_frames)
+        else (
+            max(1, hop_length // 2)
+            if dim_t == 1
+            else min(num_frames, max(1, int(max_chunk_frames)))
+        )
     )
     hop_seg = max(1, seg_frames // 2)
     if num_frames <= seg_frames:
@@ -979,6 +986,174 @@ def _run_static_onnx_stft_post_stage(
     return target_2d, residual_2d
 
 
+def _run_dynamic_onnx_stft_chunk(
+    handle: OnnxSessionHandle,
+    seg_2d: NDArray[np.float64],
+    *,
+    stage_name: str,
+    input_name: str,
+    is_complex_stacked: bool,
+    n_fft: int,
+    hop_length: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    session = handle.session
+    seg_frames, work_channels = seg_2d.shape
+    spec = _stft_2d(seg_2d, n_fft=n_fft, hop_length=hop_length)
+
+    if is_complex_stacked:
+        parts: list[NDArray[np.float32]] = []
+        for ch in range(work_channels):
+            parts.append(np.real(spec[ch]).astype(np.float32))
+            parts.append(np.imag(spec[ch]).astype(np.float32))
+        stacked = np.stack(parts, axis=0)[np.newaxis, :, :, :]
+        feed = np.ascontiguousarray(stacked, dtype=np.float32)
+    else:
+        mag = np.abs(spec).astype(np.float32)
+        feed = np.ascontiguousarray(mag[np.newaxis, :, :, :], dtype=np.float32)
+
+    try:
+        raw_outputs = session.run(None, {input_name: feed})
+    except Exception as err:
+        raise AudioProcessingError(
+            f"ONNX {stage_name} spectrogram inference failed: {err}"
+        ) from err
+
+    if not raw_outputs:
+        raise AudioProcessingError(f"ONNX {stage_name} model returned zero outputs.")
+
+    target_tensor = np.asarray(raw_outputs[0], dtype=np.float64)
+    if target_tensor.ndim != 4 or target_tensor.shape[0] != 1:
+        raise AudioProcessingError(
+            f"ONNX {stage_name} output must have shape (1, C, F, T), got {target_tensor.shape}."
+        )
+    target_spec = _reconstruct_stage_spec_from_tensor(
+        target_tensor[0],
+        source_spec=spec,
+        is_complex_stacked=is_complex_stacked,
+        stage_name=stage_name,
+    )
+    target_seg = _istft_2d(
+        target_spec, target_frames=seg_frames, n_fft=n_fft, hop_length=hop_length
+    )
+
+    resid_seg: NDArray[np.float64] | None = None
+    if len(raw_outputs) >= 2:
+        resid_tensor = np.asarray(raw_outputs[1], dtype=np.float64)
+        if resid_tensor.ndim != 4 or resid_tensor.shape[0] != 1:
+            raise AudioProcessingError(
+                f"ONNX {stage_name} residual output must have shape (1, C, F, T), "
+                f"got {resid_tensor.shape}."
+            )
+        resid_spec = _reconstruct_stage_spec_from_tensor(
+            resid_tensor[0],
+            source_spec=spec,
+            is_complex_stacked=is_complex_stacked,
+            stage_name=stage_name,
+        )
+        resid_seg = _istft_2d(
+            resid_spec, target_frames=seg_frames, n_fft=n_fft, hop_length=hop_length
+        )
+
+    return target_seg, resid_seg
+
+
+def _run_waveform_onnx_chunk(
+    handle: OnnxSessionHandle,
+    seg_2d: NDArray[np.float64],
+    *,
+    stage_name: str,
+    input_name: str,
+    channels_first: bool,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    session = handle.session
+    seg_frames, work_channels = seg_2d.shape
+    if channels_first:
+        feed = np.ascontiguousarray(seg_2d.T[np.newaxis, :, :], dtype=np.float32)
+    else:
+        feed = np.ascontiguousarray(seg_2d[np.newaxis, :, :], dtype=np.float32)
+
+    try:
+        raw_outputs = session.run(None, {input_name: feed})
+    except Exception as err:
+        raise AudioProcessingError(f"ONNX {stage_name} waveform inference failed: {err}") from err
+
+    if not raw_outputs:
+        raise AudioProcessingError(f"ONNX {stage_name} model returned zero outputs.")
+
+    target_seg = _parse_waveform_tensor(
+        raw_outputs[0],
+        num_frames=seg_frames,
+        num_channels=work_channels,
+        channels_first=channels_first,
+        stage_name=stage_name,
+    )
+    resid_seg: NDArray[np.float64] | None = None
+    if len(raw_outputs) >= 2:
+        resid_seg = _parse_waveform_tensor(
+            raw_outputs[1],
+            num_frames=seg_frames,
+            num_channels=work_channels,
+            channels_first=channels_first,
+            stage_name=stage_name,
+        )
+    return target_seg, resid_seg
+
+
+def _ola_chunked_stage_runner(
+    work_2d: NDArray[np.float64],
+    *,
+    seg_frames: int,
+    pad_to_seg: bool,
+    run_chunk: Callable[
+        [NDArray[np.float64]],
+        tuple[NDArray[np.float64], NDArray[np.float64] | None],
+    ],
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Run bounded-memory Hann overlap-add chunking over ``work_2d``."""
+    num_frames, work_channels = work_2d.shape
+    if num_frames <= seg_frames and not pad_to_seg:
+        return run_chunk(work_2d)
+
+    hop_seg = max(1, seg_frames // 2)
+    if num_frames <= seg_frames:
+        starts = [0]
+    else:
+        starts = list(range(0, num_frames - seg_frames + 1, hop_seg))
+        if starts[-1] + seg_frames < num_frames:
+            starts.append(num_frames - seg_frames)
+
+    idx_arr = np.arange(seg_frames, dtype=np.float64)
+    win_1d = 0.5 * (1.0 - np.cos(2.0 * math.pi * (idx_arr + 0.5) / float(seg_frames)))
+    win_2d = win_1d[:, np.newaxis]
+
+    target_acc = np.zeros((num_frames, work_channels), dtype=np.float64)
+    resid_acc: NDArray[np.float64] | None = None
+    weight_acc = np.zeros(num_frames, dtype=np.float64)
+
+    for start in starts:
+        valid_len = min(seg_frames, num_frames - start)
+        if valid_len == seg_frames:
+            seg = work_2d[start : start + seg_frames]
+        elif pad_to_seg:
+            seg = np.zeros((seg_frames, work_channels), dtype=np.float64)
+            seg[:valid_len] = work_2d[start : start + valid_len]
+        else:
+            seg = work_2d[start : start + valid_len]
+
+        target_seg, resid_seg = run_chunk(seg)
+        w1 = win_1d[:valid_len]
+        w2 = win_2d[:valid_len]
+        weight_acc[start : start + valid_len] += w1
+        target_acc[start : start + valid_len] += target_seg[:valid_len] * w2
+        if resid_seg is not None:
+            if resid_acc is None:
+                resid_acc = np.zeros((num_frames, work_channels), dtype=np.float64)
+            resid_acc[start : start + valid_len] += resid_seg[:valid_len] * w2
+
+    inv_w = (1.0 / np.maximum(weight_acc, 1e-12))[:, np.newaxis]
+    return target_acc * inv_w, (resid_acc * inv_w if resid_acc is not None else None)
+
+
 def _run_onnx_post_stage(
     handle: OnnxSessionHandle,
     audio_2d: NDArray[np.float64],
@@ -986,6 +1161,7 @@ def _run_onnx_post_stage(
     stage_name: str,
     n_fft: int = DEFAULT_STFT_N_FFT,
     hop_length: int = DEFAULT_STFT_HOP_LENGTH,
+    max_chunk_frames: int | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Execute an ONNX Runtime post-processing stage with NumPy STFT/iSTFT outside the graph."""
     session = handle.session
@@ -995,7 +1171,11 @@ def _run_onnx_post_stage(
 
     input_meta = inputs[0]
     input_shape = tuple(input_meta.shape)
-    num_frames, num_channels = audio_2d.shape
+    _num_frames, num_channels = audio_2d.shape
+    resolved_max_chunk = (
+        DEFAULT_ONNX_STAGE_CHUNK_FRAMES if max_chunk_frames is None else int(max_chunk_frames)
+    )
+    chunk_limit = max(n_fft * 2, resolved_max_chunk)
 
     if len(input_shape) == 4:
         expected_ch = input_shape[1]
@@ -1027,6 +1207,7 @@ def _run_onnx_post_stage(
                 hop_length=eff_hop,
                 dim_f=dim_f,
                 dim_t=dim_t,
+                max_chunk_frames=chunk_limit,
             )
             if promoted_mono:
                 target_2d = np.mean(target_work, axis=1, keepdims=True)
@@ -1040,63 +1221,22 @@ def _run_onnx_post_stage(
                 residual_2d = resid_work if resid_work is not None else (audio_2d - target_2d)
             return target_2d, residual_2d
 
-        # Dynamic spectrogram model: run pure-NumPy STFT outside ONNX Runtime.
-        spec = _stft_2d(work_2d, n_fft=eff_n_fft, hop_length=eff_hop)  # (C, F, T)
-
-        if is_complex_stacked:
-            parts: list[NDArray[np.float32]] = []
-            for ch in range(work_channels):
-                parts.append(np.real(spec[ch]).astype(np.float32))
-                parts.append(np.imag(spec[ch]).astype(np.float32))
-            stacked = np.stack(parts, axis=0)[np.newaxis, :, :, :]
-            feed = np.ascontiguousarray(stacked, dtype=np.float32)
-        else:
-            mag = np.abs(spec).astype(np.float32)
-            feed = np.ascontiguousarray(mag[np.newaxis, :, :, :], dtype=np.float32)
-
-        try:
-            raw_outputs = session.run(None, {input_meta.name: feed})
-        except Exception as err:
-            raise AudioProcessingError(
-                f"ONNX {stage_name} spectrogram inference failed: {err}"
-            ) from err
-
-        if not raw_outputs:
-            raise AudioProcessingError(f"ONNX {stage_name} model returned zero outputs.")
-
-        target_tensor = np.asarray(raw_outputs[0], dtype=np.float64)
-        if target_tensor.ndim != 4 or target_tensor.shape[0] != 1:
-            raise AudioProcessingError(
-                f"ONNX {stage_name} output must have shape (1, C, F, T), got {target_tensor.shape}."
-            )
-
-        target_spec = _reconstruct_stage_spec_from_tensor(
-            target_tensor[0],
-            source_spec=spec,
-            is_complex_stacked=is_complex_stacked,
-            stage_name=stage_name,
-        )
-        target_work = _istft_2d(
-            target_spec, target_frames=num_frames, n_fft=eff_n_fft, hop_length=eff_hop
-        )
-
-        if len(raw_outputs) >= 2:
-            resid_tensor = np.asarray(raw_outputs[1], dtype=np.float64)
-            if resid_tensor.ndim != 4 or resid_tensor.shape[0] != 1:
-                raise AudioProcessingError(
-                    f"ONNX {stage_name} residual output must have shape (1, C, F, T), "
-                    f"got {resid_tensor.shape}."
-                )
-            resid_spec = _reconstruct_stage_spec_from_tensor(
-                resid_tensor[0],
-                source_spec=spec,
-                is_complex_stacked=is_complex_stacked,
+        # Dynamic spectrogram model: run pure-NumPy STFT outside ONNX Runtime with bounded chunking.
+        target_work, resid_work = _ola_chunked_stage_runner(
+            work_2d,
+            seg_frames=chunk_limit,
+            pad_to_seg=False,
+            run_chunk=lambda seg: _run_dynamic_onnx_stft_chunk(
+                handle,
+                seg,
                 stage_name=stage_name,
-            )
-            resid_work = _istft_2d(
-                resid_spec, target_frames=num_frames, n_fft=eff_n_fft, hop_length=eff_hop
-            )
-        else:
+                input_name=input_meta.name,
+                is_complex_stacked=is_complex_stacked,
+                n_fft=eff_n_fft,
+                hop_length=eff_hop,
+            ),
+        )
+        if resid_work is None:
             resid_work = work_2d - target_work
 
         if promoted_mono:
@@ -1106,41 +1246,57 @@ def _run_onnx_post_stage(
         return target_work, resid_work
 
     if len(input_shape) == 3:
-        # Waveform model: (1, C, T) or (1, T, C)
-        channels_first = input_shape[1] == num_channels and input_shape[2] != num_channels
-        if channels_first:
-            feed = np.ascontiguousarray(audio_2d.T[np.newaxis, :, :], dtype=np.float32)
-        else:
-            feed = np.ascontiguousarray(audio_2d[np.newaxis, :, :], dtype=np.float32)
-
-        try:
-            raw_outputs = session.run(None, {input_meta.name: feed})
-        except Exception as err:
-            raise AudioProcessingError(
-                f"ONNX {stage_name} waveform inference failed: {err}"
-            ) from err
-
-        if not raw_outputs:
-            raise AudioProcessingError(f"ONNX {stage_name} model returned zero outputs.")
-
-        target_2d = _parse_waveform_tensor(
-            raw_outputs[0],
-            num_frames=num_frames,
-            num_channels=num_channels,
-            channels_first=channels_first,
-            stage_name=stage_name,
+        # Waveform model: (1, C, T) or (1, T, C) with mono->stereo promotion and OLA chunking.
+        raw_d1, raw_d2 = input_shape[1], input_shape[2]
+        d1_int = (
+            int(raw_d1)
+            if isinstance(raw_d1, int) and not isinstance(raw_d1, bool) and raw_d1 > 0
+            else None
         )
-        if len(raw_outputs) >= 2:
-            residual_2d = _parse_waveform_tensor(
-                raw_outputs[1],
-                num_frames=num_frames,
-                num_channels=num_channels,
-                channels_first=channels_first,
-                stage_name=stage_name,
-            )
+        d2_int = (
+            int(raw_d2)
+            if isinstance(raw_d2, int) and not isinstance(raw_d2, bool) and raw_d2 > 0
+            else None
+        )
+
+        if d1_int in (1, 2) and d2_int not in (1, 2):
+            channels_first = True
+            expected_ch_3d: int | None = d1_int
+            static_t: int | None = d2_int
+        elif d2_int in (1, 2) and d1_int not in (1, 2):
+            channels_first = False
+            expected_ch_3d = d2_int
+            static_t = d1_int
         else:
-            residual_2d = audio_2d - target_2d
-        return target_2d, residual_2d
+            channels_first = d1_int == num_channels and d2_int != num_channels
+            expected_ch_3d = d1_int if channels_first else d2_int
+            static_t = d2_int if channels_first else d1_int
+
+        promoted_mono = num_channels == 1 and expected_ch_3d == 2
+        work_2d = np.repeat(audio_2d, 2, axis=1) if promoted_mono else audio_2d
+
+        seg_frames = static_t if static_t is not None else chunk_limit
+        target_work, resid_work = _ola_chunked_stage_runner(
+            work_2d,
+            seg_frames=seg_frames,
+            pad_to_seg=(static_t is not None),
+            run_chunk=lambda seg: _run_waveform_onnx_chunk(
+                handle,
+                seg,
+                stage_name=stage_name,
+                input_name=input_meta.name,
+                channels_first=channels_first,
+            ),
+        )
+        if promoted_mono:
+            target_2d = np.mean(target_work, axis=1, keepdims=True)
+            residual_2d = (
+                np.mean(resid_work, axis=1, keepdims=True)
+                if resid_work is not None
+                else (audio_2d - target_2d)
+            )
+            return target_2d, residual_2d
+        return target_work, (resid_work if resid_work is not None else (audio_2d - target_work))
 
     raise AudioProcessingError(
         f"Unsupported ONNX {stage_name} input rank {len(input_shape)} (shape {input_shape}); "
@@ -1574,7 +1730,12 @@ def _wiener_soft_mask_chunk(
             # Continuous active vocal with no pauses in this chunk: pass through cleanly.
             noise_pow = np.zeros_like(sig_pow)
 
-    wiener_gain = sig_pow / (sig_pow + noise_pow + _EPS)
+    denom = sig_pow + noise_pow
+    wiener_gain = np.where(
+        noise_pow <= 0.0,
+        1.0,
+        np.where(denom > 0.0, sig_pow / np.maximum(denom, 1e-300), config.wiener_floor),
+    )
     wiener_gain = np.clip(wiener_gain, config.wiener_floor, 1.0)
     # Gently smooth the soft mask across time/freq per channel to eliminate musical noise.
     for ch in range(wiener_gain.shape[0]):
@@ -1595,7 +1756,7 @@ class _RmsGateState:
 
     power_history: NDArray[np.float64]
     current_gain: float
-    hold_remaining_steps: int
+    hold_remaining_ms: float
 
 
 def _soft_knee_gate_target_gain(level_db: float, config: WienerBleedGateConfig) -> float:
@@ -1627,27 +1788,28 @@ def _apply_rms_gate_chunk(
     rms_win = max(1, round((config.rms_window_ms / 1_000.0) * sample_rate_hz))
     # 1 ms control-rate sub-blocks keep attack/hold/release accurate and fast (<20 ms for 25 s).
     control_hop = max(1, round(0.001 * sample_rate_hz))
-    dt_ms = (control_hop / float(sample_rate_hz)) * 1_000.0
+    full_dt_ms = (control_hop / float(sample_rate_hz)) * 1_000.0
 
-    attack_alpha = 1.0 - math.exp(-dt_ms / max(config.attack_ms, 1e-6))
-    release_alpha = 1.0 - math.exp(-dt_ms / max(config.release_ms, 1e-6))
-    hold_steps = round(config.hold_ms / max(dt_ms, 1e-6))
+    full_attack_alpha = 1.0 - math.exp(-full_dt_ms / max(config.attack_ms, 1e-6))
+    full_release_alpha = 1.0 - math.exp(-full_dt_ms / max(config.release_ms, 1e-6))
     open_threshold_db = config.threshold_db - (0.5 * config.knee_db)
 
     inst_power = np.mean(chunk_2d * chunk_2d, axis=1)  # Stereo-linked instantaneous power.
     if state is None:
         hist_len = rms_win - 1
-        power_hist = np.zeros(hist_len, dtype=np.float64)
-        # Initialize gain from the leading RMS window so vocals starting at t=0 are never chopped.
+        # Pre-fill power history with the leading window's mean power so an active vocal
+        # starting at t=0 never experiences an artificial zero-padded RMS startup dip.
         first_win = inst_power[: min(rms_win, num_frames)]
-        init_rms = math.sqrt(max(float(np.mean(first_win)), 0.0))
+        init_mean_power = max(float(np.mean(first_win)), 0.0) if first_win.size > 0 else 0.0
+        power_hist = np.full(hist_len, init_mean_power, dtype=np.float64)
+        init_rms = math.sqrt(init_mean_power)
         init_db = 20.0 * math.log10(max(init_rms, _EPS))
         current_gain = _soft_knee_gate_target_gain(init_db, config)
-        hold_remaining = hold_steps if init_db >= open_threshold_db else 0
+        hold_remaining_ms = config.hold_ms if init_db >= open_threshold_db else 0.0
     else:
         power_hist = state.power_history
         current_gain = state.current_gain
-        hold_remaining = state.hold_remaining_steps
+        hold_remaining_ms = state.hold_remaining_ms
 
     # Exact causal moving-average RMS over [n - rms_win + 1 .. n] using cumulative sum.
     if rms_win == 1:
@@ -1662,30 +1824,50 @@ def _apply_rms_gate_chunk(
         rms_vals = np.sqrt(np.maximum(win_means, 0.0))
         next_hist = combined[-(rms_win - 1) :].copy()
 
-    # Sample RMS at control-rate knots and propagate attack/hold/release ballistics.
+    # Sample RMS at control-rate knots and propagate exact dt_ms attack/hold/release ballistics.
     knot_indices = np.arange(control_hop - 1, num_frames, control_hop, dtype=np.int64)
     if knot_indices.size == 0 or int(knot_indices[-1]) != (num_frames - 1):
         knot_indices = np.append(knot_indices, num_frames - 1)
 
     knot_gains = np.empty(knot_indices.size, dtype=np.float64)
     prev_gain_start = current_gain
+    prev_sample_idx = -1
 
     for idx_k, sample_idx in enumerate(knot_indices):
-        rms_val = float(rms_vals[int(sample_idx)])
+        s_idx = int(sample_idx)
+        step_samples = s_idx - prev_sample_idx
+        prev_sample_idx = s_idx
+
+        if step_samples == control_hop:
+            step_dt_ms = full_dt_ms
+            step_attack_alpha = full_attack_alpha
+            step_release_alpha = full_release_alpha
+        else:
+            step_dt_ms = (step_samples / float(sample_rate_hz)) * 1_000.0
+            step_attack_alpha = 1.0 - math.exp(-step_dt_ms / max(config.attack_ms, 1e-6))
+            step_release_alpha = 1.0 - math.exp(-step_dt_ms / max(config.release_ms, 1e-6))
+
+        rms_val = float(rms_vals[s_idx])
         level_db = 20.0 * math.log10(max(rms_val, _EPS))
         target_gain = _soft_knee_gate_target_gain(level_db, config)
 
         if target_gain >= current_gain:
-            current_gain += attack_alpha * (target_gain - current_gain)
+            current_gain += step_attack_alpha * (target_gain - current_gain)
             if level_db >= open_threshold_db:
-                hold_remaining = hold_steps
+                hold_remaining_ms = config.hold_ms
         else:
             if level_db >= open_threshold_db:
-                hold_remaining = hold_steps
-            if hold_remaining > 0:
-                hold_remaining -= 1
+                hold_remaining_ms = config.hold_ms
+            if hold_remaining_ms > 0.0:
+                if hold_remaining_ms >= step_dt_ms:
+                    hold_remaining_ms -= step_dt_ms
+                else:
+                    rem_dt_ms = step_dt_ms - hold_remaining_ms
+                    hold_remaining_ms = 0.0
+                    rem_alpha = 1.0 - math.exp(-rem_dt_ms / max(config.release_ms, 1e-6))
+                    current_gain += rem_alpha * (target_gain - current_gain)
             else:
-                current_gain += release_alpha * (target_gain - current_gain)
+                current_gain += step_release_alpha * (target_gain - current_gain)
 
         knot_gains[idx_k] = current_gain
 
@@ -1699,7 +1881,7 @@ def _apply_rms_gate_chunk(
     next_state = _RmsGateState(
         power_history=next_hist,
         current_gain=current_gain,
-        hold_remaining_steps=hold_remaining,
+        hold_remaining_ms=hold_remaining_ms,
     )
     return gated, next_state
 

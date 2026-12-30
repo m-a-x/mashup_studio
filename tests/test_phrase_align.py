@@ -375,6 +375,7 @@ def _assert_phrase_and_track_invariants(
     assert len(phrases) >= 1
     prev_end_frame = 0
     prev_end_sec = 0.0
+    downbeat_frames = {db.sample_frame for db in beat_grid.downbeats}
     for phrase in phrases:
         assert phrase.start_frame >= prev_end_frame
         assert phrase.end_frame > phrase.start_frame
@@ -384,7 +385,7 @@ def _assert_phrase_and_track_invariants(
         assert phrase.start_bar >= 0
         assert phrase.start_bar <= phrase.end_bar
         assert 0.0 <= phrase.confidence <= 1.0
-        assert phrase.snapped_to_downbeat is True
+        assert phrase.snapped_to_downbeat is (phrase.start_frame in downbeat_frames)
         prev_end_frame = phrase.end_frame
         prev_end_sec = phrase.end_seconds
 
@@ -541,16 +542,19 @@ def test_allin1_adapter_passes_staged_demix_dir_without_demucs(tmp_path: Path) -
         paths: Path,
         *,
         demix_dir: Path,
+        spec_dir: Path | None = None,
         keep_byproducts: bool = False,
         model: str = "harmonix-all",
     ) -> SimpleNamespace:
         # Verify the passed track audio path exists on disk, lives outside track_dir,
-        # and its stem matches the pre-staged Track-B demix_dir subdirectory.
+        # and its stem matches the pre-staged Track-B demix_dir/htdemucs subdirectory (C-5).
         assert paths.is_file()
         assert paths.stat().st_size > 0
-        track_dir = demix_dir / paths.stem
+        track_dir = demix_dir / "htdemucs" / paths.stem
         assert paths.parent != track_dir
         assert track_dir.is_dir()
+        assert spec_dir is not None
+        assert spec_dir.is_dir()
         existing = {p.name for p in track_dir.iterdir() if p.is_file()}
         assert existing == {"bass.wav", "drums.wav", "other.wav", "vocals.wav"}
         for wav_name in existing:
@@ -569,6 +573,7 @@ def test_allin1_adapter_passes_staged_demix_dir_without_demucs(tmp_path: Path) -
             {
                 "paths": paths,
                 "demix_dir": demix_dir,
+                "spec_dir": spec_dir,
                 "keep_byproducts": keep_byproducts,
                 "model": model,
             }
@@ -849,7 +854,7 @@ def test_allin1_adapter_concurrent_shared_demix_root_no_overwrite(tmp_path: Path
         # Force all workers to overlap inside analyze() after staging finishes.
         barrier.wait()
         assert paths.is_file()
-        track_dir = demix_dir / paths.stem
+        track_dir = demix_dir / "htdemucs" / paths.stem
         assert paths.parent != track_dir
         assert {p.name for p in track_dir.iterdir() if p.is_file()} == {
             "bass.wav",
@@ -1283,3 +1288,208 @@ def test_allin1_adapter_rejects_malformed_results_with_audio_processing_error(
     )
     with pytest.raises(AudioProcessingError, match=match):
         segmenter.segment_phrases(stem_paths, grid)
+
+
+def test_c5_allin1_default_htdemucs_subdir_demucs_guard_and_spec_dir_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C-5: Default htdemucs subdir, runtime Demucs guard, isolated spec_dir, & subdir cleanup."""
+    from mashup_studio.phrase_align import decode_phrase_activations
+
+    del decode_phrase_activations
+    sr = 48_000
+    grid = _build_steady_beat_grid(num_bars=4, bpm=120.0, sample_rate_hz=sr)
+    wav_path = tmp_path / "stem.wav"
+    soundfile.write(str(wav_path), np.zeros((grid.total_frames, 2), dtype=np.float32), sr)
+    stem_paths = dict.fromkeys(REQUIRED_PHRASE_STEMS, wav_path)
+
+    work_cwd = tmp_path / "cwd"
+    work_cwd.mkdir()
+    monkeypatch.chdir(work_cwd)
+
+    demix_root = tmp_path / "shared_demix"
+    seen_keep_byproducts: list[bool] = []
+    demucs_was_called = False
+
+    def real_demix_would_violate(*_args: object, **_kwargs: object) -> list[Path]:
+        nonlocal demucs_was_called
+        demucs_was_called = True
+        return []
+
+    fake_mod = SimpleNamespace(demix=real_demix_would_violate)
+
+    # 1. analyze() WITHOUT spec_dir param -> keep_byproducts must be False, demix guard active
+    def analyze_no_spec(
+        paths: Path,
+        *,
+        demix_dir: Path,
+        keep_byproducts: bool = True,
+        model: str = "harmonix-all",
+    ) -> SimpleNamespace:
+        del model
+        seen_keep_byproducts.append(keep_byproducts)
+        # Calling fake_mod.demix on the staged track succeeds via Track-B guard without real Demucs
+        resolved = fake_mod.demix([paths], demix_dir)
+        assert resolved == [demix_dir / "htdemucs" / paths.stem]
+        assert not demucs_was_called
+        return SimpleNamespace(
+            segments=[SimpleNamespace(label="intro", start=0.0, end=8.0, confidence=0.9)]
+        )
+
+    fake_mod.analyze = analyze_no_spec
+    seg = AllInOnePhraseSegmenter(
+        backend=PhraseBackend.ALLIN1,
+        allin1_demix_root=demix_root,
+        allin1_module=fake_mod,
+    )
+    phrases = seg.segment_phrases(stem_paths, grid)
+    assert len(phrases) == 1
+    assert seen_keep_byproducts == [False]
+    assert not (work_cwd / "spec").exists()
+    # Both _mix_inputs and empty htdemucs subdir are cleaned up cleanly
+    assert not (demix_root / "_mix_inputs").exists()
+    assert not (demix_root / "htdemucs").exists()
+
+    # 2. If allin1 attempts to demix an unstaged track path, guard raises LicenseComplianceError!
+    def analyze_triggers_demucs(
+        paths: Path,
+        *,
+        demix_dir: Path,
+        keep_byproducts: bool = False,
+        model: str = "harmonix-all",
+    ) -> SimpleNamespace:
+        del paths, keep_byproducts, model
+        fake_mod.demix([tmp_path / "unstaged_track.wav"], demix_dir)
+        return SimpleNamespace(segments=[])
+
+    fake_mod.analyze = analyze_triggers_demucs
+    with pytest.raises(LicenseComplianceError, match="Demucs"):
+        seg.segment_phrases(stem_paths, grid)
+    assert not demucs_was_called
+    # Original demix attribute is cleanly restored after context exit
+    assert fake_mod.demix is real_demix_would_violate
+
+
+def test_m8_snap_phrases_leading_silence_bar0_and_zero_time_downbeat() -> None:
+    """M-8: Leading silence before bar_index=0 downbeat never emits bar_count==0 or crashes."""
+    sr = 48_000
+    # Case 1: Leading silence before bar_index=0 downbeat at t=0.5 s (frame 24_000)
+    dbs_bar0 = tuple(
+        BeatMarker(
+            time_seconds=0.5 + 2.0 * i,
+            sample_frame=round((0.5 + 2.0 * i) * sr),
+            beat_in_bar=1,
+            bar_index=i,
+            is_downbeat=True,
+            confidence=0.95,
+        )
+        for i in range(4)
+    )
+    grid_bar0 = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=round(8.5 * sr),
+        nominal_bpm=120.0,
+        beats=dbs_bar0,
+        beats_per_bar=4,
+        first_downbeat_frame=dbs_bar0[0].sample_frame,
+    )
+    raw = (
+        RawPhrasePrediction(PhraseLabel.INTRO, 0.0, 2.5, 0.9),
+        RawPhrasePrediction(PhraseLabel.CHORUS, 2.5, 8.5, 0.95),
+    )
+    snapped = snap_phrases_to_downbeats(raw, grid_bar0)
+    _assert_phrase_and_track_invariants(snapped, grid_bar0)
+    assert all(p.bar_count >= 1 for p in snapped)
+
+    # Case 2: first_db has time_seconds=0.0 but sample_frame=10 (> 0) -> no end_seconds <= start
+    dbs_zero_t = (
+        BeatMarker(
+            time_seconds=0.0,
+            sample_frame=10,
+            beat_in_bar=1,
+            bar_index=1,
+            is_downbeat=True,
+            confidence=0.95,
+        ),
+        BeatMarker(
+            time_seconds=2.0,
+            sample_frame=2 * sr,
+            beat_in_bar=1,
+            bar_index=2,
+            is_downbeat=True,
+            confidence=0.95,
+        ),
+    )
+    grid_zero_t = BeatGrid(
+        sample_rate_hz=sr,
+        total_frames=4 * sr,
+        nominal_bpm=120.0,
+        beats=dbs_zero_t,
+        beats_per_bar=4,
+        first_downbeat_frame=10,
+    )
+    snapped_zt = snap_phrases_to_downbeats(
+        (
+            RawPhrasePrediction(PhraseLabel.INTRO, 0.0, 2.0, 0.9),
+            RawPhrasePrediction(PhraseLabel.VERSE, 2.0, 4.0, 0.9),
+        ),
+        grid_zero_t,
+    )
+    _assert_phrase_and_track_invariants(snapped_zt, grid_zero_t)
+
+
+def test_m9_load_stem_audio_rejects_ambiguous_f32_and_disambiguates(tmp_path: Path) -> None:
+    """M-9: Raw .f32 with even sample count rejects ambiguous channel count unless disambiguated."""
+    n_frames = 1_024
+    stereo = np.full((n_frames, 2), 0.25, dtype=np.float32)
+    f32_path = tmp_path / "ambiguous.f32"
+    write_stem_memmap(f32_path, stereo)
+
+    # Ambiguous without memmap_channels or expected_frames -> CacheIntegrityError
+    with pytest.raises(CacheIntegrityError, match="ambiguous"):
+        load_stem_audio(f32_path, sample_rate_hz=48_000)
+
+    # Disambiguated via expected_frames -> (n_frames, 2)
+    loaded_stereo = load_stem_audio(f32_path, sample_rate_hz=48_000, expected_frames=n_frames)
+    assert loaded_stereo.shape == (n_frames, 2)
+
+    # Disambiguated via explicit memmap_channels=1 -> (2 * n_frames, 1)
+    loaded_mono = load_stem_audio(f32_path, sample_rate_hz=48_000, memmap_channels=1)
+    assert loaded_mono.shape == (n_frames * 2, 1)
+
+
+def test_l2_decode_phrase_activations_square_matrix_preserves_canonical_t_by_c() -> None:
+    """L-2: Square (C, C) label_scores preserves canonical (T, C) layout unless flagged (C, T)."""
+    from mashup_studio.phrase_align import decode_phrase_activations
+
+    n_classes = len(ALLIN1_FUNCTIONAL_LABELS)  # 10
+    # Row t peaks strongly at class t % 2 (intro vs chorus), distinct from transpose
+    scores = np.full((n_classes, n_classes), -5.0, dtype=np.float32)
+    intro_idx = ALLIN1_FUNCTIONAL_LABELS.index(PhraseLabel.INTRO)
+    chorus_idx = ALLIN1_FUNCTIONAL_LABELS.index(PhraseLabel.CHORUS)
+    scores[:5, intro_idx] = 8.0
+    scores[5:, chorus_idx] = 8.0
+    boundary = np.full(n_classes, -10.0, dtype=np.float32)
+    boundary[5] = 10.0
+
+    # Default (labels_channels_first=None) must keep (T, C) without transposing square matrix!
+    act_tc = PhraseActivations(
+        boundary_scores=boundary,
+        label_scores=scores,
+        fps=1.0,
+        scores_are_logits=True,
+    )
+    preds_tc = decode_phrase_activations(act_tc, duration_seconds=float(n_classes))
+    assert [p.label for p in preds_tc] == [PhraseLabel.INTRO, PhraseLabel.CHORUS]
+
+    # Explicit labels_channels_first=True transposes (C, T) -> (T, C) cleanly
+    act_ct = PhraseActivations(
+        boundary_scores=boundary,
+        label_scores=scores.T.copy(),
+        fps=1.0,
+        scores_are_logits=True,
+        labels_channels_first=True,
+    )
+    preds_ct = decode_phrase_activations(act_ct, duration_seconds=float(n_classes))
+    assert [p.label for p in preds_ct] == [PhraseLabel.INTRO, PhraseLabel.CHORUS]

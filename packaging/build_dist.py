@@ -78,9 +78,31 @@ EXCLUDED_MODEL_WEIGHT_GLOBS: Final[tuple[str, ...]] = (
 )
 
 # Native shared libraries excluded from standalone bundles under Track B.
-# On Linux, conda-forge Python depends on GPL-3 libreadline for interactive REPL
+# On Linux and macOS, conda-forge Python depends on GPL-3 libreadline for interactive REPL
 # use, which must never be shipped inside the Mashup Studio desktop bundle.
 EXCLUDED_LINUX_NATIVE_LIBS: Final[tuple[str, ...]] = ("libreadline.so*",)
+EXCLUDED_MACOS_NATIVE_LIBS: Final[tuple[str, ...]] = ("libreadline*.dylib",)
+
+# Properly cased module names emitted alongside BANNED_TRACK_B_PACKAGES so
+# case-sensitive Linux/macOS bundlers exclude mixed-case packages (PyQt5/PyQt6).
+BANNED_TRACK_B_CASED_MODULE_ALIASES: Final[tuple[str, ...]] = (
+    "PyQt",
+    "PyQt5",
+    "PyQt6",
+)
+
+# Conda environment packages that are build-time only or explicitly stripped from
+# distributed bundles (not shipped to end users).
+ALLOWED_CONDA_BUILD_OR_STRIPPED_PACKAGES: Final[frozenset[str]] = frozenset(
+    {
+        "binutils",
+        "binutils-impl-linux-64",
+        "kernel-headers-linux-64",
+        "ld-impl-linux-64",
+        "readline",
+        "sysroot-linux-64",
+    }
+)
 
 BANNED_NATIVE_LIB_PREFIXES: Final[tuple[str, ...]] = (
     "librubberband",
@@ -88,6 +110,23 @@ BANNED_NATIVE_LIB_PREFIXES: Final[tuple[str, ...]] = (
     "libx265",
     "libessentia",
     "libreadline",
+)
+
+BUNDLED_FFMPEG_LIB_PREFIXES: Final[tuple[str, ...]] = (
+    "libavdevice",
+    "libavfilter",
+    "libavformat",
+    "libavcodec",
+    "libswresample",
+    "libswscale",
+    "libavutil",
+    "avdevice-",
+    "avfilter-",
+    "avformat-",
+    "avcodec-",
+    "swresample-",
+    "swscale-",
+    "avutil-",
 )
 
 BUNDLED_AUDIO_CODEC_LIB_PREFIXES: Final[tuple[str, ...]] = (
@@ -107,6 +146,17 @@ BUNDLED_AUDIO_CODEC_LIB_PREFIXES: Final[tuple[str, ...]] = (
     "mpg123",
     "libportaudio",
     "portaudio",
+)
+
+_GPL_LICENSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![a-z])a?gpl(?:v\d|(?![a-z]))", re.IGNORECASE
+)
+_GPL_EXCEPTION_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bwith\s+[a-z0-9._-]*exception", re.IGNORECASE
+)
+_SPDX_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\(|\)|[^\s()]+")
+_FFMPEG_GPL_FLAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"--enable-(?:gpl|nonfree|libx264|libx265)\b", re.IGNORECASE
 )
 
 CORE_INCLUDED_PACKAGES: Final[tuple[str, ...]] = (
@@ -257,6 +307,285 @@ def _audit_dist_native_libs(dist_dir: Path) -> list[str]:
     return violations
 
 
+def _leaf_is_copyleft_only(leaf: str) -> bool:
+    cleaned = leaf.strip()
+    if not cleaned:
+        return False
+    if _GPL_EXCEPTION_RE.search(cleaned):
+        return False
+    return _GPL_LICENSE_RE.search(cleaned) is not None
+
+
+def _tokenize_spdx_license(expr: str) -> list[tuple[str, str]]:
+    """Tokenize SPDX-like expression into ('(', ''), (')', ''), ('AND'|'OR', ''), ('LEAF', text)."""
+    raw_tokens = _SPDX_TOKEN_RE.findall(expr)
+    tokens: list[tuple[str, str]] = []
+    leaf_parts: list[str] = []
+
+    def _flush_leaf() -> None:
+        if leaf_parts:
+            tokens.append(("LEAF", " ".join(leaf_parts)))
+            leaf_parts.clear()
+
+    for tok in raw_tokens:
+        if tok in {"(", ")"}:
+            _flush_leaf()
+            tokens.append((tok, tok))
+        elif tok.upper() in {"AND", "OR"}:
+            _flush_leaf()
+            tokens.append((tok.upper(), tok.upper()))
+        else:
+            leaf_parts.append(tok)
+    _flush_leaf()
+    return tokens
+
+
+def _is_copyleft_only_license(license_expr: str) -> bool:
+    """Return True if an SPDX-like license expression has no permissive/LGPL option.
+
+    Evaluates proper boolean precedence (``()`` > ``AND`` > ``OR``):
+    - ``A OR B`` is copyleft-only iff BOTH ``A`` and ``B`` are copyleft-only.
+    - ``A AND B`` is copyleft-only iff EITHER ``A`` or ``B`` is copyleft-only.
+    - A leaf term is copyleft-only iff it matches GPL/AGPL without a ``WITH *exception`` clause.
+    """
+    expr = license_expr.strip()
+    if not expr:
+        return False
+    tokens = _tokenize_spdx_license(expr)
+    if not tokens:
+        return False
+
+    pos = 0
+    malformed = False
+
+    def _parse_or() -> bool:
+        nonlocal pos
+        val = _parse_and()
+        while pos < len(tokens) and tokens[pos][0] == "OR":
+            pos += 1
+            rhs = _parse_and()
+            val = val and rhs
+        return val
+
+    def _parse_and() -> bool:
+        nonlocal pos
+        val = _parse_primary()
+        while pos < len(tokens) and tokens[pos][0] == "AND":
+            pos += 1
+            rhs = _parse_primary()
+            val = val or rhs
+        return val
+
+    def _parse_primary() -> bool:
+        nonlocal pos, malformed
+        if pos >= len(tokens):
+            malformed = True
+            return False
+        kind, text = tokens[pos]
+        if kind == "(":
+            pos += 1
+            if pos >= len(tokens) or tokens[pos][0] == ")":
+                malformed = True
+                if pos < len(tokens) and tokens[pos][0] == ")":
+                    pos += 1
+                return False
+            inner = _parse_or()
+            if pos < len(tokens) and tokens[pos][0] == ")":
+                pos += 1
+            else:
+                malformed = True
+            return inner
+        if kind == "LEAF":
+            pos += 1
+            return _leaf_is_copyleft_only(text)
+        # Unexpected operator/closing paren: mark malformed and advance safely
+        malformed = True
+        pos += 1
+        return False
+
+    result = _parse_or()
+    if pos < len(tokens):
+        malformed = True
+    if malformed:
+        # Fail closed conservatively on any malformed expression if any leaf is copyleft-only.
+        return any(_leaf_is_copyleft_only(text) for kind, text in tokens if kind == "LEAF")
+    return result
+
+
+def verify_ffmpeg_binary_lgpl(ffmpeg_path: Path) -> None:
+    """Probe an executable ffmpeg binary and reject GPL/nonfree configurations."""
+    try:
+        proc = subprocess.run(
+            [str(ffmpeg_path), "-version"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise TrackBComplianceError(
+            f"Unable to verify Track-B LGPL configuration of ffmpeg binary {ffmpeg_path}: {err}"
+        ) from err
+    output = f"{proc.stdout}\n{proc.stderr}"
+    if proc.returncode != 0 or not output.strip():
+        raise TrackBComplianceError(
+            f"Unable to verify Track-B LGPL configuration of ffmpeg binary {ffmpeg_path} "
+            f"(exit={proc.returncode})."
+        )
+    match = _FFMPEG_GPL_FLAG_RE.search(output)
+    if match is not None:
+        raise TrackBComplianceError(
+            f"Licensing Track B violation: ffmpeg binary {ffmpeg_path} is built with "
+            f"prohibited flag {match.group(0)!r}."
+        )
+
+
+def _trace_unix_shared_deps(
+    binary_path: Path,
+    *,
+    env_lib_dir: Path,
+    target_platform: TargetPlatform,
+) -> list[tuple[Path, str]]:
+    """Collect non-system shared library dependencies inside ``env_lib_dir`` for a binary."""
+    if not env_lib_dir.is_dir():
+        return []
+    try:
+        resolved_lib_root = env_lib_dir.resolve()
+    except OSError:
+        return []
+
+    raw_paths: list[Path] = []
+    if target_platform is TargetPlatform.LINUX and shutil.which("ldd"):
+        try:
+            proc = subprocess.run(
+                ["ldd", str(binary_path)],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0:
+            return []
+        for line in proc.stdout.splitlines():
+            if "=>" not in line:
+                continue
+            lhs_raw, rhs_raw = line.split("=>", 1)
+            lhs_soname = lhs_raw.strip()
+            lhs_lower = lhs_soname.lower()
+            lhs_base_lower = Path(lhs_soname).name.lower() if lhs_soname else ""
+            if any(
+                lhs_lower.startswith(pfx) or lhs_base_lower.startswith(pfx)
+                for pfx in BANNED_NATIVE_LIB_PREFIXES
+            ):
+                raise TrackBComplianceError(
+                    f"Licensing Track B violation: {binary_path.name} depends on banned native "
+                    f"library {lhs_soname!r}."
+                )
+            rhs = rhs_raw.strip()
+            if not rhs or rhs.startswith("not found"):
+                continue
+            lib_token = rhs.split(" (", 1)[0].strip()
+            if lib_token:
+                lib_path = Path(lib_token)
+                if any(lib_path.name.lower().startswith(pfx) for pfx in BANNED_NATIVE_LIB_PREFIXES):
+                    raise TrackBComplianceError(
+                        f"Licensing Track B violation: {binary_path.name} depends on banned native "
+                        f"library {lib_path.name!r}."
+                    )
+                raw_paths.append(lib_path)
+    elif target_platform is TargetPlatform.MACOS and shutil.which("otool"):
+        queue: list[Path] = [binary_path]
+        visited: set[Path] = set()
+        while queue:
+            cur = queue.pop(0)
+            try:
+                cur_real = cur.resolve()
+            except OSError:
+                continue
+            if cur_real in visited:
+                continue
+            visited.add(cur_real)
+            try:
+                proc = subprocess.run(
+                    ["otool", "-L", str(cur)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode != 0:
+                continue
+            for line in proc.stdout.splitlines()[1:]:
+                dep_token = line.strip().split(" (", 1)[0].strip()
+                if not dep_token:
+                    continue
+                dep_name = Path(dep_token).name
+                if any(dep_name.lower().startswith(pfx) for pfx in BANNED_NATIVE_LIB_PREFIXES):
+                    raise TrackBComplianceError(
+                        f"Licensing Track B violation: {binary_path.name} depends on banned native "
+                        f"library {dep_name!r}."
+                    )
+                if dep_token.startswith("@rpath/"):
+                    rel_part = Path(dep_token.removeprefix("@rpath/"))
+                    if not rel_part.name:
+                        continue
+                    try:
+                        cand = (resolved_lib_root / rel_part.parent).resolve() / rel_part.name
+                    except OSError:
+                        continue
+                elif dep_token.startswith("@loader_path/"):
+                    rel_part = Path(dep_token.removeprefix("@loader_path/"))
+                    if not rel_part.name:
+                        continue
+                    try:
+                        cand = (cur.parent / rel_part.parent).resolve() / rel_part.name
+                    except OSError:
+                        continue
+                elif dep_token.startswith("@executable_path/"):
+                    rel_part = Path(dep_token.removeprefix("@executable_path/"))
+                    if not rel_part.name:
+                        continue
+                    try:
+                        cand = (binary_path.parent / rel_part.parent).resolve() / rel_part.name
+                    except OSError:
+                        continue
+                else:
+                    cand = Path(dep_token)
+                if cand.is_file():
+                    raw_paths.append(cand)
+                    try:
+                        cand_real = cand.resolve()
+                    except OSError:
+                        continue
+                    if cand_real.is_relative_to(resolved_lib_root) and cand_real not in visited:
+                        queue.append(cand)
+
+    results: list[tuple[Path, str]] = []
+    for raw_path in raw_paths:
+        if not raw_path.is_file():
+            continue
+        lname = raw_path.name.lower()
+        if any(lname.startswith(pfx) for pfx in BANNED_NATIVE_LIB_PREFIXES):
+            raise TrackBComplianceError(
+                f"Licensing Track B violation: {binary_path.name} depends on banned native "
+                f"library {raw_path.name!r}."
+            )
+        try:
+            resolved = raw_path.resolve()
+            rel_to_lib = resolved.relative_to(resolved_lib_root)
+        except (OSError, ValueError):
+            continue
+        rel_parent = rel_to_lib.parent.as_posix()
+        dest_dir = "lib" if rel_parent in {"", "."} else f"lib/{rel_parent}"
+        # Keep the DT_NEEDED / LC_LOAD_DYLIB SONAME path (raw_path) verbatim.
+        results.append((raw_path, dest_dir))
+    return results
+
+
 def audit_track_b_packages(
     installed_packages: Iterable[str] | None = None,
     *,
@@ -266,9 +595,10 @@ def audit_track_b_packages(
     """Verify no banned GPL/AGPL or research-only packages or native libs are present.
 
     Inspects Python package metadata, conda-forge ``conda-meta/*.json`` metadata
-    (including enforcing LGPL ``ffmpeg`` builds), and optional built ``dist_dir``
-    native shared libraries. Returns the sorted tuple of normalized package names
-    inspected, or raises :class:`TrackBComplianceError` on any violation.
+    (including enforcing LGPL ``ffmpeg`` builds and checking package license fields),
+    and optional built ``dist_dir`` native shared libraries. Returns the sorted tuple
+    of normalized package names inspected, or raises :class:`TrackBComplianceError` on
+    any violation.
     """
     banned_normalized = {_normalize_pkg_name(pkg) for pkg in BANNED_TRACK_B_PACKAGES}
 
@@ -278,25 +608,34 @@ def audit_track_b_packages(
             for dist in importlib.metadata.distributions()
             if dist.metadata is not None and dist.metadata.get("Name")
         ]
-        resolved_conda_meta = (
+        resolved_conda_meta: Path | None = (
             conda_meta_dir if conda_meta_dir is not None else (Path(sys.prefix) / "conda-meta")
         )
     else:
         discovered = list(installed_packages)
         resolved_conda_meta = conda_meta_dir
 
-    gpl_ffmpeg_violations: list[str] = []
+    gpl_violations: list[str] = []
     if resolved_conda_meta is not None and resolved_conda_meta.is_dir():
-        for name, build, _lic in _iter_conda_meta_records(resolved_conda_meta):
+        for name, build, lic in _iter_conda_meta_records(resolved_conda_meta):
             discovered.append(name)
             norm_name = _normalize_pkg_name(name)
             build_lower = build.lower()
-            if norm_name == "ffmpeg" and "gpl" in build_lower and "lgpl" not in build_lower:
-                gpl_ffmpeg_violations.append(f"ffmpeg (build={build})")
+            if norm_name == "ffmpeg" and (
+                ("gpl" in build_lower and "lgpl" not in build_lower)
+                or _is_copyleft_only_license(lic)
+            ):
+                gpl_violations.append(f"ffmpeg (build={build}, license={lic})")
+            elif (
+                norm_name not in ALLOWED_CONDA_BUILD_OR_STRIPPED_PACKAGES
+                and norm_name not in banned_normalized
+                and _is_copyleft_only_license(lic)
+            ):
+                gpl_violations.append(f"{name} (license={lic})")
 
     normalized = sorted({_normalize_pkg_name(pkg) for pkg in discovered if pkg.strip()})
     violations = [pkg for pkg in normalized if pkg in banned_normalized]
-    violations.extend(gpl_ffmpeg_violations)
+    violations.extend(gpl_violations)
 
     if dist_dir is not None:
         violations.extend(_audit_dist_native_libs(dist_dir))
@@ -314,22 +653,22 @@ def _discover_bundled_binaries(
     *,
     env_prefix: Path | None = None,
 ) -> tuple[tuple[Path, str], ...]:
-    """Locate LGPL ffmpeg and conda-forge libsndfile/codec shared libs to bundle."""
+    """Locate LGPL ffmpeg, its shared libs, and libsndfile/codec/PortAudio libs to bundle."""
     prefix = env_prefix if env_prefix is not None else Path(sys.prefix)
     host = detect_host_platform()
     found: list[tuple[Path, str]] = []
-    seen_real: set[Path] = set()
+    seen_dest_entries: set[tuple[str, str]] = set()
 
     def _add(src: Path, dest_dir: str) -> None:
         if not src.is_file():
             return
-        try:
-            real = src.resolve()
-        except OSError:
-            real = src
-        if real in seen_real:
+        lname = src.name.lower()
+        if any(lname.startswith(pfx) for pfx in BANNED_NATIVE_LIB_PREFIXES):
             return
-        seen_real.add(real)
+        key = (dest_dir, src.name)
+        if key in seen_dest_entries:
+            return
+        seen_dest_entries.add(key)
         found.append((src, dest_dir))
 
     # 1. LGPL ffmpeg binary -> bundled into bin/ inside the app directory
@@ -341,18 +680,35 @@ def _discover_bundled_binaries(
     else:
         ffmpeg_candidates.append(prefix / "bin" / "ffmpeg")
 
-    ffmpeg_found = False
+    ffmpeg_path: Path | None = None
+    ffmpeg_from_system_path = False
     for cand in ffmpeg_candidates:
         if cand.is_file():
-            _add(cand, "bin")
-            ffmpeg_found = True
+            ffmpeg_path = cand
             break
-    if not ffmpeg_found and target_platform is host:
+    if ffmpeg_path is None and target_platform is host:
         which_ff = shutil.which("ffmpeg")
         if which_ff:
-            _add(Path(which_ff), "bin")
+            ffmpeg_path = Path(which_ff)
+            ffmpeg_from_system_path = True
 
-    # 2. conda-forge libsndfile + permissive/LGPL codec & PortAudio shared libraries
+    if ffmpeg_path is not None:
+        # Always verify system PATH fallback (and host conda binaries) are LGPL / non-GPL.
+        if ffmpeg_from_system_path or (target_platform is host and env_prefix is None):
+            verify_ffmpeg_binary_lgpl(ffmpeg_path)
+        _add(ffmpeg_path, "bin")
+        # Trace runtime non-system shared library dependencies inside conda prefix on Unix hosts
+        # so bundled bin/ffmpeg (RPATH $ORIGIN/../lib) can resolve libav*/libsw* and transitive
+        # codecs on clean machines without a Pixi/conda install.
+        if target_platform is host and target_platform is not TargetPlatform.WINDOWS:
+            for dep_src, dep_dest in _trace_unix_shared_deps(
+                ffmpeg_path,
+                env_lib_dir=prefix / "lib",
+                target_platform=target_platform,
+            ):
+                _add(dep_src, dep_dest)
+
+    # 2. conda-forge libsndfile + FFmpeg + permissive/LGPL codec & PortAudio shared libraries
     if target_platform is TargetPlatform.WINDOWS:
         lib_dirs = (prefix / "Library" / "bin",)
     else:
@@ -382,7 +738,10 @@ def _discover_bundled_binaries(
             return (2, name)
         return (0, name)
 
-    lower_prefixes = tuple(p.lower() for p in BUNDLED_AUDIO_CODEC_LIB_PREFIXES)
+    codec_prefixes = tuple(p.lower() for p in BUNDLED_AUDIO_CODEC_LIB_PREFIXES)
+    ffmpeg_lib_prefixes = tuple(p.lower() for p in BUNDLED_FFMPEG_LIB_PREFIXES)
+    all_prefixes = codec_prefixes + ffmpeg_lib_prefixes
+
     for lib_dir in lib_dirs:
         if not lib_dir.is_dir():
             continue
@@ -391,11 +750,36 @@ def _discover_bundled_binaries(
             for entry in lib_dir.iterdir()
             if entry.is_file()
             and _is_target_shared_lib(entry.name)
-            and any(entry.name.lower().startswith(pfx) for pfx in lower_prefixes)
+            and any(entry.name.lower().startswith(pfx) for pfx in all_prefixes)
         ]
         candidates.sort(key=lambda p: _shared_lib_priority(p.name))
+        seen_real_non_dlopen: set[Path] = set()
         for entry in candidates:
-            _add(entry, "lib" if target_platform is not TargetPlatform.WINDOWS else ".")
+            lname = entry.name.lower()
+            is_dlopen_runtime = lname.startswith(
+                ("libsndfile", "sndfile", "libportaudio", "portaudio")
+            )
+            is_ffmpeg_lib = any(lname.startswith(pfx) for pfx in ffmpeg_lib_prefixes)
+            # Keep major SONAME (libsndfile.so.1) AND unversioned alias (libsndfile.so /
+            # libportaudio.so) for dlopen()/DT_NEEDED parity, while skipping redundant
+            # full-patch duplicates (e.g. libsndfile.so.1.0.37) once an alias is added.
+            priority = _shared_lib_priority(entry.name)[0]
+            try:
+                real = entry.resolve()
+            except OSError:
+                real = entry
+            if (not is_dlopen_runtime or priority >= 2) and real in seen_real_non_dlopen:
+                continue
+            seen_real_non_dlopen.add(real)
+            if target_platform is TargetPlatform.WINDOWS:
+                if is_ffmpeg_lib:
+                    _add(entry, "bin")
+                else:
+                    # Codec DLLs go to root (Python/soundfile/PortAudio) & bin/ (ffmpeg.exe).
+                    _add(entry, ".")
+                    _add(entry, "bin")
+            else:
+                _add(entry, "lib")
 
     return tuple(found)
 
@@ -405,7 +789,7 @@ def prune_disallowed_bundle_files(
     *,
     target_platform: TargetPlatform,
 ) -> tuple[Path, ...]:
-    """Remove any model weight files or Linux GPL-3 libreadline.so* from a built bundle."""
+    """Remove any model weight files or Linux/macOS GPL-3 libreadline from a built bundle."""
     if not dist_root.is_dir():
         return ()
     removed: list[Path] = []
@@ -414,12 +798,16 @@ def prune_disallowed_bundle_files(
             if match.is_file():
                 match.unlink(missing_ok=True)
                 removed.append(match)
+    excluded_native_patterns: tuple[str, ...] = ()
     if target_platform is TargetPlatform.LINUX:
-        for pattern in EXCLUDED_LINUX_NATIVE_LIBS:
-            for match in sorted(dist_root.rglob(pattern)):
-                if match.is_file() or match.is_symlink():
-                    match.unlink(missing_ok=True)
-                    removed.append(match)
+        excluded_native_patterns = EXCLUDED_LINUX_NATIVE_LIBS
+    elif target_platform is TargetPlatform.MACOS:
+        excluded_native_patterns = EXCLUDED_MACOS_NATIVE_LIBS
+    for pattern in excluded_native_patterns:
+        for match in sorted(dist_root.rglob(pattern)):
+            if match.is_file() or match.is_symlink():
+                match.unlink(missing_ok=True)
+                removed.append(match)
     return tuple(removed)
 
 
@@ -446,15 +834,24 @@ def audit_no_bundled_model_weights(search_roots: Sequence[Path] | None = None) -
 
 
 def _assert_no_onefile_tokens(tokens: Sequence[str]) -> None:
-    for token in tokens:
+    for idx, token in enumerate(tokens):
         lower = token.strip().lower()
         if (
             lower == "--onefile"
             or lower == "-f"
             or lower.startswith("--onefile=")
             or lower.startswith("--onefile-")
+            or lower.startswith("--mode=onefile")
         ):
             raise OnefileForbiddenError(ONEFILE_REJECTION_REASON)
+        if lower == "--mode" and idx + 1 < len(tokens):
+            next_val = tokens[idx + 1].strip().lower()
+            if next_val.startswith("onefile"):
+                raise OnefileForbiddenError(ONEFILE_REJECTION_REASON)
+
+
+def _banned_module_exclusions() -> tuple[str, ...]:
+    return tuple(sorted(set(BANNED_TRACK_B_PACKAGES) | set(BANNED_TRACK_B_CASED_MODULE_ALIASES)))
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +908,7 @@ def _build_nuitka_command(
         cmd.append(f"--include-data-files={src_path}={rel_dest}")
 
     # Explicitly exclude banned Track-B copyleft/non-commercial modules and heavy optional torch
-    for banned in sorted(BANNED_TRACK_B_PACKAGES):
+    for banned in _banned_module_exclusions():
         cmd.append(f"--nofollow-import-to={banned}")
     cmd.append("--nofollow-import-to=torch")
 
@@ -532,6 +929,8 @@ def _build_nuitka_command(
             ]
         )
     elif target_platform is TargetPlatform.MACOS:
+        for excluded_lib in EXCLUDED_MACOS_NATIVE_LIBS:
+            cmd.append(f"--noinclude-dlls={excluded_lib}")
         cmd.extend(
             [
                 "--macos-create-app-bundle",
@@ -603,7 +1002,7 @@ def _build_pyinstaller_onedir_command(
     for ext_mod in NATIVE_EXTENSION_MODULES:
         cmd.append(f"--hidden-import={ext_mod}")
 
-    for banned in sorted(BANNED_TRACK_B_PACKAGES):
+    for banned in _banned_module_exclusions():
         cmd.append(f"--exclude-module={banned}")
     cmd.append("--exclude-module=torch")
 
@@ -636,9 +1035,12 @@ def build_distribution_plan(
     resolved_entry = entry_point if entry_point is not None else (REPO_ROOT / ENTRY_POINT_RELATIVE)
     resolved_python = python_executable if python_executable is not None else sys.executable
     bundled_binaries = _discover_bundled_binaries(target_platform, env_prefix=env_prefix)
-    excluded_native_libs = (
-        EXCLUDED_LINUX_NATIVE_LIBS if target_platform is TargetPlatform.LINUX else ()
-    )
+    if target_platform is TargetPlatform.LINUX:
+        excluded_native_libs: tuple[str, ...] = EXCLUDED_LINUX_NATIVE_LIBS
+    elif target_platform is TargetPlatform.MACOS:
+        excluded_native_libs = EXCLUDED_MACOS_NATIVE_LIBS
+    else:
+        excluded_native_libs = ()
 
     if backend is PackagingBackend.NUITKA:
         command = _build_nuitka_command(
@@ -774,6 +1176,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             onefile=bool(args.onefile),
             extra_args=tuple(unknown),
         )
+        if args.json:
+            sys.stdout.write(json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stdout.write(
+                f"Mashup Studio Multi-File Packaging Plan (Track B Verified)\n"
+                f"  backend:          {plan.backend.value}\n"
+                f"  target_platform:  {plan.target_platform.value}\n"
+                f"  output_dir:       {plan.output_dir}\n"
+                f"  entry_point:      {plan.entry_point}\n"
+                f"  onefile_policy:   FORBIDDEN (--standalone / --onedir only)\n"
+                f"  command:          {' '.join(plan.command)}\n"
+            )
+            if plan.packaging_artifacts:
+                sys.stdout.write(f"  artifacts:        {', '.join(plan.packaging_artifacts)}\n")
+
+        return execute_build_plan(plan, dry_run=bool(args.dry_run))
     except OnefileForbiddenError as err:
         sys.stderr.write(f"ERROR [onefile-forbidden]: {err}\n")
         return 2
@@ -783,23 +1201,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except PackagingError as err:
         sys.stderr.write(f"ERROR [packaging]: {err}\n")
         return 1
-
-    if args.json:
-        sys.stdout.write(json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n")
-    else:
-        sys.stdout.write(
-            f"Mashup Studio Multi-File Packaging Plan (Track B Verified)\n"
-            f"  backend:          {plan.backend.value}\n"
-            f"  target_platform:  {plan.target_platform.value}\n"
-            f"  output_dir:       {plan.output_dir}\n"
-            f"  entry_point:      {plan.entry_point}\n"
-            f"  onefile_policy:   FORBIDDEN (--standalone / --onedir only)\n"
-            f"  command:          {' '.join(plan.command)}\n"
-        )
-        if plan.packaging_artifacts:
-            sys.stdout.write(f"  artifacts:        {', '.join(plan.packaging_artifacts)}\n")
-
-    return execute_build_plan(plan, dry_run=bool(args.dry_run))
 
 
 if __name__ == "__main__":

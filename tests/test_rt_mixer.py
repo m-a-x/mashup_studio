@@ -3227,3 +3227,238 @@ def test_ephemeral_cache_revision_scoped_toggle_and_windows_persistent_replace_c
         assert "c1" in cmix.offline_render_errors
         assert target_p.is_file()
         assert list(corrupt_lock_dir.glob("*.tmp")) == []
+
+
+def test_goal2_slice_a_ring_overflow_slot_recycle_and_validation_fixes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression suite for C1 heap overflow, H1 recycled-slot race, M1 hash skip, M6, and L4."""
+    from typing import Any
+
+    sr = 48_000
+
+    # C1: 64-bit integer wraparound in PySpscRingBuffer::pop and read_headless_capture
+    ring = _rt_audio.SpscRingBuffer(256)
+    payload = np.full((64, 2), 0.25, dtype=np.float32)
+    assert ring.push(payload) == 64
+    popped = ring.pop((1 << 63) + 1)
+    assert popped.shape == (64, 2)
+    assert np.allclose(popped, 0.25)
+
+    with MashupMixer(sample_rate_hz=sr, ring_buffer_frames=2_048) as mixer:
+        mixer.add_lane("t", np.full((sr, 2), 0.2, dtype=np.float32))
+        mixer.play()
+        mixer.step_feeder(max_chunks_per_lane=4)
+        mixer.start_headless_stream(
+            frames_per_buffer=256, realtime_pacing=False, capture_output=True
+        )
+        time.sleep(0.02)
+        captured = mixer.read_headless_capture((1 << 63) + 1)
+        mixer.stop_headless_stream()
+        assert captured.ndim == 2
+        assert captured.shape[1] == 2
+        assert captured.shape[0] <= 65_536
+
+    # H1: Removing active lane & immediately reusing slot mid-playback must not leak or double-skip
+    a_sig = np.full((sr * 2, 2), 0.25, dtype=np.float32)
+    ramp = np.linspace(0.5, 1.0, sr * 2, dtype=np.float32)
+    b_sig = np.ascontiguousarray(np.column_stack((ramp, ramp)), dtype=np.float32)
+    with MashupMixer(sample_rate_hz=sr, max_lanes=1, ring_buffer_frames=4_096) as mixer:
+        mixer.add_lane("lane-a", a_sig)
+        mixer.play()
+        mixer.step_feeder(max_chunks_per_lane=4)
+        _ = mixer.render_block(512)
+        # Deactivate lane-a and simulate an audio callback firing while lane-b's new ring is
+        # swapped BEFORE lane_generation increments (the exact race condition in H1).
+        mixer.engine.configure_lane(0, active=False)
+        swapped, _, _ = mixer.engine.swap_lane_ring_source(
+            0, b_sig[512 : 512 + 2_048].copy(), 512, True, mixer.engine.seek_generation
+        )
+        assert swapped is True
+        # Fade-out callback must NOT adopt b_sig (0.5+) during lane-a's (0.25) fade-out!
+        fade_blk = mixer.render_block(256)
+        assert float(np.max(np.abs(fade_blk))) <= 0.30
+
+        # Now activate lane-b cleanly on slot 0 and verify it was NOT double-skipped!
+        mixer.engine.configure_lane(0, active=True, reset_dsp=True)
+        blk_b = mixer.render_block(512)
+        # Lane B should be aligned at playhead 768 (after fade_blk), NOT double-skipped past 1024
+        assert float(blk_b[-1, 0]) > 0.45
+
+    # M1: _fingerprint_source_slice must NOT run when cache_dir=None
+    with MashupMixer(sample_rate_hz=sr, cache_dir=None) as mixer:
+        fp_calls = 0
+
+        def _spy_fp(*args: object, **kwargs: object) -> str:
+            nonlocal fp_calls
+            fp_calls += 1
+            return "deadbeef"
+
+        monkeypatch.setattr(mixer, "_fingerprint_source_slice", _spy_fp)
+        mixer.add_lane(
+            "stretched",
+            np.zeros((sr // 4, 2), dtype=np.float32),
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+        )
+        assert mixer.wait_for_offline_render("stretched", timeout_s=5.0) is True
+        assert fp_calls == 0
+
+    # M6: Strict int/float validation rejects floats for ints and strings for floats
+    bad_val: Any = 1.5
+    with pytest.raises(ContractValidationError, match="offline_workers"):
+        MashupMixer(sample_rate_hz=sr, offline_workers=bad_val)
+    with pytest.raises(ContractValidationError, match="feeder_chunk_frames"):
+        MashupMixer(sample_rate_hz=sr, feeder_chunk_frames=bad_val)
+    bad_str: Any = "0.0"
+    with pytest.raises(ContractValidationError, match="feeder_poll_interval_s"):
+        MashupMixer(sample_rate_hz=sr, feeder_poll_interval_s=bad_str)
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        with pytest.raises(ContractValidationError, match="master_gain_db"):
+            mixer.set_master_gain_db(bad_str)
+        with pytest.raises(ContractValidationError, match="source frame range"):
+            mixer.add_lane("f", np.zeros((100, 2), dtype=np.float32), source_in_frame=bad_val)
+        with pytest.raises(ContractValidationError, match="max_frames"):
+            mixer.read_headless_capture(-1)
+
+    # L4: Unexpected exception in one lane faults only that lane without killing feeder
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane("bad", np.full((sr, 2), 0.1, dtype=np.float32))
+        mixer.add_lane("good", np.full((sr, 2), 0.4, dtype=np.float32))
+        orig_step = mixer._step_lane_locked
+
+        def _fault_bad(lane: _ManagedLane, max_chunks: int) -> int:
+            if lane.lane_id == "bad":
+                raise TypeError("simulated unexpected lane error")
+            return orig_step(lane, max_chunks)
+
+        monkeypatch.setattr(mixer, "_step_lane_locked", _fault_bad)
+        mixer._step_lanes_for_background_feeder(max_chunks_per_lane=2)
+        assert "bad" in mixer.feeder_errors
+        assert "good" not in mixer.feeder_errors
+
+    # Pass-2 #5 & #12: update_lane_stretch vs close() stays safe; mono export returns 2ch stereo
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mono_1d = np.full(4_096, 0.3, dtype=np.float32)
+        mixer.add_lane("mono-exp", mono_1d, auto_offline_render=False)
+        mixer.swap_lane_offline_buffer("mono-exp", mono_1d)
+        exp_buf = mixer.get_lane_audio_for_export("mono-exp")
+        assert exp_buf is not None
+        assert exp_buf.shape == (4_096, 2)
+        clip_ref = StemClip("mono-exp", "t1", StemKind.OTHER, 4_096)
+        clip_res = mixer.get_lane_audio_slice_for_clip(clip_ref)
+        assert clip_res is not None
+        assert clip_res[0].shape == (4_096, 2)
+
+        # Simulate close() racing right after _get_lane() before lane.lock in update_lane_stretch()
+        orig_get_lane = mixer._get_lane
+
+        def _close_on_get(lid: str) -> _ManagedLane:
+            lane_obj = orig_get_lane(lid)
+            mixer.close()
+            return lane_obj
+
+        monkeypatch.setattr(mixer, "_get_lane", _close_on_get)
+        with pytest.raises(AudioProcessingError, match="closed"):
+            mixer.update_lane_stretch("mono-exp", pitch_shift=PitchShiftSpec(semitone_interval=1))
+
+
+def test_pass3_concurrent_close_guards_swap_wait_and_remove_lane(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-3 #8: swap_lane_offline_buffer, wait_for_offline_render, remove_lane guard _closed."""
+    sr = 48_000
+    clean = np.full((4_096, 2), 0.25, dtype=np.float32)
+    mm_path = write_stem_memmap(tmp_path / "swap_close_guard.f32", clean)
+
+    # 1. swap_lane_offline_buffer racing mid-close (self._closed=True before lane.removed=True)
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane("a", clean, auto_offline_render=False)
+        orig_get_lane = mixer._get_lane
+
+        def _mark_closed_on_get(lid: str) -> _ManagedLane:
+            lane_obj = orig_get_lane(lid)
+            mixer._closed = True
+            return lane_obj
+
+        monkeypatch.setattr(mixer, "_get_lane", _mark_closed_on_get)
+        with pytest.raises(AudioProcessingError, match="closed"):
+            mixer.swap_lane_offline_buffer("a", mm_path)
+        assert mixer._lanes["a"].pending_offline_swap is None
+        # Reset _closed so context manager close() cleans up properly
+        mixer._closed = False
+
+    # 2. swap_lane_offline_buffer racing completed close() raises AudioProcessingError, not KeyError
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane("a", clean, auto_offline_render=False)
+        orig_get_lane = mixer._get_lane
+
+        def _full_close_on_get(lid: str) -> _ManagedLane:
+            lane_obj = orig_get_lane(lid)
+            mixer.close()
+            return lane_obj
+
+        monkeypatch.setattr(mixer, "_get_lane", _full_close_on_get)
+        with pytest.raises(AudioProcessingError, match="closed"):
+            mixer.swap_lane_offline_buffer("a", clean)
+
+    # 3. wait_for_offline_render racing mid-close returns False without applying pending swap
+    from mashup_studio.mixer import _PendingOfflineSwap
+
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane(
+            "w",
+            clean,
+            pitch_shift=PitchShiftSpec(semitone_interval=1),
+            auto_offline_render=False,
+        )
+        lane_w = mixer._lanes["w"]
+        lane_w.pending_offline_swap = _PendingOfflineSwap(
+            revision=lane_w.render_revision,
+            audio=clean,
+            memmap_path=None,
+            owned_cache_file=False,
+            owned_mmap_handle=False,
+        )
+        apply_calls = 0
+        orig_apply = mixer._try_apply_pending_offline_swap_locked
+
+        def _spy_apply(lane: _ManagedLane) -> bool:
+            nonlocal apply_calls
+            apply_calls += 1
+            return orig_apply(lane)
+
+        monkeypatch.setattr(mixer, "_try_apply_pending_offline_swap_locked", _spy_apply)
+        orig_get_lane = mixer._get_lane
+
+        def _mark_closed_on_wait(lid: str) -> _ManagedLane:
+            lane_obj = orig_get_lane(lid)
+            mixer._closed = True
+            return lane_obj
+
+        monkeypatch.setattr(mixer, "_get_lane", _mark_closed_on_wait)
+        assert mixer.wait_for_offline_render("w", timeout_s=1.0) is False
+        assert apply_calls == 0
+        mixer._closed = False
+
+    # 4. remove_lane racing mid-close after outer _require_open() before acquiring _lanes_lock
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane("r", clean, auto_offline_render=False)
+        req_calls = 0
+        orig_require_open = mixer._require_open
+
+        def _flip_closed_after_outer_check() -> None:
+            nonlocal req_calls
+            req_calls += 1
+            orig_require_open()
+            if req_calls == 1:
+                # Simulate close() setting _closed=True before remove_lane acquires _lanes_lock
+                mixer._closed = True
+
+        monkeypatch.setattr(mixer, "_require_open", _flip_closed_after_outer_check)
+        with pytest.raises(AudioProcessingError, match="closed"):
+            mixer.remove_lane("r")
+        assert req_calls == 2
+        assert "r" in mixer._lanes
+        assert mixer._lanes["r"].removed is False
+        mixer._closed = False

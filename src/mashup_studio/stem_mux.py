@@ -15,6 +15,7 @@ Implements :class:`mashup_studio.contracts.StemContainerMuxer` under Licensing T
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -24,7 +25,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, BinaryIO, Final
 
 import numpy as np
 import soundfile
@@ -46,6 +47,9 @@ _NI_STEM_FORMAT_VERSION: Final[int] = 1
 _CHUNK_CONTAINER_TYPES: Final[frozenset[bytes]] = frozenset({b"trak", b"mdia", b"minf", b"stbl"})
 _UINT32_MAX: Final[int] = 0xFFFFFFFF
 _MAX_OFFSET_FIXPOINT_ITERS: Final[int] = 4
+_STREAM_COPY_CHUNK_BYTES: Final[int] = 1_048_576
+_FFMPEG_MUX_TIMEOUT_SECONDS: Final[float] = 600.0
+_ITUNES_MEAN: Final[str] = "com.apple.iTunes"
 
 _DEFAULT_NI_MASTERING_DSP: Final[dict[str, dict[str, object]]] = {
     "compressor": {
@@ -147,9 +151,195 @@ def _pack_box(box_type: bytes, payload: bytes) -> bytes:
 
 def _build_mdir_hdlr_box() -> bytes:
     """Build a valid ISO BMFF ``hdlr`` FullBox with Apple ``mdir`` metadata handler."""
-    # FullBox header (4B zero) + pre_defined (4B zero) + handler_type (4B) + reserved (12B) + NUL
-    payload = struct.pack(">II4s12s", 0, 0, b"mdir", b"\x00" * 12) + b"\x00"
+    # FullBox header (4B zero) + pre_defined (4B zero) + handler_type (4B 'mdir')
+    # + manufacturer (4B 'appl') + reserved (8B zero) + NUL terminator
+    payload = struct.pack(">II4s4s8s", 0, 0, b"mdir", b"appl", b"\x00" * 8) + b"\x00"
     return _pack_box(b"hdlr", payload)
+
+
+def _pack_ilst_data_box(data_type: int, value_bytes: bytes) -> bytes:
+    return _pack_box(b"data", struct.pack(">II", data_type, 0) + value_bytes)
+
+
+def _pack_itunes_freeform_atom(name: str, value: str, *, mean: str = _ITUNES_MEAN) -> bytes:
+    mean_box = _pack_box(b"mean", b"\x00\x00\x00\x00" + mean.encode("utf-8"))
+    name_box = _pack_box(b"name", b"\x00\x00\x00\x00" + name.encode("utf-8"))
+    data_box = _pack_ilst_data_box(1, value.encode("utf-8"))
+    return _pack_box(b"----", mean_box + name_box + data_box)
+
+
+def _build_apple_ilst_items(
+    *,
+    title: str | None = None,
+    artist: str | None = None,
+    bpm: float | None = None,
+    key_text: str | None = None,
+) -> tuple[list[bytes], set[bytes], set[str]]:
+    """Build standard Apple ``mdir`` ``ilst`` atoms (©nam, ©ART, tmpo, ----:iTunes)."""
+    items: list[bytes] = []
+    replaced_types: set[bytes] = set()
+    replaced_freeform: set[str] = set()
+
+    if title:
+        items.append(_pack_box(b"\xa9nam", _pack_ilst_data_box(1, title.encode("utf-8"))))
+        replaced_types.add(b"\xa9nam")
+    if artist:
+        items.append(_pack_box(b"\xa9ART", _pack_ilst_data_box(1, artist.encode("utf-8"))))
+        replaced_types.add(b"\xa9ART")
+    if bpm is not None:
+        tmpo_int = max(0, min(65_535, round(float(bpm))))
+        items.append(_pack_box(b"tmpo", _pack_ilst_data_box(21, struct.pack(">H", tmpo_int))))
+        replaced_types.add(b"tmpo")
+        bpm_str = _format_bpm_tag(bpm)
+        items.append(_pack_itunes_freeform_atom("bpm", bpm_str))
+        replaced_freeform.add("bpm")
+    if key_text:
+        items.append(_pack_itunes_freeform_atom("initialkey", key_text))
+        items.append(_pack_itunes_freeform_atom("initial_key", key_text))
+        replaced_freeform.update({"initialkey", "initial_key"})
+
+    return items, replaced_types, replaced_freeform
+
+
+def _extract_freeform_name(item_box: _Mp4Box) -> str | None:
+    if item_box.box_type != b"----":
+        return None
+    try:
+        sub_boxes = _parse_boxes(item_box.payload)
+    except AudioProcessingError:
+        return None
+    name_box = next((b for b in sub_boxes if b.box_type == b"name"), None)
+    if name_box is None or len(name_box.payload) <= 4:
+        return None
+    return name_box.payload[4:].decode("utf-8", errors="replace").strip().lower() or None
+
+
+def _merge_apple_ilst_box(
+    existing_ilst: _Mp4Box | None,
+    *,
+    new_items: Sequence[bytes],
+    replaced_types: set[bytes],
+    replaced_freeform: set[str],
+) -> bytes:
+    kept: list[bytes] = []
+    if existing_ilst is not None:
+        for item in _parse_boxes(existing_ilst.payload):
+            if item.box_type in (b"free", b"skip"):
+                continue
+            if item.box_type in replaced_types:
+                continue
+            if item.box_type == b"----":
+                ff_name = _extract_freeform_name(item)
+                if ff_name is not None and ff_name in replaced_freeform:
+                    continue
+            kept.append(item.raw)
+    kept.extend(new_items)
+    return _pack_box(b"ilst", b"".join(kept))
+
+
+def _is_mdir_hdlr(hdlr_box: _Mp4Box) -> bool:
+    return len(hdlr_box.payload) >= 12 and hdlr_box.payload[8:12] == b"mdir"
+
+
+@dataclass(frozen=True, slots=True)
+class _TopLevelBoxRef:
+    box_type: bytes
+    start: int
+    end: int
+    header_size: int
+
+
+def _scan_top_level_boxes(fh: BinaryIO, file_size: int) -> list[_TopLevelBoxRef]:
+    """Stream-scan top-level MP4 box headers without loading large ``mdat`` payloads."""
+    if file_size < 8:
+        raise AudioProcessingError(
+            f"File is too small to be a valid MP4 container ({file_size} bytes)."
+        )
+    refs: list[_TopLevelBoxRef] = []
+    pos = 0
+    while pos < file_size:
+        if pos + 8 > file_size:
+            raise AudioProcessingError(
+                f"Truncated ISO BMFF box header at offset {pos} (total {file_size} bytes)."
+            )
+        fh.seek(pos)
+        header8 = fh.read(8)
+        if len(header8) != 8:
+            raise AudioProcessingError(f"Truncated ISO BMFF box header at offset {pos}.")
+        size32, box_type = struct.unpack(">I4s", header8)
+        if size32 == 1:
+            if pos + 16 > file_size:
+                raise AudioProcessingError(
+                    f"Truncated extended ISO BMFF box header at offset {pos}."
+                )
+            ext8 = fh.read(8)
+            if len(ext8) != 8:
+                raise AudioProcessingError(
+                    f"Truncated extended ISO BMFF box header at offset {pos}."
+                )
+            (size64,) = struct.unpack(">Q", ext8)
+            header_size = 16
+            box_size = int(size64)
+        elif size32 == 0:
+            header_size = 8
+            box_size = file_size - pos
+        else:
+            header_size = 8
+            box_size = int(size32)
+
+        if box_size < header_size or pos + box_size > file_size:
+            raise AudioProcessingError(
+                f"Invalid ISO BMFF box {box_type!r} size {box_size} at offset {pos} "
+                f"(container size {file_size})."
+            )
+        end = pos + box_size
+        refs.append(_TopLevelBoxRef(box_type=box_type, start=pos, end=end, header_size=header_size))
+        pos = end
+    return refs
+
+
+def _read_moov_box_from_file(target: Path) -> tuple[_Mp4Box, int]:
+    """Read ONLY the top-level ``moov`` box from ``target`` without loading ``mdat``."""
+    if not target.is_file():
+        raise AudioProcessingError(f"MP4 file does not exist: {target}")
+    file_size = target.stat().st_size
+    with target.open("rb") as fh:
+        refs = _scan_top_level_boxes(fh, file_size)
+        moov_ref = next((ref for ref in refs if ref.box_type == b"moov"), None)
+        if moov_ref is None:
+            raise AudioProcessingError(f"MP4 container is missing a top-level 'moov' box: {target}")
+        fh.seek(moov_ref.start)
+        moov_raw = fh.read(moov_ref.end - moov_ref.start)
+        if len(moov_raw) != (moov_ref.end - moov_ref.start):
+            raise AudioProcessingError(f"Failed to read full 'moov' box from {target}.")
+    return (
+        _Mp4Box(
+            box_type=b"moov",
+            start=moov_ref.start,
+            end=moov_ref.end,
+            header_size=moov_ref.header_size,
+            raw=moov_raw,
+        ),
+        file_size,
+    )
+
+
+def _stream_copy_range(
+    src_fh: BinaryIO,
+    dst_fh: BinaryIO,
+    start: int,
+    length: int,
+) -> None:
+    if length <= 0:
+        return
+    src_fh.seek(start)
+    remaining = length
+    while remaining > 0:
+        block = src_fh.read(min(_STREAM_COPY_CHUNK_BYTES, remaining))
+        if not block:
+            raise AudioProcessingError("Unexpected EOF while streaming MP4 container data.")
+        dst_fh.write(block)
+        remaining -= len(block)
 
 
 def _try_parse_boxes_exact(data: bytes) -> list[_Mp4Box] | None:
@@ -272,10 +462,21 @@ def _build_updated_moov(
     stem_json_bytes: bytes,
     *,
     old_moov_end: int,
+    title: str | None = None,
+    artist: str | None = None,
+    bpm: float | None = None,
+    key_text: str | None = None,
 ) -> bytes:
-    """Inject/replace ``udta -> meta -> stem`` inside ``moov`` and patch chunk offsets."""
+    """Inject/replace ``udta -> meta -> stem`` and Apple ``mdir`` ``ilst`` tags in ``moov``."""
     moov_children = _parse_boxes(moov_box.payload)
     stem_box_bytes = _pack_box(b"stem", stem_json_bytes)
+    new_ilst_items, replaced_types, replaced_freeform = _build_apple_ilst_items(
+        title=title,
+        artist=artist,
+        bpm=bpm,
+        key_text=key_text,
+    )
+    has_apple_tags = bool(new_ilst_items)
 
     new_moov_children: list[bytes] = []
     udta_found = False
@@ -297,24 +498,59 @@ def _build_updated_moov(
 
             meta_found = True
             version_flags, meta_children = _split_meta_payload(uchild.payload)
-            filtered_meta = [mc for mc in meta_children if mc.box_type != b"stem"]
-            has_hdlr = any(mc.box_type == b"hdlr" for mc in filtered_meta)
+            existing_hdlr = next((mc for mc in meta_children if mc.box_type == b"hdlr"), None)
+            existing_ilst = next((mc for mc in meta_children if mc.box_type == b"ilst"), None)
+
             meta_parts: list[bytes] = []
-            if not has_hdlr:
+            if existing_hdlr is not None and _is_mdir_hdlr(existing_hdlr):
+                meta_parts.append(existing_hdlr.raw)
+                keep_existing_ilst = True
+            elif has_apple_tags or existing_hdlr is None:
+                # Standard NI Traktor / Mixxx / Apple mdir handler inside moov/udta/meta
                 meta_parts.append(_build_mdir_hdlr_box())
-            meta_parts.extend(mc.raw for mc in filtered_meta)
+                keep_existing_ilst = existing_hdlr is None
+            else:
+                meta_parts.append(existing_hdlr.raw)
+                keep_existing_ilst = True
+
+            for mc in meta_children:
+                if mc.box_type in (b"hdlr", b"stem", b"ilst"):
+                    continue
+                if has_apple_tags and mc.box_type == b"keys":
+                    continue
+                meta_parts.append(mc.raw)
+
+            if has_apple_tags:
+                meta_parts.append(
+                    _merge_apple_ilst_box(
+                        existing_ilst if keep_existing_ilst else None,
+                        new_items=new_ilst_items,
+                        replaced_types=replaced_types,
+                        replaced_freeform=replaced_freeform,
+                    )
+                )
+            elif existing_ilst is not None:
+                meta_parts.append(existing_ilst.raw)
+
             meta_parts.append(stem_box_bytes)
             new_udta_children.append(_pack_box(b"meta", version_flags + b"".join(meta_parts)))
 
         if not meta_found:
-            meta_payload = b"\x00\x00\x00\x00" + _build_mdir_hdlr_box() + stem_box_bytes
-            new_udta_children.append(_pack_box(b"meta", meta_payload))
+            meta_parts = [_build_mdir_hdlr_box()]
+            if has_apple_tags:
+                meta_parts.append(_pack_box(b"ilst", b"".join(new_ilst_items)))
+            meta_parts.append(stem_box_bytes)
+            new_udta_children.append(_pack_box(b"meta", b"\x00\x00\x00\x00" + b"".join(meta_parts)))
 
         new_moov_children.append(_pack_box(b"udta", b"".join(new_udta_children)))
 
     if not udta_found:
-        meta_payload = b"\x00\x00\x00\x00" + _build_mdir_hdlr_box() + stem_box_bytes
-        udta_box = _pack_box(b"udta", _pack_box(b"meta", meta_payload))
+        meta_parts = [_build_mdir_hdlr_box()]
+        if has_apple_tags:
+            meta_parts.append(_pack_box(b"ilst", b"".join(new_ilst_items)))
+        meta_parts.append(stem_box_bytes)
+        meta_box = _pack_box(b"meta", b"\x00\x00\x00\x00" + b"".join(meta_parts))
+        udta_box = _pack_box(b"udta", meta_box)
         new_moov_children.append(udta_box)
 
     old_moov_size = moov_box.end - moov_box.start
@@ -425,33 +661,33 @@ def _normalize_stem_json_bytes(
 def inject_ni_stem_atom(
     mp4_path: Path,
     stem_metadata_json: str | bytes | Mapping[str, object],
+    *,
+    title: str | None = None,
+    artist: str | None = None,
+    bpm: float | None = None,
+    key_text: str | None = None,
 ) -> None:
     """Inject or update the Native Instruments ``stem`` atom inside an MP4/M4A file.
 
-    Writes ``moov -> udta -> meta -> stem`` in pure Python (zero ``mutagen``),
-    preserving ``meta`` FullBox headers, adjusting ``stco``/``co64`` chunk offsets
-    whenever ``moov`` precedes ``mdat``, and replacing ``mp4_path`` atomically.
+    Writes ``moov -> udta -> meta -> stem`` (and optional standard Apple ``mdir`` ``ilst``
+    tags ``©nam``, ``©ART``, ``tmpo``, ``----:com.apple.iTunes:initialkey``) in pure Python
+    with zero ``mutagen``, streams media bodies (``mdat``) in bounded chunks without copying
+    entire multi-hundred-MB containers into RAM, adjusts ``stco``/``co64`` chunk offsets
+    whenever ``moov`` precedes ``mdat``, and replaces ``mp4_path`` atomically.
     """
     target = Path(mp4_path)
-    if not target.is_file():
-        raise AudioProcessingError(f"MP4 file does not exist: {target}")
-
     json_bytes = _normalize_stem_json_bytes(stem_metadata_json)
-    raw = target.read_bytes()
-    if len(raw) < 8:
-        raise AudioProcessingError(f"File is too small to be a valid MP4 container: {target}")
-
-    top_boxes = _parse_boxes(raw)
-    moov_box = next((box for box in top_boxes if box.box_type == b"moov"), None)
-    if moov_box is None:
-        raise AudioProcessingError(f"MP4 container is missing a top-level 'moov' box: {target}")
+    moov_box, file_size = _read_moov_box_from_file(target)
 
     patched_moov = _build_updated_moov(
         moov_box,
         json_bytes,
         old_moov_end=moov_box.end,
+        title=title,
+        artist=artist,
+        bpm=bpm,
+        key_text=key_text,
     )
-    output_bytes = raw[: moov_box.start] + patched_moov + raw[moov_box.end :]
 
     tmp_fd, tmp_name = tempfile.mkstemp(
         dir=target.parent,
@@ -460,14 +696,20 @@ def inject_ni_stem_atom(
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(tmp_fd, "wb") as handle:
-            handle.write(output_bytes)
-            handle.flush()
-            os.fsync(handle.fileno())
+        with os.fdopen(tmp_fd, "wb") as dst_fh:
+            tmp_fd = -1
+            with target.open("rb") as src_fh:
+                _stream_copy_range(src_fh, dst_fh, 0, moov_box.start)
+                dst_fh.write(patched_moov)
+                _stream_copy_range(src_fh, dst_fh, moov_box.end, file_size - moov_box.end)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
         os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        if tmp_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(tmp_fd)
+        tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -538,6 +780,8 @@ def _extract_tags_from_meta_box(meta_box: _Mp4Box) -> dict[str, str]:
     tags: dict[str, str] = {}
 
     for item in _parse_boxes(ilst_box.payload):
+        if item.box_type in (b"free", b"skip"):
+            continue
         sub_boxes = _parse_boxes(item.payload)
         data_box = next((b for b in sub_boxes if b.box_type == b"data"), None)
         if data_box is None:
@@ -557,10 +801,17 @@ def _extract_tags_from_meta_box(meta_box: _Mp4Box) -> dict[str, str]:
                 tag_name = name_box.payload[4:].decode("utf-8", errors="replace").strip().lower()
                 if tag_name:
                     tags[tag_name] = decoded_val
+                    if tag_name == "initialkey" and "initial_key" not in tags:
+                        tags["initial_key"] = decoded_val
+                    elif tag_name == "initial_key" and "initialkey" not in tags:
+                        tags["initialkey"] = decoded_val
             continue
 
         mapped_name = _APPLE_ILST_TAG_NAMES.get(item.box_type)
         if mapped_name is not None:
+            # Do not let integer Apple 'tmpo' overwrite an explicit fractional freeform 'bpm'
+            if item.box_type == b"tmpo" and "bpm" in tags:
+                continue
             tags[mapped_name] = decoded_val
 
     return tags
@@ -570,21 +821,10 @@ def read_stem_container_tags(mp4_path: Path) -> dict[str, str]:
     """Read container-level metadata tags from an MP4/M4A/``.stem`` file in pure Python.
 
     Inspects ISO BMFF ``moov -> meta`` and ``moov -> udta -> meta`` boxes (supporting
-    both ``mdta`` ``keys``/``ilst`` metadata written with ``-movflags +use_metadata_tags``
-    and classic Apple ``ilst`` atoms) with ZERO ``mutagen`` dependency.
+    both classic Apple ``mdir`` ``ilst`` atoms and ``mdta`` ``keys``/``ilst`` metadata)
+    without loading ``mdat`` payloads and with ZERO ``mutagen`` dependency.
     """
-    target = Path(mp4_path)
-    if not target.is_file():
-        raise AudioProcessingError(f"MP4 file does not exist: {target}")
-
-    raw = target.read_bytes()
-    if len(raw) < 8:
-        raise AudioProcessingError(f"File is too small to be a valid MP4 container: {target}")
-
-    top_boxes = _parse_boxes(raw)
-    moov_box = next((box for box in top_boxes if box.box_type == b"moov"), None)
-    if moov_box is None:
-        raise AudioProcessingError(f"MP4 container has no 'moov' box: {target}")
+    moov_box, _file_size = _read_moov_box_from_file(Path(mp4_path))
 
     tags: dict[str, str] = {}
     moov_children = _parse_boxes(moov_box.payload)
@@ -601,14 +841,7 @@ def read_stem_container_tags(mp4_path: Path) -> dict[str, str]:
 def read_ni_stem_metadata(mp4_path: Path) -> dict[str, object]:
     """Read and parse the Native Instruments ``stem`` JSON atom from an MP4/M4A file."""
     target = Path(mp4_path)
-    if not target.is_file():
-        raise AudioProcessingError(f"MP4 file does not exist: {target}")
-
-    raw = target.read_bytes()
-    top_boxes = _parse_boxes(raw)
-    moov_box = next((box for box in top_boxes if box.box_type == b"moov"), None)
-    if moov_box is None:
-        raise AudioProcessingError(f"MP4 container has no 'moov' box: {target}")
+    moov_box, _file_size = _read_moov_box_from_file(target)
 
     udta_box = next(
         (box for box in _parse_boxes(moov_box.payload) if box.box_type == b"udta"),
@@ -737,6 +970,16 @@ def mux_stems(
                 f"{frame_count} frames, {label!r} has {buf.shape[0]} frames."
             )
 
+    # Reject embedded NUL bytes in metadata strings before invoking ffmpeg subprocess
+    for field_name, text_val in (
+        ("title", request.title),
+        ("artist", request.artist),
+        ("key_text", request.key_text),
+        *((f"stem_specs[{i}].name", label) for i, (label, _) in enumerate(stream_pairs)),
+    ):
+        if isinstance(text_val, str) and "\x00" in text_val:
+            raise AudioProcessingError(f"Metadata field {field_name!r} must not contain NUL bytes.")
+
     output_path = Path(request.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     stem_json = build_ni_stem_metadata_json(request.stem_specs)
@@ -754,7 +997,7 @@ def mux_stems(
             wav_paths.append(wav_path)
 
         staged_output = tmp_dir / f"staged_{output_path.name}"
-        cmd: list[str] = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+        cmd: list[str] = [ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
         for wav_path in wav_paths:
             cmd.extend(["-i", str(wav_path)])
 
@@ -779,19 +1022,28 @@ def mux_stems(
         for idx, (stream_title, _) in enumerate(stream_pairs):
             cmd.extend([f"-metadata:s:a:{idx}", f"handler_name={stream_title}"])
 
-        # Container-level metadata (preserved via +use_metadata_tags mdta keys/ilst)
-        if request.title:
-            cmd.extend(["-metadata", f"title={request.title}"])
-        if request.artist:
-            cmd.extend(["-metadata", f"artist={request.artist}"])
-        if request.bpm is not None:
-            cmd.extend(["-metadata", f"bpm={_format_bpm_tag(request.bpm)}"])
-        if request.key_text:
-            cmd.extend(["-metadata", f"initial_key={request.key_text}"])
+        # Use standard +faststart (NOT +use_metadata_tags) so moov/udta/meta preserves Apple
+        # 'mdir' handler; standard Apple ilst atoms + NI 'stem' box are injected cleanly below.
+        cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(staged_output)])
 
-        cmd.extend(["-movflags", "+faststart+use_metadata_tags", "-f", "mp4", str(staged_output)])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_FFMPEG_MUX_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise AudioProcessingError(
+                f"ffmpeg timed out after {_FFMPEG_MUX_TIMEOUT_SECONDS:.0f}s while muxing "
+                f"5-stream .stem container {output_path.name}."
+            ) from err
+        except (OSError, ValueError) as err:
+            raise AudioProcessingError(
+                f"Failed to invoke ffmpeg while muxing 5-stream .stem container: {err}"
+            ) from err
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0 or not staged_output.is_file():
             stderr = proc.stderr.strip() or "(no stderr output)"
             raise AudioProcessingError(
@@ -799,8 +1051,15 @@ def mux_stems(
                 f"{stderr}"
             )
 
-        # Inject Native Instruments 'stem' atom and patch stco/co64 offsets before publishing
-        inject_ni_stem_atom(staged_output, stem_json)
+        # Inject standard Apple mdir ilst atoms + NI 'stem' box and patch stco/co64 offsets
+        inject_ni_stem_atom(
+            staged_output,
+            stem_json,
+            title=request.title or None,
+            artist=request.artist or None,
+            bpm=request.bpm,
+            key_text=request.key_text or None,
+        )
         os.replace(staged_output, output_path)
 
     return output_path

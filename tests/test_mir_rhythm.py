@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import math
 import struct
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -44,6 +45,7 @@ from mashup_studio.mir_rhythm import (
     BeatThisBackend,
     BeatThisTracker,
     BeatThisVariant,
+    DecodedBeatEvents,
     GridMultiplier,
     apply_grid_multiplier,
     build_beat_grid_from_events,
@@ -62,7 +64,6 @@ from mashup_studio.mir_rhythm import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
     from numpy.typing import NDArray
 
@@ -1261,7 +1262,25 @@ def test_grid_multiplier_two_thirds_triplet_rescaling_and_variable_tempo() -> No
 
 
 def test_grid_multiplier_preserves_pickup_bar1_anchor_and_rejects_out_of_range() -> None:
-    # 2 pickup beats before Bar 1 Beat 1 at 120 BPM
+    # 1 pickup beat before Bar 1 Beat 1 at 120 BPM stays sub-bar across x2, /2, /3x2
+    single_pickup = _make_grid(
+        bpm=120.0,
+        num_beats=14,
+        sample_rate_hz=48_000,
+        pickup_count=1,
+        start_time_s=0.25,
+    )
+    single_anchor = single_pickup.first_downbeat_frame
+    assert single_anchor == round(0.75 * 48_000)
+
+    for mult in (GridMultiplier.DOUBLE, GridMultiplier.HALF, GridMultiplier.TWO_THIRDS):
+        transformed = apply_grid_multiplier(single_pickup, mult)
+        _assert_beat_grid_invariants(transformed)
+        assert transformed.first_downbeat_frame == single_anchor
+        assert any(b.sample_frame == single_anchor and b.is_downbeat for b in transformed.beats)
+
+    # 2 pickup beats before Bar 1 Beat 1: HALF & TWO_THIRDS keep anchor as first downbeat;
+    # DOUBLE expands 2 pickup beats into a full 4-beat Bar 0 before the preserved Bar 1 anchor!
     with_pickup = _make_grid(
         bpm=120.0,
         num_beats=14,
@@ -1272,11 +1291,18 @@ def test_grid_multiplier_preserves_pickup_bar1_anchor_and_rejects_out_of_range()
     anchor_frame = with_pickup.first_downbeat_frame
     assert anchor_frame == round(1.25 * 48_000)
 
-    for mult in (GridMultiplier.DOUBLE, GridMultiplier.HALF, GridMultiplier.TWO_THIRDS):
+    for mult in (GridMultiplier.HALF, GridMultiplier.TWO_THIRDS):
         transformed = apply_grid_multiplier(with_pickup, mult)
         _assert_beat_grid_invariants(transformed)
         assert transformed.first_downbeat_frame == anchor_frame
         assert any(b.sample_frame == anchor_frame and b.is_downbeat for b in transformed.beats)
+
+    doubled_pickup = apply_grid_multiplier(with_pickup, GridMultiplier.DOUBLE)
+    _assert_beat_grid_invariants(doubled_pickup)
+    assert any(b.sample_frame == anchor_frame and b.is_downbeat for b in doubled_pickup.beats)
+    assert [b.beat_in_bar for b in doubled_pickup.beats[:8]] == [1, 2, 3, 4, 1, 2, 3, 4]
+    assert [b.bar_index for b in doubled_pickup.beats[:8]] == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert doubled_pickup.beats[4].sample_frame == anchor_frame
 
     # Fold with pickup beats preserves Bar-1 anchor
     folded_90_180 = fold_beat_grid_to_preset(
@@ -1552,3 +1578,274 @@ def test_decode_audio_file_downmixes_6ch_surround_and_decodes_m4a_via_ffmpeg(
         assert decoded_m4a.audio.shape == (n_frames, 2)
         assert decoded_m4a.sample_rate_hz == sr
         assert float(np.max(np.abs(decoded_m4a.audio))) > 0.3
+
+
+def test_h1_ffmpeg_decode_colon_filename_native_rate_mono_and_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-1: ffmpeg fallback handles colons, preserves native SR/channels, & reports stderr."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+
+    sr = 44_100
+    n_frames = sr // 2
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    mono = (0.35 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    src_wav = tmp_path / "src_mono_44k.wav"
+    soundfile.write(str(src_wav), mono, sr, subtype="PCM_16")
+
+    colon_m4a = tmp_path / "12:30_mix.m4a"
+    enc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(src_wav),
+            "-c:a",
+            "alac",
+            str(colon_m4a),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert enc.returncode == 0, f"ffmpeg ALAC encode failed: {enc.stderr}"
+
+    # Native 44.1 kHz mono preserved when requesting 44.1 kHz (and source metadata exact at 48 kHz)
+    decoded = decode_audio_file(colon_m4a, target_sample_rate_hz=44_100)
+    assert decoded.source_sample_rate_hz == sr
+    assert decoded.sample_rate_hz == sr
+    assert decoded.channels == 1
+    assert decoded.audio.shape == (n_frames, 1)
+    assert decoded.source_frames == n_frames
+    assert float(np.max(np.abs(decoded.audio))) > 0.25
+
+    decoded_48k = decode_audio_file(colon_m4a, target_sample_rate_hz=48_000)
+    assert decoded_48k.source_sample_rate_hz == 44_100
+    assert decoded_48k.sample_rate_hz == 48_000
+    assert decoded_48k.channels == 1
+
+    # Corrupt .m4a surfaces ffmpeg stderr diagnostics in AudioProcessingError
+    corrupt_m4a = tmp_path / "corrupt.m4a"
+    corrupt_m4a.write_bytes(b"not valid m4a payload")
+    with pytest.raises(AudioProcessingError, match="ffmpeg"):
+        decode_audio_file(corrupt_m4a, target_sample_rate_hz=44_100)
+
+    # Subprocess timeout surfaces clear diagnostic instead of generic decode error
+    from typing import Any
+
+    real_run: Any = subprocess.run
+
+    def _timeout_ffmpeg(cmd: Sequence[str], *args: object, **kwargs: object) -> object:
+        if cmd and Path(str(cmd[0])).name.startswith("ffmpeg"):
+            raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=120.0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_ffmpeg)
+    with pytest.raises(AudioProcessingError, match="timed out"):
+        decode_audio_file(colon_m4a, target_sample_rate_hz=44_100)
+
+
+def test_h2_beats_per_bar_validation_rejects_invalid_values() -> None:
+    """H-2: beats_per_bar rejects <= 0, > 16, and bool values cleanly."""
+    events = DecodedBeatEvents(
+        beat_times_seconds=(0.0, 0.5, 1.0, 1.5),
+        beat_confidences=(0.9, 0.9, 0.9, 0.9),
+        downbeat_indices=(0,),
+        downbeat_confidences=(0.95,),
+    )
+    for bad_bpb in (0, -4, 17, True, False):
+        with pytest.raises(ContractValidationError, match="beats_per_bar"):
+            build_beat_grid_from_events(
+                events,
+                sample_rate_hz=48_000,
+                total_frames=96_000,
+                beats_per_bar=bad_bpb,
+            )
+
+
+def test_h3_pickup_beats_ge_beats_per_bar_emits_clean_bars_no_duplicate_beat_2() -> None:
+    """H-3: >= beats_per_bar pre-downbeat beats backfill full bars with valid 1..N markers."""
+    sr = 48_000
+    # 6 beats before the declared downbeat at index 6 (t=3.0 s) in 4/4 time
+    beat_times = tuple(0.5 * i for i in range(14))
+    events = DecodedBeatEvents(
+        beat_times_seconds=beat_times,
+        beat_confidences=(0.9,) * len(beat_times),
+        downbeat_indices=(6, 10),
+        downbeat_confidences=(0.95, 0.95),
+    )
+    grid = build_beat_grid_from_events(
+        events,
+        sample_rate_hz=sr,
+        total_frames=sr * 8,
+        beats_per_bar=4,
+    )
+    _assert_beat_grid_invariants(grid)
+    # Index 0,1 = bar 0 beats 3,4; index 2,3,4,5 = bar 1 beats 1,2,3,4; index 6 = bar 2 beat 1
+    assert [b.beat_in_bar for b in grid.beats[:10]] == [3, 4, 1, 2, 3, 4, 1, 2, 3, 4]
+    assert [b.bar_index for b in grid.beats[:10]] == [0, 0, 1, 1, 1, 1, 2, 2, 2, 2]
+    assert [b.is_downbeat for b in grid.beats[:10]] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_h4_onnx_session_and_beat_tracker_enforce_track_b_licensing(tmp_path: Path) -> None:
+    """H-4: ONNX session creation and BeatThisTracker enforce full Track-B model policy."""
+    onnx_bytes = _build_real_beat_this_onnx_bytes()
+
+    for banned_name in ("becruily_beat.onnx", "htdemucs_v4.onnx", "madmom_rnn.onnx"):
+        banned_path = tmp_path / banned_name
+        banned_path.write_bytes(onnx_bytes)
+        with pytest.raises(LicenseComplianceError):
+            create_onnx_inference_session(banned_path, prefer_gpu=False)
+        with pytest.raises(LicenseComplianceError):
+            BeatThisTracker(
+                backend=BeatThisBackend.ONNX,
+                model_path=banned_path,
+                prefer_gpu=False,
+            )
+
+    # GPL code_license rejected even with MIT weights_tier
+    safe_path = tmp_path / "custom_beat_model.onnx"
+    safe_path.write_bytes(onnx_bytes)
+    sha = hashlib.sha256(onnx_bytes).hexdigest()
+    gpl_code_ref = ModelCheckpointRef(
+        model_id="gpl-code-beat",
+        filename=safe_path.name,
+        sha256=sha,
+        code_license="GPL-3.0",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    with pytest.raises(LicenseComplianceError):
+        create_onnx_inference_session(safe_path, checkpoint=gpl_code_ref, prefer_gpu=False)
+
+    # GPL_EXTERNAL_DATA requires explicit opt-in
+    gpl_data_ref = ModelCheckpointRef(
+        model_id="gpl-data-beat",
+        filename=safe_path.name,
+        sha256=sha,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.GPL_EXTERNAL_DATA,
+    )
+    with pytest.raises(LicenseComplianceError):
+        create_onnx_inference_session(safe_path, checkpoint=gpl_data_ref, prefer_gpu=False)
+    sess = create_onnx_inference_session(
+        safe_path,
+        checkpoint=gpl_data_ref,
+        prefer_gpu=False,
+        allow_gpl_external_data=True,
+    )
+    assert sess.active_providers == ("CPUExecutionProvider",)
+
+    # UNSTATED_VERIFY requires explicit opt-in
+    unstated_ref = ModelCheckpointRef(
+        model_id="unstated-beat",
+        filename=safe_path.name,
+        sha256=sha,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.UNSTATED_VERIFY,
+    )
+    with pytest.raises(LicenseComplianceError):
+        BeatThisTracker(
+            backend=BeatThisBackend.ONNX,
+            model_path=safe_path,
+            checkpoint=unstated_ref,
+            prefer_gpu=False,
+        )
+
+
+def test_m1_constant_dc_audio_produces_zero_phantom_beats_and_safe_single_sample_resample() -> None:
+    """M-1: Constant DC audio produces zero phantom beats and length-1 resample stays finite."""
+    # Single-sample resample must never return NaN (padtype='line' would NaN on len=1)
+    single = np.array([0.5], dtype=np.float32)
+    res_single = resample_audio(single, 48_000, 22_050)
+    assert np.all(np.isfinite(res_single))
+    assert float(res_single[0]) == pytest.approx(0.5, abs=1e-4)
+
+    # Stereo DC resample must not ring wildly at edges
+    dc_stereo = np.full((4_800, 2), 0.5, dtype=np.float32)
+    res_dc = resample_audio(dc_stereo, 48_000, 22_050)
+    assert np.all(np.isfinite(res_dc))
+    assert float(np.max(np.abs(res_dc - 0.5))) < 1e-3
+
+    # Constant DC audio at both 48 kHz and 44.1 kHz yields zero phantom beats
+    tracker = BeatThisTracker(backend=BeatThisBackend.DSP_FALLBACK)
+    for sr in (48_000, 44_100):
+        dc_audio = np.full(sr * 4, 0.5, dtype=np.float32)
+        grid = tracker.analyze_beats(dc_audio, sr)
+        assert grid.beats == ()
+
+
+def test_m2_multichannel_downmix_preserves_center_balance_and_5_0_surround_channels(
+    tmp_path: Path,
+) -> None:
+    """M-2: BS.775 downmix balances Center equally in L/R and keeps 5.0 Ls/Rs unswapped."""
+    sr = 48_000
+    n_frames = 4_096
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    tone = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    zeros = np.zeros(n_frames, dtype=np.float32)
+
+    # 3ch (FL, FR, C): Center-only signal splits equally into L and R with BS.775 gain ~0.2071
+    wav_3ch = tmp_path / "three_ch_center.wav"
+    soundfile.write(str(wav_3ch), np.column_stack([zeros, zeros, tone]), sr, subtype="FLOAT")
+    dec_3ch = decode_audio_file(wav_3ch, target_sample_rate_hz=sr)
+    assert dec_3ch.audio.shape == (n_frames, 2)
+    np.testing.assert_allclose(dec_3ch.audio[:, 0], dec_3ch.audio[:, 1], atol=1e-6)
+    expected_3ch_center = 0.5 * (math.sqrt(0.5) / (1.0 + math.sqrt(0.5)))
+    assert float(np.max(np.abs(dec_3ch.audio[:, 0]))) == pytest.approx(
+        expected_3ch_center, abs=1e-3
+    )
+
+    # 5ch (5.0: FL, FR, C, Ls, Rs): Ls -> Left only, Rs -> Right only
+    wav_5ch_ls = tmp_path / "five_ch_ls.wav"
+    soundfile.write(
+        str(wav_5ch_ls),
+        np.column_stack([zeros, zeros, zeros, tone, zeros]),
+        sr,
+        subtype="FLOAT",
+    )
+    dec_5ch_ls = decode_audio_file(wav_5ch_ls, target_sample_rate_hz=sr)
+    assert float(np.max(np.abs(dec_5ch_ls.audio[:, 0]))) > 0.12
+    assert float(np.max(np.abs(dec_5ch_ls.audio[:, 1]))) < 1e-6
+
+    wav_5ch_rs = tmp_path / "five_ch_rs.wav"
+    soundfile.write(
+        str(wav_5ch_rs),
+        np.column_stack([zeros, zeros, zeros, zeros, tone]),
+        sr,
+        subtype="FLOAT",
+    )
+    dec_5ch_rs = decode_audio_file(wav_5ch_rs, target_sample_rate_hz=sr)
+    assert float(np.max(np.abs(dec_5ch_rs.audio[:, 1]))) > 0.12
+    assert float(np.max(np.abs(dec_5ch_rs.audio[:, 0]))) < 1e-6
+
+    # 8ch (7.1: FL, FR, C, LFE, BL, BR, SL, SR): Center balanced across L & R
+    wav_8ch = tmp_path / "eight_ch_center.wav"
+    soundfile.write(
+        str(wav_8ch),
+        np.column_stack([zeros, zeros, tone, zeros, zeros, zeros, zeros, zeros]),
+        sr,
+        subtype="FLOAT",
+    )
+    dec_8ch = decode_audio_file(wav_8ch, target_sample_rate_hz=sr)
+    assert dec_8ch.audio.shape == (n_frames, 2)
+    np.testing.assert_allclose(dec_8ch.audio[:, 0], dec_8ch.audio[:, 1], atol=1e-6)
+    assert float(np.max(np.abs(dec_8ch.audio[:, 0]))) > 0.10

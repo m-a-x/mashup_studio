@@ -981,3 +981,236 @@ def test_extract_dry_lead_vocal_supports_static_4d_mdx_net_karaoke_and_dereverb_
     assert np.all(np.isfinite(res_mono.dry_lead_vocals))
     mono_interior = float(np.max(np.abs(res_mono.dry_lead_vocals[8_192:-8_192])))
     assert mono_interior == pytest.approx(0.4 * 0.25, abs=0.02)
+
+
+def test_h9_mono_stereo_3d_waveform_and_bounded_ola_chunking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-9: Mono promotes cleanly for 3D stereo waveform ONNX; dynamic 3D/4D chunk via OLA."""
+    import mashup_studio.stem_post as stem_post_mod
+
+    sr = 48_000
+    n_frames = 16_000
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    mono = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    stereo = np.column_stack(
+        [mono, (0.3 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32)]
+    ).astype(np.float32)
+
+    # 1. Dynamic 3D stereo waveform model (1, 2, "T") + static 3D stereo (1, 2, 4096) on mono input
+    dyn_3d_path = tmp_path / "dyn_3d_kara.onnx"
+    stat_3d_path = tmp_path / "stat_3d_derev.onnx"
+    dyn_3d_path.write_bytes(
+        _build_scale_onnx_bytes(input_dims=[1, 2, "T"], scale=0.5, graph_name="dyn_3d")
+    )
+    stat_3d_path.write_bytes(
+        _build_scale_onnx_bytes(input_dims=[1, 2, 4_096], scale=0.5, graph_name="stat_3d")
+    )
+
+    res_mono = extract_dry_lead_vocal(
+        mono,
+        sample_rate_hz=sr,
+        karaoke_model_path=dyn_3d_path,
+        dereverb_model_path=stat_3d_path,
+    )
+    assert res_mono.stages[0].backend is DryVocalStageBackend.ONNX
+    assert res_mono.stages[1].backend is DryVocalStageBackend.ONNX
+    assert res_mono.dry_lead_vocals.shape == mono.shape
+    assert np.all(np.isfinite(res_mono.dry_lead_vocals))
+    np.testing.assert_allclose(
+        res_mono.dry_lead_vocals[2_048:-2_048], mono[2_048:-2_048] * 0.25, atol=2e-3
+    )
+
+    # 2. Bounded-memory OLA chunking on dynamic 3D waveform and dynamic 4D spectrogram models
+    dyn_4d_path = tmp_path / "dyn_4d_spec.onnx"
+    dyn_4d_path.write_bytes(
+        _build_scale_onnx_bytes(input_dims=[1, 4, 2_048, "T"], scale=0.5, graph_name="dyn_4d")
+    )
+    monkeypatch.setattr(stem_post_mod, "DEFAULT_ONNX_STAGE_CHUNK_FRAMES", 6_144)
+    res_chunked = extract_dry_lead_vocal(
+        stereo,
+        sample_rate_hz=sr,
+        karaoke_model_path=dyn_3d_path,
+        dereverb_model_path=dyn_4d_path,
+    )
+    assert res_chunked.dry_lead_vocals.shape == stereo.shape
+    assert np.all(np.isfinite(res_chunked.dry_lead_vocals))
+    np.testing.assert_allclose(
+        res_chunked.dry_lead_vocals[2_048:-2_048], stereo[2_048:-2_048] * 0.25, atol=2e-2
+    )
+
+
+def test_m7_rms_gate_zero_startup_dip_and_exact_partial_knot_dt() -> None:
+    """M-7: Active vocal at t=0 has no startup dip even with hold_ms=0; partial trailing knot ok."""
+    sr = 48_000
+    # Deliberately choose a non-multiple of control_hop (10 ms = 480 samples) to hit partial knot
+    n_frames = sr // 2 + 173
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    active = np.column_stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.4 * np.sin(2.0 * np.pi * 440.0 * t)]
+    ).astype(np.float32)
+
+    cfg = WienerBleedGateConfig(
+        threshold_db=-24.0,
+        knee_db=4.0,
+        ratio=8.0,
+        floor_db=-48.0,
+        rms_window_ms=30.0,
+        hold_ms=0.0,
+        attack_ms=2.0,
+        release_ms=10.0,
+        wiener_floor=0.5,
+    )
+    out = apply_wiener_bleed_gate(
+        active,
+        sample_rate_hz=sr,
+        interference_audio=np.zeros_like(active),
+        config=cfg,
+    )
+    assert out.shape == active.shape
+    assert np.all(np.isfinite(out))
+    # First 30 ms must stay at full energy (no startup attenuation dip from zero-filled power_hist)
+    first_30ms = round(0.030 * sr)
+    ratio = _rms(out[:first_30ms]) / _rms(active[:first_30ms])
+    assert ratio > 0.90
+
+
+def test_l3_wiener_zero_noise_high_exponent_preserves_quiet_clean_audio() -> None:
+    """L-3: Quiet clean signal with zero interference & high wiener_exponent keeps unity gain."""
+    sr = 48_000
+    n_frames = 16_384
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    quiet_clean = np.column_stack(
+        [1e-4 * np.sin(2.0 * np.pi * 440.0 * t), 1e-4 * np.sin(2.0 * np.pi * 660.0 * t)]
+    ).astype(np.float32)
+    zeros = np.zeros_like(quiet_clean)
+
+    cfg = WienerBleedGateConfig(
+        gate_enabled=False,
+        wiener_exponent=6.0,
+        wiener_floor=0.01,
+        chunk_seconds=10.0,
+    )
+    out = apply_wiener_bleed_gate(
+        quiet_clean,
+        sample_rate_hz=sr,
+        interference_audio=zeros,
+        config=cfg,
+    )
+    assert np.all(np.isfinite(out))
+    in_rms = _rms(quiet_clean[2_048:-2_048])
+    out_rms = _rms(out[2_048:-2_048])
+    assert out_rms / in_rms == pytest.approx(1.0, abs=0.02)
+
+
+def test_pass2_centered_hann_stft_right_edge_cola_ceil_padding() -> None:
+    """Pass-2 #3: _centered_hann_stft_2d uses ceil right-edge COLA padding for odd lengths."""
+    from mashup_studio.stem_post import _centered_hann_istft_2d, _centered_hann_stft_2d
+
+    n_fft = 2_048
+    hop_length = 1_024
+    for num_frames in (2_047, 1_023, 2_048, 513):
+        t = np.arange(num_frames, dtype=np.float64) / 48_000.0
+        audio = np.column_stack(
+            [
+                0.35 + 0.40 * np.sin(2.0 * np.pi * 440.0 * t),
+                -0.25 + 0.30 * np.cos(2.0 * np.pi * 880.0 * t),
+            ]
+        )
+        spec = _centered_hann_stft_2d(audio, n_fft=n_fft, hop_length=hop_length)
+        assert spec.shape == (2, (n_fft // 2) + 1, 1 + math.ceil(num_frames / hop_length))
+        recon = _centered_hann_istft_2d(
+            spec,
+            target_frames=num_frames,
+            n_fft=n_fft,
+            hop_length=hop_length,
+        )
+        assert recon.shape == audio.shape
+        assert np.all(np.isfinite(recon))
+        # Machine-precision reconstruction including final edge sample (no COLA envelope blowup)
+        assert float(np.max(np.abs(recon - audio))) < 1e-10
+
+
+def test_pass2_static_dim_f_dynamic_dim_t_4d_onnx_respects_max_chunk_frames(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-2 #4: Static-dim_f + dynamic-dim_t 4D ONNX post-stage chunks by max_chunk_frames."""
+    import mashup_studio.stem_post as stem_post_mod
+
+    model_path = tmp_path / "static_f_dynamic_t_4d.onnx"
+    model_path.write_bytes(
+        _build_scale_onnx_bytes(
+            input_dims=[1, 4, 2_048, "T"],
+            scale=0.5,
+            graph_name="static_f_dyn_t",
+        )
+    )
+
+    sr = 48_000
+    n_frames = 24_000
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    stereo = np.column_stack(
+        [
+            (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+            (0.3 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32),
+        ]
+    ).astype(np.float32)
+
+    pipeline = DryVocalPipeline(karaoke_model_path=model_path, prefer_gpu=False)
+    assert pipeline._karaoke_onnx is not None
+
+    real_session = pipeline._karaoke_onnx.session
+    recorded_shapes: list[tuple[int, ...]] = []
+
+    class _SpySession:
+        def get_inputs(self) -> object:
+            return real_session.get_inputs()
+
+        def get_outputs(self) -> object:
+            return real_session.get_outputs()
+
+        def get_providers(self) -> object:
+            return real_session.get_providers()
+
+        def run(self, output_names: object, input_feed: dict[str, NDArray[np.float32]]) -> object:
+            for arr in input_feed.values():
+                recorded_shapes.append(tuple(int(d) for d in arr.shape))
+            return real_session.run(cast("Sequence[str] | None", output_names), input_feed)
+
+    from typing import Any
+
+    from mashup_studio.mir_rhythm import OnnxSessionHandle
+
+    spy_handle = OnnxSessionHandle(
+        session=cast("Any", _SpySession()),
+        requested_providers=pipeline._karaoke_onnx.requested_providers,
+        active_providers=pipeline._karaoke_onnx.active_providers,
+        fell_back_to_cpu=pipeline._karaoke_onnx.fell_back_to_cpu,
+        fallback_reason=pipeline._karaoke_onnx.fallback_reason,
+    )
+
+    # 1. Explicit max_chunk_frames=6_144 splits 24,000 frames into multiple bounded chunks
+    target_2d, _resid_2d = stem_post_mod._run_onnx_post_stage(
+        spy_handle,
+        stereo.astype(np.float64),
+        stage_name="karaoke",
+        max_chunk_frames=6_144,
+    )
+    assert len(recorded_shapes) > 1
+    max_expected_t = 1 + math.ceil(6_144 / 1_024)
+    assert all(shape[0] == 1 and shape[1] == 4 and shape[2] == 2_048 for shape in recorded_shapes)
+    assert all(shape[3] <= max_expected_t for shape in recorded_shapes)
+    np.testing.assert_allclose(target_2d[2_048:-2_048], stereo[2_048:-2_048] * 0.5, atol=2e-2)
+
+    # 2. Monkeypatching DEFAULT_ONNX_STAGE_CHUNK_FRAMES also takes effect via DryVocalPipeline
+    recorded_shapes.clear()
+    pipeline._karaoke_onnx = spy_handle
+    monkeypatch.setattr(stem_post_mod, "DEFAULT_ONNX_STAGE_CHUNK_FRAMES", 6_144)
+    res = pipeline.process(stereo, sample_rate_hz=sr)
+    assert len(recorded_shapes) > 1
+    assert all(shape[3] <= max_expected_t for shape in recorded_shapes)
+    np.testing.assert_allclose(
+        res.stage1_lead_vocals[2_048:-2_048], stereo[2_048:-2_048] * 0.5, atol=2e-2
+    )

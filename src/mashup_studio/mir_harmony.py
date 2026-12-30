@@ -633,6 +633,44 @@ def compute_hpcp_36(
             f"[{MIN_TUNING_FREQUENCY_HZ}, {MAX_TUNING_FREQUENCY_HZ}], "
             f"got {reference_frequency_hz!r}."
         )
+    if (
+        isinstance(min_freq_hz, bool)
+        or not isinstance(min_freq_hz, (int, float))
+        or not math.isfinite(min_freq_hz)
+        or float(min_freq_hz) <= 0.0
+    ):
+        raise ContractValidationError(
+            f"min_freq_hz must be a positive finite float, got {min_freq_hz!r}."
+        )
+    if (
+        isinstance(max_freq_hz, bool)
+        or not isinstance(max_freq_hz, (int, float))
+        or not math.isfinite(max_freq_hz)
+        or float(max_freq_hz) <= 0.0
+    ):
+        raise ContractValidationError(
+            f"max_freq_hz must be a positive finite float, got {max_freq_hz!r}."
+        )
+    if (
+        isinstance(window_semitones, bool)
+        or not isinstance(window_semitones, (int, float))
+        or not math.isfinite(window_semitones)
+        or float(window_semitones) <= 0.0
+    ):
+        raise ContractValidationError(
+            f"window_semitones must be a positive finite float, got {window_semitones!r}."
+        )
+    if isinstance(num_harmonics, bool) or not isinstance(num_harmonics, int) or num_harmonics < 1:
+        raise ContractValidationError(f"num_harmonics must be an int >= 1, got {num_harmonics!r}.")
+    if (
+        isinstance(harmonic_decay, bool)
+        or not isinstance(harmonic_decay, (int, float))
+        or not math.isfinite(harmonic_decay)
+        or not (0.0 < float(harmonic_decay) <= 1.0)
+    ):
+        raise ContractValidationError(
+            f"harmonic_decay must be in (0.0, 1.0], got {harmonic_decay!r}."
+        )
     mono = _prepare_mono_f64(audio)
     frame_peaks = _extract_spectral_peaks_per_frame(
         mono,
@@ -707,6 +745,8 @@ def fold_hpcp_36_to_12(hpcp_36: NDArray[np.float64]) -> NDArray[np.float64]:
         raise AudioProcessingError(
             f"Expected 36-bin HPCP array of shape ({HPCP_NUM_BINS},), got {arr.shape}."
         )
+    if not np.all(np.isfinite(arr)):
+        raise AudioProcessingError("hpcp_36 contains non-finite (NaN or Inf) values.")
     pcp = np.empty(12, dtype=np.float64)
     for pc in range(12):
         center = pc * HPCP_BINS_PER_SEMITONE

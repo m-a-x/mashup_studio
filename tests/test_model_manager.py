@@ -489,15 +489,25 @@ def test_sha256_mismatch_rejects_cleans_up_and_quarantines_corrupt_files(tmp_pat
 def test_unsafe_checkpoint_filename_is_rejected(tmp_path: Path) -> None:
     mgr = ModelManager(models_dir=tmp_path / "models")
     for bad_name in ("../escape.onnx", "subdir/model.onnx", r"sub\model.onnx", ".."):
-        ref = ModelCheckpointRef(
-            model_id="unsafe-path-model",
-            filename=bad_name,
-            sha256=_sha256_bytes(b"data"),
-            code_license="MIT",
-            weights_tier=ModelLicenseTier.MIT,
-        )
-        with pytest.raises(ContractValidationError, match="safe basename"):
-            mgr.register_model(ref)
+        with pytest.raises(ContractValidationError):
+            ModelCheckpointRef(
+                model_id="unsafe-path-model",
+                filename=bad_name,
+                sha256=_sha256_bytes(b"data"),
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+            )
+
+    # Filename that passes ModelCheckpointRef basename check but contains disallowed chars
+    bad_chars_ref = ModelCheckpointRef(
+        model_id="unsafe-chars-model",
+        filename="bad model name!.onnx",
+        sha256=_sha256_bytes(b"data"),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    with pytest.raises(ContractValidationError, match="safe basename"):
+        mgr.register_model(bad_chars_ref)
 
 
 def test_separator_regex_does_not_false_positive_on_permissive_names(tmp_path: Path) -> None:
@@ -676,12 +686,18 @@ def test_runtime_compatibility_custom_onnx_persistence_and_download_hooks(
         def __exit__(self, *_args: object) -> None:
             pass
 
-    def _fake_urlopen(req: urllib.request.Request, timeout: float = 60.0) -> _FakeResponse:
-        del timeout
-        seen_headers.append(dict(req.header_items()))
-        return _FakeResponse(dl_payload)
+    class _FakeOpener:
+        def __init__(self, fail: bool = False) -> None:
+            self._fail = fail
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+        def open(self, req: urllib.request.Request, timeout: float = 60.0) -> _FakeResponse:
+            del timeout
+            if self._fail:
+                raise urllib.error.URLError("offline test")
+            seen_headers.append(dict(req.header_items()))
+            return _FakeResponse(dl_payload)
+
+    monkeypatch.setattr(mgr, "_build_url_opener", lambda **_kw: _FakeOpener())
 
     progress_events: list[tuple[int, int | None]] = []
     res = mgr.download_model(
@@ -710,11 +726,7 @@ def test_runtime_compatibility_custom_onnx_persistence_and_download_hooks(
     assert list(mgr.models_dir.glob("*.tmp")) == []
 
     # Network failure wrapped cleanly in MashupStudioError
-    def _fail_urlopen(_req: object, timeout: float = 60.0) -> object:
-        del timeout
-        raise urllib.error.URLError("offline test")
-
-    monkeypatch.setattr(urllib.request, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(mgr, "_build_url_opener", lambda **_kw: _FakeOpener(fail=True))
     with pytest.raises(MashupStudioError, match="Failed to download"):
         mgr.download_model("mit-progress-test")
 
@@ -762,3 +774,428 @@ def test_install_custom_onnx_same_basename_as_builtin_does_not_collide_or_quaran
     assert inst_installed.path.is_file()
     assert kara_installed.path.is_file()
     assert beat_installed.path.is_file()
+
+
+def test_c1_url_redirect_blocks_scheme_downgrade_and_non_http_schemes(tmp_path: Path) -> None:
+    """C-1: URL validation & redirect handler block http downgrade, file://, ftp://, empty host."""
+    import io
+    import urllib.request
+    from http.client import HTTPMessage
+
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    payload = b"redirect-guard-test"
+    ref = ModelCheckpointRef(
+        model_id="redirect-test-model",
+        filename="redirect_test.onnx",
+        sha256=_sha256_bytes(payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref, download_url="https:///missing_host.onnx")
+    with pytest.raises(ContractValidationError, match="host"):
+        mgr.download_model("redirect-test-model")
+
+    # Inspect the strict redirect handler inside _build_url_opener(allow_insecure_schemes=False)
+    opener = mgr._build_url_opener(
+        model_id="redirect-test-model",
+        allowed_schemes=frozenset({"https"}),
+        allow_insecure_schemes=False,
+    )
+    installed_handlers: list[object] = list(getattr(opener, "handlers", ()))
+    handlers = [h for h in installed_handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+    assert len(handlers) == 1
+    redirect_handler = handlers[0]
+    req = urllib.request.Request("https://models.example.test/v1/model.onnx")
+
+    for code in (301, 302, 307, 308):
+        for bad_target in (
+            "http://evil.example.test/model.onnx",
+            "file:///etc/passwd",
+            "ftp://evil.example.test/model.onnx",
+            "https:///missing-host.onnx",
+        ):
+            hdrs = HTTPMessage()
+            hdrs["Location"] = bad_target
+            with pytest.raises(ContractValidationError):
+                redirect_handler.http_error_302(req, io.BytesIO(b""), code, "Redirect", hdrs)
+
+    # Confirm non-HTTPS handlers (FileHandler, FTPHandler, HTTPHandler) are NOT installed
+    handler_types = {type(h) for h in installed_handlers}
+    assert urllib.request.FileHandler not in handler_types
+    assert urllib.request.FTPHandler not in handler_types
+    assert urllib.request.HTTPHandler not in handler_types
+
+
+def test_c2_custom_onnx_enforces_uvr_attribution_gpl_opt_in_and_code_license(
+    tmp_path: Path,
+) -> None:
+    """C-2: UVR/GPL/ZFTurbo custom installs enforce tier & credit; GPL/AGPL code_license blocked."""
+    # validate_track_b_model rejects GPL/AGPL/non-commercial code_license, allows LGPL/MIT/BSD
+    for bad_code_lic in ("GPL-3.0", "GPL-3.0-only", "AGPL-3.0", "GPLv2", "CC-BY-NC-4.0"):
+        bad_ref = ModelCheckpointRef(
+            model_id="code-lic-test",
+            filename="code_lic_test.onnx",
+            sha256=_sha256_bytes(b"abc"),
+            code_license=bad_code_lic,
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        with pytest.raises(LicenseComplianceError, match="code_license"):
+            validate_track_b_model(bad_ref)
+
+    for ok_code_lic in ("MIT", "BSD-3-Clause", "Apache-2.0", "LGPL-3.0", "LGPL-2.1-or-later"):
+        ok_ref = ModelCheckpointRef(
+            model_id="code-lic-ok",
+            filename="code_lic_ok.onnx",
+            sha256=_sha256_bytes(b"abc"),
+            code_license=ok_code_lic,
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        validate_track_b_model(ok_ref)
+
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+
+    # UVR checkpoints automatically enforce MIT_ATTRIBUTION + UVR_MANDATORY_CREDIT
+    kara_src = src_dir / "UVR_MDXNET_KARA_2.onnx"
+    kara_src.write_bytes(b"uvr-kara-2-bytes")
+    kara = mgr.install_custom_onnx(kara_src)
+    assert kara.entry.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+    assert kara.required_credit == UVR_MANDATORY_CREDIT
+
+    # Attempting to downgrade UVR checkpoint to plain MIT is rejected
+    inst_src = src_dir / "UVR-MDX-NET-Inst_HQ_3.onnx"
+    inst_src.write_bytes(b"uvr-inst-hq-3-bytes")
+    with pytest.raises(LicenseComplianceError, match="MIT_ATTRIBUTION"):
+        mgr.install_custom_onnx(inst_src, weights_tier=ModelLicenseTier.MIT)
+
+    # GPL_EXTERNAL_DATA checkpoint (anvuew dereverb) requires explicit opt-in & writes GPL notice
+    gpl_src = src_dir / "dereverb_mel_band_roformer_anvuew_sdr_19.1729.onnx"
+    gpl_src.write_bytes(b"anvuew-dereverb-bytes")
+    with pytest.raises(LicenseComplianceError):
+        mgr.install_custom_onnx(gpl_src)
+
+    gpl_mgr = ModelManager(models_dir=tmp_path / "models_gpl", allow_gpl_external_data=True)
+    gpl_installed = gpl_mgr.install_custom_onnx(gpl_src)
+    assert gpl_installed.entry.weights_tier is ModelLicenseTier.GPL_EXTERNAL_DATA
+    notice_path = gpl_installed.path.with_name(f"{gpl_installed.path.name}.GPL-3.0-NOTICE.txt")
+    assert notice_path.is_file()
+    assert GPL_EXTERNAL_DATA_NOTICE in notice_path.read_text(encoding="utf-8")
+
+
+def test_h5_install_custom_onnx_rejects_builtin_override_and_rolls_back_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-5: Built-in model_id override is forbidden and install errors roll back catalog cleanly."""
+    import os
+
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    src = tmp_path / "my_custom.onnx"
+    src.write_bytes(b"custom-model-bytes")
+
+    # Built-in model_id override must be rejected
+    with pytest.raises(ContractValidationError, match="built-in"):
+        mgr.install_custom_onnx(src, model_id="kim-mel-band-roformer-vocals")
+
+    # Simulate os.replace failure mid-install -> catalog and filesystem stay completely clean
+    def _boom_replace(_src: object, _dst: object) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated disk full"):
+        mgr.install_custom_onnx(src, model_id="rollback-test-model")
+
+    assert "rollback-test-model" not in {e.model_id for e in mgr.list_models()}
+    assert list(mgr.models_dir.glob("*.tmp")) == []
+    assert list(mgr.models_dir.glob("*rollback*")) == []
+
+
+def test_m3_register_model_rejects_case_insensitive_filename_collision(tmp_path: Path) -> None:
+    """M-3: Distinct model_ids cannot share colliding checkpoint filenames (case-insensitive)."""
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    ref1 = ModelCheckpointRef(
+        model_id="custom-a",
+        filename="SharedWeights.onnx",
+        sha256=_sha256_bytes(b"weights-a"),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    ref2 = ModelCheckpointRef(
+        model_id="custom-b",
+        filename="sharedweights.onnx",
+        sha256=_sha256_bytes(b"weights-b"),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref1)
+    with pytest.raises(ContractValidationError, match="collides"):
+        mgr.register_model(ref2)
+
+
+def test_m4_gpl_notice_failure_prevents_checkpoint_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-4: If writing .GPL-3.0-NOTICE.txt fails, the GPL-external checkpoint is NOT published."""
+    mgr = ModelManager(models_dir=tmp_path / "models", allow_gpl_external_data=True)
+    payload = b"gpl-external-payload"
+    ref = ModelCheckpointRef(
+        model_id="gpl-notice-fail-test",
+        filename="gpl_notice_fail.onnx",
+        sha256=_sha256_bytes(payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.GPL_EXTERNAL_DATA,
+    )
+    mgr.register_model(ref)
+
+    def _fail_notice(*_args: object, **_kwargs: object) -> Path:
+        raise OSError("read-only notice dir")
+
+    monkeypatch.setattr(mgr, "_write_gpl_external_data_notice", _fail_notice)
+    with pytest.raises(OSError, match="read-only notice dir"):
+        mgr.download_model(
+            "gpl-notice-fail-test",
+            downloader=lambda _e, dst: dst.write_bytes(payload),
+        )
+
+    assert not mgr.checkpoint_path("gpl-notice-fail-test").exists()
+    assert list(mgr.models_dir.glob("*.tmp")) == []
+
+
+def test_pass2_custom_onnx_license_policy_matches_hyphen_underscore_variants(
+    tmp_path: Path,
+) -> None:
+    """Pass-2 #5: Hyphen/underscore variants of ZFTurbo & UVR checkpoints enforce Track-B tiers."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+
+    default_mgr = ModelManager(models_dir=tmp_path / "models_default")
+    unstated_mgr = ModelManager(models_dir=tmp_path / "models_unstated", allow_unstated_verify=True)
+
+    # Known UNSTATED_VERIFY variants (hyphen/underscore forms) require opt-in and block downgrade
+    for fname in ("bs-roformer-vocals.onnx", "scnet-xl-4stems.onnx", "sc-former-fp16.onnx"):
+        ckpt = src_dir / fname
+        ckpt.write_bytes(f"payload:{fname}".encode())
+        with pytest.raises(LicenseComplianceError):
+            default_mgr.install_custom_onnx(ckpt)
+        with pytest.raises(LicenseComplianceError, match="UNSTATED_VERIFY"):
+            unstated_mgr.install_custom_onnx(ckpt, weights_tier=ModelLicenseTier.MIT)
+        installed = unstated_mgr.install_custom_onnx(ckpt)
+        assert installed.entry.weights_tier is ModelLicenseTier.UNSTATED_VERIFY
+        assert installed.entry.license_notice == UNSTATED_COMMERCIAL_VERIFY_NOTICE
+
+    # Known UVR variants (underscore/hyphen forms) enforce MIT_ATTRIBUTION + mandatory credit
+    for fname in ("mdxnet_inst_hq_3.onnx", "mdx-net-kara-2.onnx"):
+        ckpt = src_dir / fname
+        ckpt.write_bytes(f"payload:{fname}".encode())
+        with pytest.raises(LicenseComplianceError, match="MIT_ATTRIBUTION"):
+            default_mgr.install_custom_onnx(ckpt, weights_tier=ModelLicenseTier.MIT)
+        installed = default_mgr.install_custom_onnx(ckpt)
+        assert installed.entry.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
+        assert installed.required_credit == UVR_MANDATORY_CREDIT
+
+
+def test_pass2_persisted_opt_in_models_preserved_and_hostless_urls_blocked(
+    tmp_path: Path,
+) -> None:
+    """Pass-2 #6: Preserve opt-in custom_models.json entries; block hostless download URLs."""
+    models_dir = tmp_path / "shared_models"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+
+    gpl_src = src_dir / "dereverb_mel_band_roformer_anvuew_sdr_19.onnx"
+    gpl_src.write_bytes(b"anvuew-gpl-external-payload")
+    unstated_src = src_dir / "bs-roformer-vocals.onnx"
+    unstated_src.write_bytes(b"bs-roformer-unstated-payload")
+    mit_src = src_dir / "my_plain_vocals.onnx"
+    mit_src.write_bytes(b"plain-mit-custom-payload")
+
+    # 1. Opt-in session persists GPL_EXTERNAL_DATA and UNSTATED_VERIFY custom models
+    opt_in_mgr = ModelManager(
+        models_dir=models_dir,
+        allow_gpl_external_data=True,
+        allow_unstated_verify=True,
+    )
+    gpl_inst = opt_in_mgr.install_custom_onnx(gpl_src)
+    unstated_inst = opt_in_mgr.install_custom_onnx(unstated_src)
+
+    # 2. Default session (opt-ins False) installs a plain MIT custom model -> saves JSON
+    default_mgr = ModelManager(models_dir=models_dir)
+    default_ids = {e.model_id for e in default_mgr.list_models()}
+    assert gpl_inst.model_id not in default_ids
+    assert unstated_inst.model_id not in default_ids
+    mit_inst = default_mgr.install_custom_onnx(mit_src)
+
+    # 3. Reloading with opt-ins enabled recovers ALL THREE persisted custom models intact!
+    reloaded_opt_in = ModelManager(
+        models_dir=models_dir,
+        allow_gpl_external_data=True,
+        allow_unstated_verify=True,
+    )
+    for expected in (gpl_inst, unstated_inst, mit_inst):
+        assert reloaded_opt_in.is_installed(expected.model_id)
+        entry = reloaded_opt_in.get_entry(expected.model_id)
+        assert entry.sha256 == expected.sha256
+
+    audit = reloaded_opt_in.verify_all_installed()
+    assert {gpl_inst.model_id, unstated_inst.model_id, mit_inst.model_id} <= set(audit.keys())
+    assert all(res.verified for res in audit.values())
+
+    # 4. _validate_download_url rejects hostless netloc forms (e.g. :443, user@, user:pass@:8443)
+    hostless_urls = (
+        "https://:443/model.onnx",
+        "https://user@/model.onnx",
+        "https://user:pass@:8443/model.onnx",
+        "https://@/model.onnx",
+        "https:///model.onnx",
+    )
+    for bad_url in hostless_urls:
+        with pytest.raises(ContractValidationError, match="host"):
+            ModelManager._validate_download_url(
+                bad_url,
+                model_id="hostless-test",
+                allowed_schemes=frozenset({"https"}),
+            )
+
+    with pytest.raises(ContractValidationError, match="host"):
+        ModelManager._validate_download_url(
+            "http://:80/model.onnx",
+            model_id="hostless-http-test",
+            allowed_schemes=frozenset({"http", "https"}),
+        )
+
+    # Valid host + port and IPv6 literal still pass
+    assert (
+        ModelManager._validate_download_url(
+            "https://models.example.test:8443/ckpt.onnx",
+            model_id="valid-host-test",
+            allowed_schemes=frozenset({"https"}),
+        ).hostname
+        == "models.example.test"
+    )
+    assert (
+        ModelManager._validate_download_url(
+            "https://[::1]:8443/ckpt.onnx",
+            model_id="valid-ipv6-test",
+            allowed_schemes=frozenset({"https"}),
+        ).hostname
+        == "::1"
+    )
+
+
+def test_pass3_unloaded_custom_overwrite_guard_and_url_port_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-3 #9 & #10: Guard _unloaded_custom_entries on overwrite=False & validate URL port."""
+    import os
+
+    models_dir = tmp_path / "shared_models_p3"
+    src_dir = tmp_path / "src_p3"
+    src_dir.mkdir()
+
+    gpl_src = src_dir / "dereverb_mel_band_roformer_anvuew_sdr_19.onnx"
+    gpl_src.write_bytes(b"anvuew-gpl-external-payload")
+    mit_src = src_dir / "replacement_mit_vocals.onnx"
+    mit_src.write_bytes(b"replacement-mit-payload")
+
+    # 1. Opt-in session installs a custom GPL_EXTERNAL_DATA model under custom ID "shared-custom"
+    opt_in_mgr = ModelManager(models_dir=models_dir, allow_gpl_external_data=True)
+    gpl_inst = opt_in_mgr.install_custom_onnx(gpl_src, model_id="shared-custom")
+
+    # 2. Default session (opt-in False) keeps "shared-custom" in _unloaded_custom_entries
+    default_mgr = ModelManager(models_dir=models_dir)
+    assert any(
+        str(raw.get("model_id", "")) == "shared-custom"
+        for raw in default_mgr._unloaded_custom_entries
+    )
+
+    # overwrite=False MUST reject colliding with the persisted unloaded entry
+    with pytest.raises(ContractValidationError, match="already registered"):
+        default_mgr.install_custom_onnx(mit_src, model_id="shared-custom", overwrite=False)
+    assert any(
+        str(raw.get("model_id", "")) == "shared-custom"
+        for raw in default_mgr._unloaded_custom_entries
+    )
+
+    # Failed overwrite=True MUST restore _unloaded_custom_entries cleanly
+    orig_replace = os.replace
+
+    def _boom_replace(_src: object, _dst: object) -> None:
+        raise OSError("simulated atomic replace failure")
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        default_mgr.install_custom_onnx(mit_src, model_id="shared-custom", overwrite=True)
+    monkeypatch.setattr(os, "replace", orig_replace)
+    assert any(
+        str(raw.get("model_id", "")) == "shared-custom"
+        for raw in default_mgr._unloaded_custom_entries
+    )
+
+    # Successful overwrite=True replaces the persisted model and prunes _unloaded_custom_entries
+    mit_inst = default_mgr.install_custom_onnx(mit_src, model_id="shared-custom", overwrite=True)
+    assert not any(
+        str(raw.get("model_id", "")) == "shared-custom"
+        for raw in default_mgr._unloaded_custom_entries
+    )
+    assert mit_inst.sha256 != gpl_inst.sha256
+
+    reloaded_opt_in = ModelManager(models_dir=models_dir, allow_gpl_external_data=True)
+    reloaded_entry = reloaded_opt_in.get_entry("shared-custom")
+    assert reloaded_entry.sha256 == mit_inst.sha256
+    assert reloaded_entry.weights_tier is ModelLicenseTier.MIT
+
+    # 3. Pass-3 #10: _validate_download_url rejects out-of-range and non-numeric ports
+    for bad_port_url in (
+        "https://models.example.test:99999/model.onnx",
+        "https://models.example.test:abc/model.onnx",
+        "https://[::1]:99999/model.onnx",
+        "https://models.example.test:-1/model.onnx",
+    ):
+        with pytest.raises(ContractValidationError, match="Invalid download URL"):
+            ModelManager._validate_download_url(
+                bad_port_url,
+                model_id="bad-port-test",
+                allowed_schemes=frozenset({"https"}),
+            )
+
+    # Also verify download_model raises ContractValidationError (not http.client.InvalidURL)
+    bad_ref = ModelCheckpointRef(
+        model_id="bad-port-download",
+        filename="bad_port_download.onnx",
+        sha256=_sha256_bytes(b"unused"),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    default_mgr.register_model(
+        bad_ref,
+        download_url="https://models.example.test:99999/model.onnx",
+    )
+    with pytest.raises(ContractValidationError, match="Invalid download URL"):
+        default_mgr.download_model("bad-port-download")
+
+    # 4. Pass-4 #2: Malformed IPv6 redirect URL raises ContractValidationError (not raw ValueError)
+    import io
+    import urllib.request
+    from http.client import HTTPMessage
+
+    opener = ModelManager._build_url_opener(
+        model_id="bad-redirect-test",
+        allowed_schemes=frozenset({"https"}),
+        allow_insecure_schemes=False,
+    )
+    raw_handlers: object = getattr(opener, "handlers", ())
+    assert isinstance(raw_handlers, list)
+    redirect_handlers = [
+        h for h in raw_handlers if isinstance(h, urllib.request.HTTPRedirectHandler)
+    ]
+    assert len(redirect_handlers) == 1
+    rh = redirect_handlers[0]
+    req = urllib.request.Request("https://models.example.test/start.onnx")
+    for bad_loc in ("https://[::1/bad.onnx", "//[::1/bad.onnx", "http://[invalid]/a.onnx"):
+        headers = HTTPMessage()
+        headers["Location"] = bad_loc
+        with pytest.raises(ContractValidationError, match="Invalid redirect URL"):
+            rh.http_error_302(req, io.BytesIO(b""), 302, "Found", headers)

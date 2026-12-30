@@ -520,3 +520,128 @@ def test_fractional_bpm_container_tags_and_clean_ffmpeg_decode(tmp_path: Path) -
     )
     assert warn_proc.returncode == 0
     assert warn_proc.stderr.strip() == ""
+
+
+def test_h10_stem_container_writes_apple_mdir_ilst_alongside_ni_stem(tmp_path: Path) -> None:
+    """H-10: moov/udta/meta uses Apple mdir hdlr + standard ilst atoms alongside NI stem box."""
+    sr = 48_000
+    tone = _stereo_tone(440.0, sr, 0.5)
+    out = tmp_path / "apple_mdir.stem.mp4"
+    req = StemMuxRequest(
+        output_path=out,
+        sample_rate_hz=sr,
+        codec=StemMuxCodec.ALAC,
+        title="Club Anthem",
+        artist="DJ TrackB",
+        bpm=126.5,
+        key_text="11A",
+    )
+    mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=req)
+
+    raw = out.read_bytes()
+    top = _parse_boxes(raw)
+    moov = next(b for b in top if b.box_type == b"moov")
+    udta = next(b for b in _parse_boxes(moov.payload) if b.box_type == b"udta")
+    meta = next(b for b in _parse_boxes(udta.payload) if b.box_type == b"meta")
+    # meta is a FullBox (4-byte version+flags) followed by child boxes
+    meta_children = _parse_boxes(meta.payload[4:])
+    hdlr = next(b for b in meta_children if b.box_type == b"hdlr")
+    # Handler subtype sits at bytes [8:12] of hdlr payload: MUST be Apple 'mdir', NOT 'mdta'!
+    assert hdlr.payload[8:12] == b"mdir"
+
+    child_types = {b.box_type for b in meta_children}
+    assert b"stem" in child_types
+    assert b"ilst" in child_types
+
+    ilst = next(b for b in meta_children if b.box_type == b"ilst")
+    ilst_children = _parse_boxes(ilst.payload)
+    ilst_types = {b.box_type for b in ilst_children}
+    assert b"\xa9nam" in ilst_types
+    assert b"\xa9ART" in ilst_types
+    assert b"tmpo" in ilst_types
+    assert b"----" in ilst_types
+
+    # Verify integer tmpo atom holds round(126.5) == 126 or 127 cleanly
+    tmpo_box = next(b for b in ilst_children if b.box_type == b"tmpo")
+    tmpo_data = next(b for b in _parse_boxes(tmpo_box.payload) if b.box_type == b"data")
+    tmpo_val = struct.unpack(">H", tmpo_data.payload[8:10])[0]
+    assert tmpo_val in (126, 127)
+
+    # Read back both NI stem JSON and Apple ilst tags cleanly
+    stem_meta = read_ni_stem_metadata(out)
+    stems_list = stem_meta["stems"]
+    assert isinstance(stems_list, list)
+    assert len(stems_list) == 4
+    tags = read_stem_container_tags(out)
+    assert tags["title"] == "Club Anthem"
+    assert tags["artist"] == "DJ TrackB"
+    assert tags["bpm"] == "126.5"
+    assert tags["initial_key"] == "11A"
+
+
+def test_m10_stem_mux_skips_ilst_free_box_and_rejects_nul_metadata(tmp_path: Path) -> None:
+    """M-10: free/skip boxes inside ilst do not break tag reader; NUL bytes in metadata rejected."""
+    sr = 48_000
+    tone = _stereo_tone(440.0, sr, 0.25)
+    out = tmp_path / "ilst_free.stem.mp4"
+    req = StemMuxRequest(
+        output_path=out,
+        sample_rate_hz=sr,
+        codec=StemMuxCodec.ALAC,
+        title="Clean Title",
+        artist="Clean Artist",
+        bpm=128.0,
+        key_text="8A",
+    )
+    mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=req)
+
+    # Inject a `free` and `skip` padding box inside moov/udta/meta/ilst
+    raw = out.read_bytes()
+    top = _parse_boxes(raw)
+    rebuilt_top: list[bytes] = []
+    for box in top:
+        if box.box_type != b"moov":
+            rebuilt_top.append(_pack_box(box.box_type, box.payload))
+            continue
+        rebuilt_moov: list[bytes] = []
+        for mchild in _parse_boxes(box.payload):
+            if mchild.box_type != b"udta":
+                rebuilt_moov.append(_pack_box(mchild.box_type, mchild.payload))
+                continue
+            rebuilt_udta: list[bytes] = []
+            for uchild in _parse_boxes(mchild.payload):
+                if uchild.box_type != b"meta":
+                    rebuilt_udta.append(_pack_box(uchild.box_type, uchild.payload))
+                    continue
+                meta_hdr = uchild.payload[:4]
+                rebuilt_meta: list[bytes] = []
+                for mc in _parse_boxes(uchild.payload[4:]):
+                    if mc.box_type == b"ilst":
+                        padded_ilst = (
+                            _pack_box(b"free", b"\x00" * 16)
+                            + mc.payload
+                            + _pack_box(b"skip", b"\x00" * 8)
+                        )
+                        rebuilt_meta.append(_pack_box(b"ilst", padded_ilst))
+                    else:
+                        rebuilt_meta.append(_pack_box(mc.box_type, mc.payload))
+                rebuilt_udta.append(_pack_box(b"meta", meta_hdr + b"".join(rebuilt_meta)))
+            rebuilt_moov.append(_pack_box(b"udta", b"".join(rebuilt_udta)))
+        rebuilt_top.append(_pack_box(b"moov", b"".join(rebuilt_moov)))
+
+    patched_mp4 = tmp_path / "ilst_with_free.stem.mp4"
+    patched_mp4.write_bytes(b"".join(rebuilt_top))
+    tags = read_stem_container_tags(patched_mp4)
+    assert tags["title"] == "Clean Title"
+    assert tags["artist"] == "Clean Artist"
+    assert tags["initial_key"] == "8A"
+
+    # NUL byte in metadata raises AudioProcessingError
+    bad_req = StemMuxRequest(
+        output_path=tmp_path / "nul_meta.stem.mp4",
+        sample_rate_hz=sr,
+        codec=StemMuxCodec.ALAC,
+        title="Bad\x00Title",
+    )
+    with pytest.raises(AudioProcessingError, match="NUL"):
+        mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=bad_req)

@@ -51,10 +51,15 @@ if [[ $# -ne 2 ]]; then
     exit 2
 fi
 
-APP_BUNDLE="$1"
+APP_BUNDLE="${1%/}"
 DMG_PATH="$2"
 DEVELOPER_ID_APP="${DEVELOPER_ID_APP:-}"
 NOTARY_KEYCHAIN_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
+
+if [[ -z "$APP_BUNDLE" ]]; then
+    echo "ERROR: App bundle path must not be empty." >&2
+    exit 2
+fi
 
 if [[ ! -f "$ENTITLEMENTS_PLIST" ]]; then
     echo "ERROR: Entitlements plist not found: $ENTITLEMENTS_PLIST" >&2
@@ -132,7 +137,20 @@ if [[ -d "$APP_BUNDLE" ]]; then
         find "$APP_BUNDLE/Contents" -depth -type f ! -name "*.dylib" ! -name "*.so" -print0
     )
 
-    # Sign nested .framework bundles after their internal binaries (no app entitlements)
+    # Sign nested helper bundles (.app, .xpc, .plugin, .bundle) deepest-first BEFORE
+    # signing enclosing .framework bundles and the outer .app bundle.
+    while IFS= read -r -d '' nested_bundle; do
+        if [[ "$nested_bundle" == *.app || "$nested_bundle" == *.xpc ]]; then
+            sign_executable "$nested_bundle"
+        else
+            sign_library "$nested_bundle"
+        fi
+    done < <(
+        find "$APP_BUNDLE/Contents" -depth -type d \
+            \( -name "*.app" -o -name "*.xpc" -o -name "*.plugin" -o -name "*.bundle" \) -print0
+    )
+
+    # Sign nested .framework bundles after their internal binaries and helper bundles (no app entitlements)
     while IFS= read -r -d '' fw_path; do
         sign_library "$fw_path"
     done < <(
@@ -154,7 +172,7 @@ trap 'rm -rf "$STAGING_DIR"' EXIT
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
     mkdir -p "$(dirname "$DMG_PATH")"
-    cp -R "$APP_BUNDLE" "$STAGING_DIR/"
+    ditto "$APP_BUNDLE" "$STAGING_DIR/$(basename "$APP_BUNDLE")"
     ln -s /Applications "$STAGING_DIR/Applications"
 fi
 

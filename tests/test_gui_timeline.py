@@ -2508,3 +2508,937 @@ class TestTrackBLicenseAndContractsComplianceAudit:
         assert isinstance(BesselRgbMipmapBuilder(), MipmapBuilder)
         assert isinstance(AtomicProjectManifestStore(), ProjectManifestStore)
         assert isinstance(PlatformDirectoryProvider(), DirectoryProvider)
+
+
+# ===========================================================================
+# Part E: Goal 2 Slice C Minimap & Tempo-Automation Parity Regressions (H6, H14, L3)
+# ===========================================================================
+
+
+def test_h6_h14_l3_minimap_narrow_lens_pan_ref_offset_tempo_cues_and_events(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """H6, H14, L3: Narrow lens pans cleanly, phrases use ref_offset, cues honor tempo_auto."""
+    from mashup_studio.contracts import CueKind, CueMarker, TempoAutomationPoint
+    from mashup_studio.gui_widgets import TimelineMinimapBar
+    from mashup_studio.timeline_state import master_beat_to_timeline_frame
+
+    bar = TimelineMinimapBar()
+    bar.resize(400, 28)
+    bar.show()
+    qt_app.processEvents()
+    try:
+        total_frames = SR * 120  # 2 minutes
+        tempo_auto = (
+            TempoAutomationPoint(position_beats=0.0, bpm=120.0),
+            TempoAutomationPoint(position_beats=16.0, bpm=180.0),
+        )
+        # Track 1 has phrases shifted by ref_clip_offset_frames = SR * 20
+        track_a = SourceTrackRef(
+            track_id="trk-a",
+            audio_sha256=_sha("mm-a"),
+            original_filename="a.wav",
+            duration_frames=total_frames,
+            sample_rate_hz=SR,
+        )
+        track_b = SourceTrackRef(
+            track_id="trk-b",
+            audio_sha256=_sha("mm-b"),
+            original_filename="b.wav",
+            duration_frames=total_frames,
+            sample_rate_hz=SR,
+            phrases=(
+                PhraseSegment(
+                    label=PhraseLabel.CHORUS,
+                    start_seconds=0.0,
+                    end_seconds=10.0,
+                    start_frame=0,
+                    end_frame=SR * 10,
+                    start_bar=0,
+                    end_bar=5,
+                ),
+            ),
+        )
+        cue = CueMarker(
+            cue_id="cue-1",
+            label="Drop",
+            position_beats=32.0,
+            kind=CueKind.HOT_CUE,
+            color_hex="#00e5ff",
+        )
+        manifest = MashupProjectManifest(
+            project_id="p-mm",
+            title="Minimap",
+            sample_rate_hz=SR,
+            master_bpm=120.0,
+            tracks=(track_a, track_b),
+            clips=(
+                StemClip("c-a", "trk-a", StemKind.FULL_MIX, total_frames),
+                StemClip(
+                    "c-b",
+                    "trk-b",
+                    StemKind.VOCALS,
+                    total_frames,
+                    timeline_offset_frames=SR * 20,
+                ),
+            ),
+            tempo_automation=tempo_auto,
+            cue_markers=(cue,),
+        )
+        # Extreme zoom-in: visible span is only 1 second out of 120s -> lens clamped to 14 px!
+        bar.sync_state(
+            manifest,
+            max_timeline_frames=float(total_frames),
+            visible_start_frame=float(SR * 40),
+            visible_end_frame=float(SR * 41),
+            playhead_frame=SR * 40,
+            ref_track_id="trk-b",
+            ref_clip_offset_frames=SR * 20,
+        )
+        x0, x1 = bar._lens_edges_px(bar._track_rect())
+        assert (x1 - x0) == pytest.approx(14.0, abs=0.5)
+
+        # H6: Clicking inside the 14px zoomed-in lens MUST enter "move" drag mode (not resize)!
+        mid_x = 0.5 * (x0 + x1)
+        press_pt = QtCore.QPointF(mid_x, 14.0)
+        bar.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                press_pt,
+                press_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert bar._drag_mode == "move"
+
+        # L3: Releasing Right button mid-Left-drag must NOT cancel the Left drag!
+        bar.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                press_pt,
+                press_pt,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert bar._drag_mode == "move"
+
+        # Release Left button -> idle; leaveEvent resets cursor to ArrowCursor
+        bar.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                press_pt,
+                press_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert bar._drag_mode == "idle"
+        bar.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        bar.leaveEvent(QtCore.QEvent(QtCore.QEvent.Type.Leave))
+        assert bar.cursor().shape() == QtCore.Qt.CursorShape.ArrowCursor
+
+        # H6 & H14: Render to QImage and verify ref_clip_offset_frames phrase & tempo_auto cue
+        assert bar._ref_track_id == "trk-b"
+        assert bar._ref_clip_offset_frames == SR * 20
+        expected_cue_frame = master_beat_to_timeline_frame(
+            32.0, sample_rate_hz=SR, master_bpm=120.0, tempo_automation=tempo_auto
+        )
+        # First 16 beats at 120 BPM = 8.0s; next 16 beats at 180 BPM = 5.333s -> 13.333s
+        assert expected_cue_frame == pytest.approx(SR * (8.0 + 16.0 / 3.0), abs=5.0)
+        pm = bar.grab()
+        assert pm.width() == 400
+        assert pm.height() == 26
+    finally:
+        bar.close()
+        bar.deleteLater()
+        qt_app.processEvents()
+
+
+# ===========================================================================
+# Part F: Pass-2 Slice C Regressions (H4, M3, M4, L3, L4)
+# ===========================================================================
+
+
+def test_pass2_h4_bipolar_slider_focus_out_disable_and_standalone_escape(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """Pass-2 H4: BipolarDbSlider emits sliderReleased on focusOut/disable & reverts on Escape."""
+    from mashup_studio.gui_widgets import BipolarDbSlider
+
+    slider = BipolarDbSlider(default_value=0)
+    slider.setRange(-240, 120)
+    slider.setValue(-20)
+    slider.resize(160, 22)
+    slider.show()
+    qt_app.processEvents()
+    released_count = 0
+
+    def _on_released() -> None:
+        nonlocal released_count
+        released_count += 1
+
+    slider.sliderReleased.connect(_on_released)
+    try:
+        # 1. focusOutEvent during Shift fine-drag emits sliderReleased & clears down state
+        pt0 = QtCore.QPointF(80.0, 11.0)
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt0,
+                pt0,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert slider.isSliderDown() is True
+        slider.focusOutEvent(QtGui.QFocusEvent(QtCore.QEvent.Type.FocusOut))
+        assert slider.isSliderDown() is False
+        assert released_count == 1
+
+        # 2. EnabledChange (disable) during Shift fine-drag emits sliderReleased
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt0,
+                pt0,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert slider.isSliderDown() is True
+        slider.setEnabled(False)
+        assert slider.isSliderDown() is False
+        assert released_count == 2
+
+        # 3. Standalone Escape reverts value to _fine_anchor_val and emits sliderReleased
+        slider.setEnabled(True)
+        slider.setValue(-20)
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt0,
+                pt0,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        pt1 = QtCore.QPointF(110.0, 11.0)
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                pt1,
+                pt1,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert slider.value() != -20
+        slider.keyPressEvent(
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() == -20
+        assert slider.isSliderDown() is False
+        assert released_count == 3
+
+        # 4. cancel_fine_drag(emit_released=False) suppresses sliderReleased (Escape rollback)
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt0,
+                pt0,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        slider.cancel_fine_drag(emit_released=False)
+        assert slider.isSliderDown() is False
+        assert released_count == 3
+    finally:
+        slider.close()
+        slider.deleteLater()
+        qt_app.processEvents()
+
+
+def test_pass2_m3_l3_musical_semitone_wraparound_and_vocal_formant_lock() -> None:
+    """Pass-2 M3 & L3: Modular cent wraparound on +-50c/clamp + mandatory vocal formant lock."""
+    from mashup_studio.contracts import PitchShiftSpec
+    from mashup_studio.gui_models import (
+        HarmonicMatchViewModel,
+        _musical_semitone_interval,
+        decompose_semitone_and_micro_tuning,
+    )
+
+    # M3-a: Exact +150c banker's rounding tie (+50c vs -50c expected_rem)
+    hz_tie = 440.0 * (2.0 ** (-1.5 / 12.0))
+    for musical_st in (-3, -2, -1, 0, 1, 2, 3):
+        st, cents = decompose_semitone_and_micro_tuning(musical_st, hz_tie, 440.0)
+        spec = PitchShiftSpec(semitone_interval=st, micro_tuning_cents=cents)
+        assert _musical_semitone_interval(spec, hz_tie, 440.0) == musical_st
+
+    # M3-b: Near-clamp extreme detuning (>100c) where semitone_interval clamps at +-12
+    hz_flat = 440.0 * (2.0 ** (-1.6 / 12.0))  # +160c compensation
+    st_hi, cents_hi = decompose_semitone_and_micro_tuning(11, hz_flat, 440.0)
+    assert st_hi == 12
+    assert cents_hi == pytest.approx(60.0, abs=0.1)
+    assert (
+        _musical_semitone_interval(
+            PitchShiftSpec(semitone_interval=st_hi, micro_tuning_cents=cents_hi),
+            hz_flat,
+            440.0,
+        )
+        == 11
+    )
+    hz_sharp = 440.0 * (2.0 ** (1.6 / 12.0))  # -160c compensation
+    st_lo, cents_lo = decompose_semitone_and_micro_tuning(-11, hz_sharp, 440.0)
+    assert st_lo == -12
+    assert cents_lo == pytest.approx(-60.0, abs=0.1)
+    assert (
+        _musical_semitone_interval(
+            PitchShiftSpec(semitone_interval=st_lo, micro_tuning_cents=cents_lo),
+            hz_sharp,
+            440.0,
+        )
+        == -11
+    )
+
+    # Uncompensated clip with 0c still returns raw pitch.semitone_interval
+    hz_135 = 440.0 * (2.0 ** (-1.35 / 12.0))
+    assert (
+        _musical_semitone_interval(
+            PitchShiftSpec(semitone_interval=2, micro_tuning_cents=0.0), hz_135, 440.0
+        )
+        == 2
+    )
+
+    # L3: Vocal clip under sharp tuning (470 Hz -> -114c carry) transposed +3 musical st
+    # resolves to resolved_st == +2, yet MUST still force formant_preserve=True!
+    ckey = CamelotKey.parse("8A")
+    sharp_ka = KeyAnalysis(
+        primary=KeyCandidate(ckey.canonical_tonic, ckey.mode, ckey, 0.92),
+        tuning_frequency_hz=470.0,
+        detuning_cents=tuning_offset_cents(470.0, 440.0),
+        confidence=0.92,
+        first_to_second_relative_strength=0.45,
+        profile=KeyProfile.EDMA,
+    )
+    trk_v = SourceTrackRef(
+        track_id="trk-l3-v",
+        audio_sha256=_sha("l3-vocal"),
+        original_filename="v.wav",
+        duration_frames=SR * 4,
+        sample_rate_hz=SR,
+        key_analysis=sharp_ka,
+    )
+    clip_v = StemClip(
+        clip_id="clip-l3-v",
+        track_id="trk-l3-v",
+        stem_kind=StemKind.VOCALS,
+        source_out_frame=SR * 4,
+    )
+    m_v = MashupProjectManifest(
+        project_id="p-l3",
+        title="Vocal Formant L3",
+        sample_rate_hz=SR,
+        tracks=(trk_v,),
+        clips=(clip_v,),
+    )
+    updated_m = HarmonicMatchViewModel.build_clip_pitch_manifest(
+        m_v,
+        "clip-l3-v",
+        semitone_interval=3,
+        formant_preserve=False,
+        apply_micro_tuning=True,
+    )
+    res_clip = updated_m.clips[0]
+    assert res_clip.pitch_shift.semitone_interval == 2
+    assert res_clip.pitch_shift.formant_preserve is True
+
+
+def test_pass2_m4_camelot_wheel_blocks_key_click_on_unpitched_drums(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """Pass-2 M4: CamelotWheelWidget blocks key_clicked on DRUMS but allows Shift+Click."""
+    from mashup_studio.gui_models import HarmonicMatchViewModel
+    from mashup_studio.gui_widgets import CamelotWheelWidget
+
+    ckey = CamelotKey.parse("8A")
+    ka = KeyAnalysis(
+        primary=KeyCandidate(ckey.canonical_tonic, ckey.mode, ckey, 0.9),
+        tuning_frequency_hz=440.0,
+        detuning_cents=0.0,
+        confidence=0.9,
+        first_to_second_relative_strength=0.4,
+        profile=KeyProfile.EDMA,
+    )
+    trk = SourceTrackRef(
+        track_id="trk-m4",
+        audio_sha256=_sha("m4-drums"),
+        original_filename="d.wav",
+        duration_frames=SR * 4,
+        sample_rate_hz=SR,
+        key_analysis=ka,
+    )
+    drum_clip = StemClip("c-drums", "trk-m4", StemKind.DRUMS, SR * 4)
+    vox_clip = StemClip("c-vox", "trk-m4", StemKind.VOCALS, SR * 4)
+    manifest = MashupProjectManifest(
+        project_id="p-m4",
+        title="M4 Wheel",
+        sample_rate_hz=SR,
+        master_key=CamelotKey.parse("8A"),
+        tracks=(trk,),
+        clips=(drum_clip, vox_clip),
+    )
+
+    wheel = CamelotWheelWidget()
+    wheel.resize(180, 180)
+    wheel.show()
+    qt_app.processEvents()
+    key_clicks: list[CamelotKey] = []
+    master_clicks: list[CamelotKey] = []
+    wheel.key_clicked.connect(key_clicks.append)
+    wheel.master_key_clicked.connect(master_clicks.append)
+    try:
+        drum_state = HarmonicMatchViewModel.compute_for_manifest(manifest, "c-drums")
+        assert drum_state.is_unpitched is True
+        wheel.set_badge_state(drum_state)
+
+        center, r_outer, r_mid, _r_inner = wheel._wheel_geometry()
+        target_key = CamelotKey.parse("12B")
+        click_pt = wheel._sector_point(target_key, 0.5 * (r_mid + r_outer), center)
+        assert wheel.hit_test_key(click_pt) == target_key
+
+        # Plain click on unpitched DRUMS must NOT emit key_clicked
+        wheel.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                click_pt,
+                click_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert key_clicks == []
+        assert master_clicks == []
+
+        # Shift+Click STILL emits master_key_clicked even on unpitched DRUMS!
+        wheel.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                click_pt,
+                click_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert key_clicks == []
+        assert master_clicks == [target_key]
+
+        # Pitched clip emits key_clicked normally
+        vox_state = HarmonicMatchViewModel.compute_for_manifest(manifest, "c-vox")
+        assert vox_state.is_unpitched is False
+        wheel.set_badge_state(vox_state)
+        wheel.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                click_pt,
+                click_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert key_clicks == [target_key]
+    finally:
+        wheel.close()
+        wheel.deleteLater()
+        qt_app.processEvents()
+
+
+def test_pass2_l4_minimap_fallback_phrase_offset_and_right_lens_bounds(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """Pass-2 L4: Minimap never applies mismatched ref_clip_offset and clamps zoomed right lens."""
+    from mashup_studio.gui_widgets import TimelineMinimapBar
+
+    bar = TimelineMinimapBar()
+    bar.resize(400, 28)
+    bar.show()
+    qt_app.processEvents()
+    try:
+        total_frames = SR * 100
+        # Track A has NO phrases and sits at offset SR * 50; Track B has a CHORUS at [0..SR*20]
+        trk_a = SourceTrackRef(
+            track_id="trk-l4-a",
+            audio_sha256=_sha("l4-a"),
+            original_filename="a.wav",
+            duration_frames=total_frames,
+            sample_rate_hz=SR,
+        )
+        trk_b = SourceTrackRef(
+            track_id="trk-l4-b",
+            audio_sha256=_sha("l4-b"),
+            original_filename="b.wav",
+            duration_frames=total_frames,
+            sample_rate_hz=SR,
+            phrases=(
+                PhraseSegment(
+                    label=PhraseLabel.CHORUS,
+                    start_seconds=0.0,
+                    end_seconds=20.0,
+                    start_frame=0,
+                    end_frame=SR * 20,
+                    start_bar=0,
+                    end_bar=10,
+                ),
+            ),
+        )
+        manifest = MashupProjectManifest(
+            project_id="p-l4",
+            title="Minimap L4",
+            sample_rate_hz=SR,
+            tracks=(trk_a, trk_b),
+            clips=(
+                StemClip(
+                    "c-l4-a",
+                    "trk-l4-a",
+                    StemKind.FULL_MIX,
+                    total_frames,
+                    timeline_offset_frames=SR * 50,
+                ),
+                StemClip(
+                    "c-l4-b",
+                    "trk-l4-b",
+                    StemKind.VOCALS,
+                    total_frames,
+                    timeline_offset_frames=0,
+                ),
+            ),
+        )
+        # Zoom tightly into the far right edge [99s..100s] with ref_track_id pointing to trk-l4-a!
+        bar.sync_state(
+            manifest,
+            max_timeline_frames=float(total_frames),
+            visible_start_frame=float(SR * 99),
+            visible_end_frame=float(total_frames),
+            playhead_frame=SR * 99,
+            ref_track_id="trk-l4-a",
+            ref_clip_offset_frames=SR * 50,
+        )
+        tr = bar._track_rect()
+        x0, x1 = bar._lens_edges_px(tr)
+        assert x0 >= tr.left() - 1e-6
+        assert x1 <= tr.right() + 1e-6
+        assert (x1 - x0) == pytest.approx(14.0, abs=0.1)
+
+        # Render and verify Track B's fallback CHORUS phrase sits at [0..20s] (left), NOT [50..70s]
+        img = bar.grab().toImage()
+        phrase_y = round(tr.top() + 4.0)
+        x_10s = round(bar._frame_to_x(float(SR * 10), tr))
+        x_60s = round(bar._frame_to_x(float(SR * 60), tr))
+        col_10s = img.pixelColor(x_10s, phrase_y)
+        col_60s = img.pixelColor(x_60s, phrase_y)
+        # CHORUS color is brighter than dark trough #080B11 at 10s; 60s stays dark trough!
+        assert (col_10s.red() + col_10s.green() + col_10s.blue()) > 120
+        assert (col_60s.red() + col_60s.green() + col_60s.blue()) < 70
+
+        # Also verify zoomed-in left edge keeps full 14px width strictly within [tr.left, tr.right]
+        bar.sync_state(
+            manifest,
+            max_timeline_frames=float(total_frames),
+            visible_start_frame=0.0,
+            visible_end_frame=float(SR),
+            playhead_frame=0,
+            ref_track_id="trk-l4-a",
+            ref_clip_offset_frames=SR * 50,
+        )
+        lx0, lx1 = bar._lens_edges_px(tr)
+        assert lx0 >= tr.left() - 1e-6
+        assert lx1 <= tr.right() + 1e-6
+        assert (lx1 - lx0) == pytest.approx(14.0, abs=0.1)
+    finally:
+        bar.close()
+        bar.deleteLater()
+        qt_app.processEvents()
+
+
+# ===========================================================================
+# Part G: Pass-3 Slice C Regressions (HIGH-2, MEDIUM-2)
+# ===========================================================================
+
+
+def test_pass3_high2_bipolar_slider_non_shift_handle_drag_abort(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """Pass-3 HIGH-2: Non-Shift handle drag + Escape/focusOut/disable aborts Qt6 pressedControl."""
+    from mashup_studio.gui_widgets import BipolarDbSlider
+
+    slider = BipolarDbSlider(default_value=0)
+    slider.setRange(-240, 120)
+    slider.setValue(0)
+    slider.resize(160, 22)
+    slider.show()
+    qt_app.processEvents()
+
+    released_count = 0
+    value_changes: list[int] = []
+
+    def _on_released() -> None:
+        nonlocal released_count
+        released_count += 1
+
+    slider.sliderReleased.connect(_on_released)
+    slider.valueChanged.connect(value_changes.append)
+
+    def _handle_center() -> QtCore.QPointF:
+        opt = QtWidgets.QStyleOptionSlider()
+        slider.initStyleOption(opt)
+        rect = slider.style().subControlRect(
+            QtWidgets.QStyle.ComplexControl.CC_Slider,
+            opt,
+            QtWidgets.QStyle.SubControl.SC_SliderHandle,
+            slider,
+        )
+        return QtCore.QPointF(rect.center())
+
+    try:
+        # 1. Non-Shift handle drag + Escape reverts to _drag_start_val and stops subsequent moves
+        pt0 = _handle_center()
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt0,
+                pt0,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.isSliderDown() is True
+        move1 = QtCore.QPointF(pt0.x() + 30.0, pt0.y())
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move1,
+                move1,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() != 0
+        slider.keyPressEvent(
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() == 0
+        assert slider.isSliderDown() is False
+        assert released_count == 1
+        value_changes.clear()
+        stale_move = QtCore.QPointF(pt0.x() - 40.0, pt0.y())
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                stale_move,
+                stale_move,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() == 0
+        assert value_changes == []
+
+        # 2. Non-Shift handle drag + focusOut aborts pressedControl cleanly
+        pt1 = _handle_center()
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt1,
+                pt1,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        move2 = QtCore.QPointF(pt1.x() - 35.0, pt1.y())
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move2,
+                move2,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        v_at_focus_out = slider.value()
+        assert v_at_focus_out != 0
+        slider.focusOutEvent(QtGui.QFocusEvent(QtCore.QEvent.Type.FocusOut))
+        assert slider.isSliderDown() is False
+        assert released_count == 2
+        value_changes.clear()
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(pt1.x() + 25.0, pt1.y()),
+                QtCore.QPointF(pt1.x() + 25.0, pt1.y()),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() == v_at_focus_out
+        assert value_changes == []
+
+        # 3. Non-Shift handle drag + disable + re-enable aborts pressedControl cleanly
+        slider.setValue(0)
+        pt2 = _handle_center()
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt2,
+                pt2,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        move3 = QtCore.QPointF(pt2.x() - 25.0, pt2.y())
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move3,
+                move3,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        v_at_disable = slider.value()
+        assert v_at_disable != 0
+        slider.setEnabled(False)
+        assert slider.isSliderDown() is False
+        assert released_count == 3
+        slider.setEnabled(True)
+        value_changes.clear()
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(pt2.x() + 30.0, pt2.y()),
+                QtCore.QPointF(pt2.x() + 30.0, pt2.y()),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() == v_at_disable
+        assert value_changes == []
+
+        # 4. cancel_fine_drag(emit_released=False) suppresses release AND clears pressedControl
+        slider.setValue(0)
+        pt3 = _handle_center()
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt3,
+                pt3,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        move4 = QtCore.QPointF(pt3.x() + 20.0, pt3.y())
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move4,
+                move4,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        v_cancelled = slider.value()
+        slider.cancel_fine_drag(emit_released=False)
+        assert slider.isSliderDown() is False
+        assert released_count == 3
+        value_changes.clear()
+        slider.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(pt3.x() - 35.0, pt3.y()),
+                QtCore.QPointF(pt3.x() - 35.0, pt3.y()),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider.value() == v_cancelled
+        assert value_changes == []
+    finally:
+        slider.close()
+        slider.deleteLater()
+        qt_app.processEvents()
+
+
+def test_pass3_medium2_musical_semitone_untouched_415_2hz_clip() -> None:
+    """Pass-3 MEDIUM-2: Untouched 8A clip at 415.2 Hz is NOT misclassified as -1 st (1A)."""
+    from mashup_studio.contracts import PitchShiftSpec
+    from mashup_studio.gui_models import (
+        HarmonicMatchViewModel,
+        _musical_semitone_interval,
+        decompose_semitone_and_micro_tuning,
+    )
+
+    k8a = CamelotKey.parse("8A")
+    ka_415 = KeyAnalysis(
+        primary=KeyCandidate(k8a.canonical_tonic, k8a.mode, k8a, 0.94),
+        tuning_frequency_hz=415.2,
+        detuning_cents=tuning_offset_cents(415.2, 440.0),
+        confidence=0.94,
+        first_to_second_relative_strength=0.5,
+        profile=KeyProfile.EDMA,
+    )
+    trk = SourceTrackRef(
+        track_id="trk-415",
+        audio_sha256=_sha("tuning-415-2"),
+        original_filename="baroque_415_2hz.wav",
+        duration_frames=SR * 4,
+        sample_rate_hz=SR,
+        key_analysis=ka_415,
+    )
+    clip = StemClip(
+        clip_id="clip-415",
+        track_id="trk-415",
+        stem_kind=StemKind.VOCALS,
+        source_out_frame=SR * 4,
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-415",
+        title="415.2 Hz Untouched",
+        sample_rate_hz=SR,
+        master_key=k8a,
+        tracks=(trk,),
+        clips=(clip,),
+    )
+    badge = HarmonicMatchViewModel.compute_for_manifest(manifest, "clip-415")
+    assert badge.current_semitone_shift == 0
+    assert badge.current_landed_key == k8a
+    assert badge.is_currently_compatible is True
+
+    # Also verify untouched sharp clip near +100c (466.3 Hz) is not misclassified
+    assert _musical_semitone_interval(PitchShiftSpec(), 466.3, 440.0) == 0
+
+    # Compensated clips at 415.2 Hz STILL recover their exact musical semitone interval!
+    for musical_st in (-2, -1, 0, 1, 2):
+        st, cents = decompose_semitone_and_micro_tuning(musical_st, 415.2, 440.0)
+        spec = PitchShiftSpec(semitone_interval=st, micro_tuning_cents=cents)
+        assert _musical_semitone_interval(spec, 415.2, 440.0) == musical_st
+
+
+def test_pass4_bipolar_slider_secondary_button_and_middle_button_escape(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """Pass-4 #3: RightButton during Shift-drag doesn't wedge; MiddleButton records pre-drag val."""
+    from mashup_studio.gui_widgets import BipolarDbSlider
+
+    slider = BipolarDbSlider(default_value=0)
+    slider.setRange(-960, 120)
+    slider.setValue(-200)
+    slider.resize(160, 22)
+    slider.show()
+    qt_app.processEvents()
+
+    released = 0
+
+    def _on_rel() -> None:
+        nonlocal released
+        released += 1
+
+    slider.sliderReleased.connect(_on_rel)
+    try:
+        pt = QtCore.QPointF(80.0, 11.0)
+        # 3a: Shift+LeftButton drag + stray RightButton press -> LeftButton release still finishes!
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert slider.isSliderDown() is True
+        assert slider._fine_anchor_x is not None
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.MouseButton.LeftButton | QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert slider._fine_anchor_x is not None
+        slider.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        )
+        assert slider.isSliderDown() is False
+        assert released == 1
+
+        # 3b: MiddleButton press records _drag_start_val == -200 so Escape restores -200 (not 0)
+        slider.setValue(-200)
+        left_pt = QtCore.QPointF(20.0, 11.0)
+        slider.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                left_pt,
+                left_pt,
+                QtCore.Qt.MouseButton.MiddleButton,
+                QtCore.Qt.MouseButton.MiddleButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert slider._drag_start_val == -200
+        if slider.isSliderDown():
+            slider.keyPressEvent(
+                QtGui.QKeyEvent(
+                    QtCore.QEvent.Type.KeyPress,
+                    QtCore.Qt.Key.Key_Escape,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert slider.value() == -200
+            assert slider.isSliderDown() is False
+    finally:
+        slider.close()
+        slider.deleteLater()
+        qt_app.processEvents()

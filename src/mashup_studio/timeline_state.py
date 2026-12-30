@@ -32,6 +32,7 @@ from mashup_studio.contracts import (
     SourceTrackRef,
     StemClip,
     StemKind,
+    TempoAutomationPoint,
     WarpAnchor,
 )
 from mashup_studio.phrase_align import (
@@ -157,6 +158,68 @@ def _llround(value: float) -> int:
     return -math.floor(-value + 0.5)
 
 
+def master_beat_to_timeline_frame(
+    beat: float,
+    *,
+    sample_rate_hz: int,
+    master_bpm: float,
+    tempo_automation: Sequence[TempoAutomationPoint] = (),
+) -> float:
+    """Integrate master tempo automation to convert a master beat into a timeline sample frame."""
+    target_beat = max(0.0, _require_finite_float(beat, "beat"))
+    sr = float(_require_sample_rate(sample_rate_hz))
+    bpm = max(1.0, _require_finite_float(master_bpm, "master_bpm"))
+    if not tempo_automation:
+        return target_beat * (60.0 / bpm) * sr
+    elapsed_sec = 0.0
+    cur_beat = 0.0
+    cur_bpm = bpm
+    for pt in tempo_automation:
+        pt_beat = float(pt.position_beats)
+        if pt_beat <= 0.0:
+            cur_bpm = float(pt.bpm)
+            continue
+        if target_beat <= pt_beat:
+            elapsed_sec += (target_beat - cur_beat) * (60.0 / cur_bpm)
+            return elapsed_sec * sr
+        elapsed_sec += (pt_beat - cur_beat) * (60.0 / cur_bpm)
+        cur_beat = pt_beat
+        cur_bpm = float(pt.bpm)
+    elapsed_sec += (target_beat - cur_beat) * (60.0 / cur_bpm)
+    return elapsed_sec * sr
+
+
+def timeline_frames_to_master_beats(
+    frame: float,
+    *,
+    sample_rate_hz: int,
+    master_bpm: float,
+    tempo_automation: Sequence[TempoAutomationPoint] = (),
+) -> float:
+    """Convert a timeline sample frame into master beat coordinates honoring tempo automation."""
+    target_frame = max(0.0, _require_finite_float(frame, "frame"))
+    sr = float(_require_sample_rate(sample_rate_hz))
+    bpm = max(1.0, _require_finite_float(master_bpm, "master_bpm"))
+    t_sec = target_frame / sr
+    if not tempo_automation:
+        return t_sec * (bpm / 60.0)
+    cur_beat = 0.0
+    cur_sec = 0.0
+    cur_bpm = bpm
+    for pt in tempo_automation:
+        pt_beat = float(pt.position_beats)
+        if pt_beat <= 0.0:
+            cur_bpm = float(pt.bpm)
+            continue
+        seg_dt = (pt_beat - cur_beat) * (60.0 / cur_bpm)
+        if t_sec <= cur_sec + seg_dt:
+            return cur_beat + (t_sec - cur_sec) * (cur_bpm / 60.0)
+        cur_sec += seg_dt
+        cur_beat = pt_beat
+        cur_bpm = float(pt.bpm)
+    return cur_beat + (t_sec - cur_sec) * (cur_bpm / 60.0)
+
+
 # ---------------------------------------------------------------------------
 # Enumerations
 # ---------------------------------------------------------------------------
@@ -184,6 +247,8 @@ class TimelineInteractionMode(StrEnum):
     IDLE = "idle"
     PANNING = "panning"
     DRAGGING_CLIP = "dragging_clip"
+    DRAGGING_CLIP_IN = "dragging_clip_in"
+    DRAGGING_CLIP_OUT = "dragging_clip_out"
     SLIPPING_BEATGRID = "slipping_beatgrid"
     DRAGGING_WARP_ANCHOR = "dragging_warp_anchor"
     SCRUBBING_PLAYHEAD = "scrubbing_playhead"
@@ -996,6 +1061,26 @@ class WarpAnchorHit:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipEdgeHit:
+    """Hit-test result identifying the left (``"in"``) or right (``"out"``) trim edge of a clip."""
+
+    clip: StemClip
+    edge: str  # "in" | "out"
+    x_px: float
+    distance_px: float
+
+
+@dataclass(frozen=True, slots=True)
+class PhraseBlockHit:
+    """Hit-test result identifying a phrase block in the top phrase ruler."""
+
+    phrase_index: int
+    phrase: PhraseSegment
+    timeline_start_frame: int
+    timeline_end_frame: int
+
+
+@dataclass(frozen=True, slots=True)
 class TimelineLayout:
     """Complete computed logical-pixel geometry for rulers, lanes, and vertical scroll bounds."""
 
@@ -1093,6 +1178,61 @@ class TimelineLayout:
                             distance_px=dist,
                         )
         return best
+
+    def hit_test_clip_edge(
+        self,
+        px: float,
+        py: float,
+        viewport: TimelineViewport,
+        *,
+        edge_px: float = 7.0,
+        min_clip_width_px: float = 24.0,
+    ) -> ClipEdgeHit | None:
+        """Return a :class:`ClipEdgeHit` if ``(px, py)`` sits on a clip's left/right trim edge."""
+        lane = self.hit_test_lane(px, py)
+        if lane is None or not lane.layers:
+            return None
+        for layer in reversed(lane.layers):
+            x0 = viewport.frame_to_x(float(layer.time_map.active_timeline_start_frame))
+            x1 = viewport.frame_to_x(float(layer.time_map.active_timeline_end_frame))
+            if (x1 - x0) < min_clip_width_px:
+                continue
+            d_in = abs(px - x0)
+            d_out = abs(px - x1)
+            if d_in <= edge_px and d_in <= d_out:
+                return ClipEdgeHit(clip=layer.clip, edge="in", x_px=x0, distance_px=d_in)
+            if d_out <= edge_px:
+                return ClipEdgeHit(clip=layer.clip, edge="out", x_px=x1, distance_px=d_out)
+        return None
+
+    def hit_test_phrase_block(
+        self,
+        px: float,
+        py: float,
+        viewport: TimelineViewport,
+        ref_track: SourceTrackRef | None,
+        *,
+        ref_shift_frames: int = 0,
+    ) -> PhraseBlockHit | None:
+        """Return a :class:`PhraseBlockHit` when ``(px, py)`` lies inside a phrase ruler pill."""
+        if ref_track is None or not ref_track.phrases:
+            return None
+        if not self.phrase_ruler_rect.contains_point(px, py):
+            return None
+        frame = viewport.x_to_frame(px)
+        for idx, phrase in enumerate(ref_track.phrases):
+            if phrase.end_frame + ref_shift_frames <= 0:
+                continue
+            tl_start = max(0, phrase.start_frame + ref_shift_frames)
+            tl_end = max(tl_start + 1, phrase.end_frame + ref_shift_frames)
+            if float(tl_start) <= frame <= float(tl_end):
+                return PhraseBlockHit(
+                    phrase_index=idx,
+                    phrase=phrase,
+                    timeline_start_frame=tl_start,
+                    timeline_end_frame=tl_end,
+                )
+        return None
 
 
 def _canonical_stem_sort_key(clip: StemClip) -> tuple[int, int, str]:
@@ -1732,6 +1872,12 @@ class TimelineState:
     selected_clip_id: str | None = None
     selected_warp_anchor: tuple[str, int] | None = None  # (clip_id, anchor_index)
     hovered_warp_anchor: tuple[str, int] | None = None  # (clip_id, anchor_index)
+    hovered_clip_id: str | None = None
+    hovered_clip_edge: tuple[str, str] | None = None  # (clip_id, "in" | "out")
+    hovered_phrase_index: int | None = None
+    loop_enabled: bool = False
+    loop_start_frame: int = 0
+    loop_end_frame: int = 0
     active_snap_guide: ActiveSnapGuide | None = None
     reference_track_id: str | None = None
     interaction_mode: TimelineInteractionMode = TimelineInteractionMode.IDLE
@@ -1880,6 +2026,11 @@ class TimelineController:
             self._state.selected_clip_id = None
         self._validate_selected_warp_anchor()
         self._state.sync_max_timeline_frames()
+        layout = self._state.compute_layout()
+        self._state.viewport = self._state.viewport.with_scroll_y(
+            self._state.viewport.scroll_y_px,
+            layout.max_scroll_y_px,
+        )
         self._mark_buckets_dirty()
 
     def _validate_selected_warp_anchor(self) -> None:
@@ -1967,6 +2118,12 @@ class TimelineController:
                 sample_rate_hz=manifest.sample_rate_hz,
             )
         self._state.sync_max_timeline_frames()
+        target_scroll_y = 0.0 if reset_undo else self._state.viewport.scroll_y_px
+        layout = self._state.compute_layout()
+        self._state.viewport = self._state.viewport.with_scroll_y(
+            target_scroll_y,
+            layout.max_scroll_y_px,
+        )
         if (
             self._state.selected_clip_id is not None
             and self._state.clip_by_id(self._state.selected_clip_id) is None
@@ -2009,6 +2166,30 @@ class TimelineController:
     def pan_by_pixels(self, delta_x_px: float) -> TimelineViewport:
         updated = self._state.viewport.pan_by_pixels(delta_x_px)
         if updated != self._state.viewport:
+            self._state.viewport = updated
+            self._mark_buckets_dirty()
+        return self._state.viewport
+
+    def pan_to_frame(self, start_frame: float) -> TimelineViewport:
+        """Jump viewport start directly to ``start_frame`` (clamped to timeline bounds)."""
+        updated = self._state.viewport.pan_to_frame(start_frame)
+        if updated != self._state.viewport:
+            self._state.viewport = updated
+            self._mark_buckets_dirty()
+        return self._state.viewport
+
+    def set_viewport_range(self, start_frame: float, end_frame: float) -> TimelineViewport:
+        """Frame ``[start_frame, end_frame]`` inside the waveform viewport cleanly."""
+        s = max(0.0, _require_finite_float(start_frame, "start_frame"))
+        e = max(s + 1.0, _require_finite_float(end_frame, "end_frame"))
+        vp = self._state.viewport
+        req_fpp = (e - s) / vp.waveform_width_px
+        clamped_fpp = max(vp.min_frames_per_pixel, min(vp.max_frames_per_pixel, req_fpp))
+        new_vis = vp.waveform_width_px * clamped_fpp
+        max_start = max(0.0, float(vp.max_timeline_frames) - new_vis)
+        clamped_start = max(0.0, min(max_start, s))
+        updated = replace(vp, start_frame=clamped_start, frames_per_pixel=clamped_fpp)
+        if updated != vp:
             self._state.viewport = updated
             self._mark_buckets_dirty()
         return self._state.viewport
@@ -2076,6 +2257,85 @@ class TimelineController:
         if self._state.hovered_warp_anchor != target:
             self._state.hovered_warp_anchor = target
             self._mark_uniforms_dirty()
+
+    def set_hovered_clip(self, clip_id: str | None) -> None:
+        if self._state.hovered_clip_id != clip_id:
+            self._state.hovered_clip_id = clip_id
+            self._mark_uniforms_dirty()
+
+    def set_hovered_clip_edge(self, edge: tuple[str, str] | None) -> None:
+        if self._state.hovered_clip_edge != edge:
+            self._state.hovered_clip_edge = edge
+            self._mark_uniforms_dirty()
+
+    def set_hovered_phrase_index(self, phrase_index: int | None) -> None:
+        if self._state.hovered_phrase_index != phrase_index:
+            self._state.hovered_phrase_index = phrase_index
+            self._mark_uniforms_dirty()
+
+    def set_loop_region(
+        self,
+        start_frame: int,
+        end_frame: int,
+        *,
+        enabled: bool = True,
+    ) -> tuple[bool, int, int]:
+        """Configure playback loop brace ``[start_frame, end_frame]`` on the fast uniform path."""
+        s = max(0, _require_int(start_frame, "start_frame"))
+        e = max(0, _require_int(end_frame, "end_frame"))
+        if e <= s:
+            s, e = 0, 0
+            en = False
+        else:
+            en = bool(enabled)
+        if (
+            self._state.loop_enabled != en
+            or self._state.loop_start_frame != s
+            or self._state.loop_end_frame != e
+        ):
+            self._state.loop_enabled = en
+            self._state.loop_start_frame = s
+            self._state.loop_end_frame = e
+            self._mark_uniforms_dirty()
+        return (self._state.loop_enabled, self._state.loop_start_frame, self._state.loop_end_frame)
+
+    def set_loop_enabled(self, enabled: bool) -> bool:
+        """Toggle playback loop brace (auto-initializes an 8-bar default loop if unset)."""
+        flag = bool(enabled)
+        if flag and self._state.loop_end_frame <= self._state.loop_start_frame:
+            sr = self._state.manifest.sample_rate_hz
+            bpm = max(1.0, self._state.manifest.master_bpm)
+            eight_bars = round((60.0 / bpm) * 32.0 * float(sr))
+            start = max(0, self._state.playhead_frame)
+            ref = self._state.reference_track()
+            if ref is not None and ref.phrases:
+                ref_shift = self._state.reference_clip_offset_frames(ref.track_id) + (
+                    ref.beat_grid.slip_offset_frames if ref.beat_grid is not None else 0
+                )
+                visible_phrases = [p for p in ref.phrases if (p.end_frame + ref_shift) > 0]
+                if visible_phrases:
+                    matched = next(
+                        (
+                            p
+                            for p in visible_phrases
+                            if (p.start_frame + ref_shift) <= start < (p.end_frame + ref_shift)
+                        ),
+                        visible_phrases[0],
+                    )
+                    s = max(0, matched.start_frame + ref_shift)
+                    e = max(s + 1, matched.end_frame + ref_shift)
+                else:
+                    s = start
+                    e = start + max(sr, eight_bars)
+            else:
+                s = start
+                e = start + max(sr, eight_bars)
+            self._state.loop_start_frame = s
+            self._state.loop_end_frame = e
+        if self._state.loop_enabled != flag:
+            self._state.loop_enabled = flag
+            self._mark_uniforms_dirty()
+        return self._state.loop_enabled
 
     def set_selected_warp_anchor(self, target: tuple[str, int] | None) -> None:
         if self._state.selected_warp_anchor != target:
@@ -2372,6 +2632,10 @@ class TimelineController:
             self._state.selected_clip_id = remaining[0].clip_id if remaining else None
         self._validate_selected_warp_anchor()
         self._state.sync_max_timeline_frames()
+        self._state.viewport = self._state.viewport.with_scroll_y(
+            self._state.viewport.scroll_y_px,
+            self._state.compute_layout().max_scroll_y_px,
+        )
         if record_undo:
             self._undo.push(f"Remove clip ({clip_id})", before, self._snapshot())
         self._mark_buckets_dirty()
@@ -2420,6 +2684,301 @@ class TimelineController:
         self._mark_buckets_dirty()
         return cloned
 
+    @staticmethod
+    def _prune_collinear_unpinned_tail(
+        anchors: list[WarpAnchor],
+        end_s: int,
+        end_t: int,
+    ) -> None:
+        """Drop trailing unpinned collinear boundary anchors before appending ``(end_s, end_t)``."""
+        while anchors and (not anchors[-1].pinned) and anchors[-1].source_frame < end_s:
+            cand = anchors[-1]
+            if len(anchors) >= 2:
+                prev_s = float(anchors[-2].source_frame)
+                prev_t = float(anchors[-2].target_frame)
+            elif cand.source_frame > 0 and cand.target_frame > 0:
+                prev_s = 0.0
+                prev_t = 0.0
+            else:
+                break
+            denom = float(end_s) - prev_s
+            if denom <= 0.0:
+                break
+            interp_t = prev_t + (float(cand.source_frame) - prev_s) * (
+                (float(end_t) - prev_t) / denom
+            )
+            if abs(interp_t - float(cand.target_frame)) <= 1.0:
+                anchors.pop()
+            else:
+                break
+
+    @staticmethod
+    def _prune_collinear_unpinned_head(
+        anchors: list[WarpAnchor],
+        start_s: int = 0,
+        start_t: int = 0,
+    ) -> None:
+        """Drop leading unpinned collinear boundary anchors after ``(start_s, start_t)``."""
+        while len(anchors) >= 2 and (not anchors[0].pinned):
+            cand = anchors[0]
+            nxt = anchors[1]
+            denom = float(nxt.source_frame - start_s)
+            if denom <= 0.0:
+                break
+            interp_t = float(start_t) + (float(cand.source_frame - start_s)) * (
+                float(nxt.target_frame - start_t) / denom
+            )
+            if abs(interp_t - float(cand.target_frame)) <= 1.0:
+                anchors.pop(0)
+            else:
+                break
+
+    def trim_clip_in(
+        self,
+        clip_id: str,
+        raw_timeline_start_frame: int,
+        *,
+        fine_nudge: bool = False,
+        min_clip_frames: int = 256,
+        record_undo: bool = True,
+        base_clip: StemClip | None = None,
+    ) -> tuple[StemClip, ActiveSnapGuide | None]:
+        """Non-destructively trim a clip's left (in) edge while keeping audio timeline-locked."""
+        live_clip = self._state.clip_by_id(clip_id)
+        if live_clip is None:
+            raise ContractValidationError(f"Unknown clip_id: {clip_id!r}.")
+        clip = live_clip if base_clip is None else base_clip
+        if clip.clip_id != clip_id:
+            raise ContractValidationError(
+                f"base_clip.clip_id ({clip.clip_id!r}) must match clip_id ({clip_id!r})."
+            )
+        min_len = max(1, _require_int(min_clip_frames, "min_clip_frames"))
+        raw_start = max(0, _require_int(raw_timeline_start_frame, "raw_timeline_start_frame"))
+
+        ref_track = self._state.reference_track()
+        ref_grid = ref_track.beat_grid if ref_track is not None else None
+        ref_phrases = ref_track.phrases if ref_track is not None else ()
+        ref_offset = (
+            self._state.reference_clip_offset_frames(
+                ref_track.track_id,
+                exclude_clip_id=clip.clip_id if ref_track.track_id == clip.track_id else None,
+            )
+            if ref_track is not None
+            else 0
+        )
+        snapped_start, guide = snap_timeline_frame(
+            raw_start,
+            ref_grid,
+            ref_phrases,
+            self._state.viewport,
+            self._state.snap_config,
+            ref_clip_offset_frames=ref_offset,
+            fine_nudge=fine_nudge,
+            previous_snap_guide=self._state.active_snap_guide,
+        )
+        self._state.active_snap_guide = guide
+
+        curr_len = clip.source_out_frame - clip.source_in_frame
+        effective_min = min(min_len, curr_len)
+        max_in = max(0, clip.source_out_frame - effective_min)
+
+        tmap = ClipTimeMap.from_clip(clip)
+        if not clip.time_map:
+            delta = snapped_start - clip.timeline_offset_frames
+            desired_in = clip.source_in_frame + delta
+            clamped_in = max(0, min(max_in, desired_in))
+            applied_delta = clamped_in - clip.source_in_frame
+            new_offset = clip.timeline_offset_frames + applied_delta
+            if new_offset < 0:
+                shift_fix = -new_offset
+                new_offset = 0
+                clamped_in = min(max_in, clamped_in + shift_fix)
+            updated = replace(
+                clip,
+                source_in_frame=clamped_in,
+                timeline_offset_frames=new_offset,
+            )
+        else:
+            abs_src = _llround(
+                tmap.timeline_to_source_frame(float(snapped_start), clip_relative=False)
+            )
+            min_in = 0
+            if tmap.source_to_timeline_frame(0.0, clip_relative=False) < 0.0:
+                min_in = max(
+                    0,
+                    math.ceil(tmap.timeline_to_source_frame(0.0, clip_relative=False)),
+                )
+            while (
+                min_in < max_in
+                and _llround(tmap.source_to_timeline_frame(float(min_in), clip_relative=False)) < 0
+            ):
+                min_in += 1
+            if min_in >= clip.source_out_frame:
+                updated = clip
+            else:
+                clamped_in = max(min_in, min(max_in, abs_src))
+                delta_src = clamped_in - clip.source_in_frame
+                new_tl_start = max(
+                    0,
+                    _llround(tmap.source_to_timeline_frame(float(clamped_in), clip_relative=False)),
+                )
+                delta_tgt = new_tl_start - clip.timeline_offset_frames
+                new_len = clip.source_out_frame - clamped_in
+
+                if (
+                    clamped_in == clip.source_in_frame
+                    and new_tl_start == clip.timeline_offset_frames
+                ):
+                    updated = clip
+                else:
+                    start_pinned = False
+                    rebased: list[WarpAnchor] = []
+                    for a in clip.time_map:
+                        ns = a.source_frame - delta_src
+                        nt = a.target_frame - delta_tgt
+                        if ns == 0 and nt == 0:
+                            start_pinned = a.pinned
+                        elif 0 < ns <= new_len and nt > 0:
+                            rebased.append(
+                                WarpAnchor(source_frame=ns, target_frame=nt, pinned=a.pinned)
+                            )
+                    if not rebased or rebased[-1].source_frame < new_len:
+                        old_len = float(clip.source_out_frame - clip.source_in_frame)
+                        end_t = max(
+                            (rebased[-1].target_frame + 1) if rebased else 1,
+                            _llround(tmap.clip_source_to_target(old_len)) - delta_tgt,
+                        )
+                        self._prune_collinear_unpinned_tail(rebased, new_len, end_t)
+                        end_t = max((rebased[-1].target_frame + 1) if rebased else 1, end_t)
+                        rebased.append(
+                            WarpAnchor(source_frame=new_len, target_frame=end_t, pinned=False)
+                        )
+                    self._prune_collinear_unpinned_head(rebased, 0, 0)
+                    new_time_map = (
+                        WarpAnchor(source_frame=0, target_frame=0, pinned=start_pinned),
+                        *rebased,
+                    )
+                    updated = replace(
+                        clip,
+                        source_in_frame=clamped_in,
+                        timeline_offset_frames=new_tl_start,
+                        time_map=new_time_map,
+                    )
+                    ClipTimeMap.from_clip(updated)
+
+        if updated == live_clip:
+            self._mark_uniforms_dirty()
+            return (live_clip, guide)
+
+        before = self._snapshot()
+        self._state.manifest = self._replace_clip(updated)
+        self._state.sync_max_timeline_frames()
+        self._validate_selected_warp_anchor()
+        if record_undo:
+            self._undo.push(f"Trim clip in ({clip_id})", before, self._snapshot())
+        self._mark_buckets_dirty()
+        return (updated, guide)
+
+    def trim_clip_out(
+        self,
+        clip_id: str,
+        raw_timeline_end_frame: int,
+        *,
+        fine_nudge: bool = False,
+        min_clip_frames: int = 256,
+        record_undo: bool = True,
+        base_clip: StemClip | None = None,
+    ) -> tuple[StemClip, ActiveSnapGuide | None]:
+        """Non-destructively trim a clip's right (out) edge within track bounds."""
+        live_clip = self._state.clip_by_id(clip_id)
+        if live_clip is None:
+            raise ContractValidationError(f"Unknown clip_id: {clip_id!r}.")
+        clip = live_clip if base_clip is None else base_clip
+        if clip.clip_id != clip_id:
+            raise ContractValidationError(
+                f"base_clip.clip_id ({clip.clip_id!r}) must match clip_id ({clip_id!r})."
+            )
+        track = self._state.track_by_id(clip.track_id)
+        max_source_out = track.duration_frames if track is not None else clip.source_out_frame
+        min_len = max(1, _require_int(min_clip_frames, "min_clip_frames"))
+        raw_end = max(0, _require_int(raw_timeline_end_frame, "raw_timeline_end_frame"))
+
+        ref_track = self._state.reference_track()
+        ref_grid = ref_track.beat_grid if ref_track is not None else None
+        ref_phrases = ref_track.phrases if ref_track is not None else ()
+        ref_offset = (
+            self._state.reference_clip_offset_frames(
+                ref_track.track_id,
+                exclude_clip_id=clip.clip_id if ref_track.track_id == clip.track_id else None,
+            )
+            if ref_track is not None
+            else 0
+        )
+        snapped_end, guide = snap_timeline_frame(
+            raw_end,
+            ref_grid,
+            ref_phrases,
+            self._state.viewport,
+            self._state.snap_config,
+            ref_clip_offset_frames=ref_offset,
+            fine_nudge=fine_nudge,
+            previous_snap_guide=self._state.active_snap_guide,
+        )
+        self._state.active_snap_guide = guide
+
+        curr_len = clip.source_out_frame - clip.source_in_frame
+        effective_min = min(min_len, curr_len)
+        tmap = ClipTimeMap.from_clip(clip)
+        min_out = min(max_source_out, clip.source_in_frame + effective_min)
+
+        if not clip.time_map:
+            desired_len = snapped_end - clip.timeline_offset_frames
+            clamped_out = max(min_out, min(max_source_out, clip.source_in_frame + desired_len))
+            updated = replace(clip, source_out_frame=clamped_out)
+        else:
+            abs_src = _llround(
+                tmap.timeline_to_source_frame(float(snapped_end), clip_relative=False)
+            )
+            min_out_warped = min_out
+            if tmap.source_origin > 0:
+                min_out_warped = min(
+                    max_source_out,
+                    max(min_out, clip.source_in_frame + tmap.source_origin + 1),
+                )
+            clamped_out = max(min_out_warped, min(max_source_out, abs_src))
+            new_len = clamped_out - clip.source_in_frame
+
+            if clamped_out == clip.source_out_frame:
+                updated = clip
+            else:
+                kept = [a for a in clip.time_map if a.source_frame <= new_len]
+                if not kept or kept[-1].source_frame < new_len:
+                    end_t = max(
+                        (kept[-1].target_frame + 1) if kept else 1,
+                        _llround(tmap.clip_source_to_target(float(new_len))),
+                    )
+                    self._prune_collinear_unpinned_tail(kept, new_len, end_t)
+                    end_t = max((kept[-1].target_frame + 1) if kept else 1, end_t)
+                    kept.append(WarpAnchor(source_frame=new_len, target_frame=end_t, pinned=False))
+                if not kept or (kept[0].source_frame > 0 and kept[0].target_frame > 0):
+                    kept.insert(0, WarpAnchor(source_frame=0, target_frame=0, pinned=False))
+                new_time_map = tuple(kept)
+                updated = replace(clip, source_out_frame=clamped_out, time_map=new_time_map)
+                ClipTimeMap.from_clip(updated)
+
+        if updated == live_clip:
+            self._mark_uniforms_dirty()
+            return (live_clip, guide)
+
+        before = self._snapshot()
+        self._state.manifest = self._replace_clip(updated)
+        self._state.sync_max_timeline_frames()
+        self._validate_selected_warp_anchor()
+        if record_undo:
+            self._undo.push(f"Trim clip out ({clip_id})", before, self._snapshot())
+        self._mark_buckets_dirty()
+        return (updated, guide)
+
 
 __all__ = [
     "DEFAULT_FRAMES_PER_PIXEL",
@@ -2436,12 +2995,14 @@ __all__ = [
     "PHRASE_COLORS_RGBA",
     "STEM_BADGE_COLORS_RGBA",
     "ActiveSnapGuide",
+    "ClipEdgeHit",
     "ClipTimeMap",
     "EqShaderMultipliers",
     "LaneDisplayMode",
     "LaneLayerItem",
     "LaneRect",
     "MagneticSnapConfig",
+    "PhraseBlockHit",
     "Rect2D",
     "TimelineController",
     "TimelineDirtyFlags",
@@ -2456,6 +3017,7 @@ __all__ = [
     "compute_eq_rgb_multipliers",
     "compute_timeline_layout",
     "mapped_beat_timeline_frames",
+    "master_beat_to_timeline_frame",
     "move_warp_anchor_in_clip",
     "overlaid_layer_alpha",
     "pin_warp_anchor_in_clip",
@@ -2463,5 +3025,6 @@ __all__ = [
     "slip_beatgrid_offset",
     "snap_timeline_frame",
     "source_to_timeline_frame",
+    "timeline_frames_to_master_beats",
     "timeline_to_source_frame",
 ]

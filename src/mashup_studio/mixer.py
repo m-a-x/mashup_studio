@@ -26,6 +26,7 @@ import math
 import os
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Self
@@ -700,21 +701,34 @@ class MashupMixer:
         feeder_poll_interval_s: float = DEFAULT_FEEDER_POLL_INTERVAL_S,
         on_offline_render_error: Callable[[str, AudioProcessingError], None] | None = None,
     ) -> None:
-        if isinstance(sample_rate_hz, bool) or sample_rate_hz not in SUPPORTED_PROJECT_SAMPLE_RATES:
+        if (
+            isinstance(sample_rate_hz, bool)
+            or not isinstance(sample_rate_hz, int)
+            or sample_rate_hz not in SUPPORTED_PROJECT_SAMPLE_RATES
+        ):
             raise ContractValidationError(
                 f"sample_rate_hz must be one of {SUPPORTED_PROJECT_SAMPLE_RATES}, "
                 f"got {sample_rate_hz!r}."
             )
-        if isinstance(offline_workers, bool) or not (1 <= offline_workers <= 3):
+        if (
+            isinstance(offline_workers, bool)
+            or not isinstance(offline_workers, int)
+            or not (1 <= offline_workers <= 3)
+        ):
             raise ContractValidationError(
                 f"offline_workers must be in [1, 3], got {offline_workers!r}."
             )
-        if isinstance(feeder_chunk_frames, bool) or feeder_chunk_frames < 64:
+        if (
+            isinstance(feeder_chunk_frames, bool)
+            or not isinstance(feeder_chunk_frames, int)
+            or feeder_chunk_frames < 64
+        ):
             raise ContractValidationError(
                 f"feeder_chunk_frames must be >= 64, got {feeder_chunk_frames!r}."
             )
         if (
             isinstance(feeder_poll_interval_s, bool)
+            or not isinstance(feeder_poll_interval_s, (int, float))
             or not math.isfinite(feeder_poll_interval_s)
             or feeder_poll_interval_s <= 0.0
         ):
@@ -748,8 +762,10 @@ class MashupMixer:
 
         self._lanes_lock = threading.RLock()
         self._seek_lock = threading.Lock()
+        self._executor_lock = threading.Lock()
+        self._executor_closed = False
         self._lanes: dict[str, _ManagedLane] = {}
-        self._free_slots: list[int] = list(range(max_lanes - 1, -1, -1))
+        self._free_slots: deque[int] = deque(range(max_lanes))
         self._offline_stretcher = SignalsmithStretcher(
             quality_mode=StretchQualityMode.OFFLINE_MASTER
         )
@@ -914,6 +930,7 @@ class MashupMixer:
             else _validate_audio_array(audio)
         )
         lane_registered = False
+        source_mm_handled = False
         try:
             total_frames = int(source_arr.shape[0])
             if total_frames <= 0:
@@ -924,7 +941,9 @@ class MashupMixer:
             resolved_out = total_frames if source_out_frame is None else source_out_frame
             if (
                 isinstance(source_in_frame, bool)
+                or not isinstance(source_in_frame, int)
                 or isinstance(resolved_out, bool)
+                or not isinstance(resolved_out, int)
                 or source_in_frame < 0
                 or resolved_out <= source_in_frame
                 or resolved_out > total_frames
@@ -933,12 +952,17 @@ class MashupMixer:
                     f"Invalid source frame range [{source_in_frame}, {resolved_out}) "
                     f"for audio length {total_frames}."
                 )
-            if isinstance(timeline_offset_frames, bool) or timeline_offset_frames < 0:
+            if (
+                isinstance(timeline_offset_frames, bool)
+                or not isinstance(timeline_offset_frames, int)
+                or timeline_offset_frames < 0
+            ):
                 raise ContractValidationError(
                     f"timeline_offset_frames must be >= 0, got {timeline_offset_frames!r}."
                 )
             if (
                 isinstance(gain_db, bool)
+                or not isinstance(gain_db, (int, float))
                 or not math.isfinite(gain_db)
                 or not (MIN_GAIN_DB <= gain_db <= MAX_GAIN_DB)
             ):
@@ -978,11 +1002,12 @@ class MashupMixer:
                 )
 
             with self._lanes_lock:
+                self._require_open()
                 if lane_id in self._lanes:
                     raise ContractValidationError(f"Lane {lane_id!r} already exists.")
                 if not self._free_slots:
                     raise AudioProcessingError(f"Maximum lane count ({self._max_lanes}) reached.")
-                slot_index = self._free_slots.pop()
+                slot_index = self._free_slots.popleft()
 
                 telem = self._engine.telemetry()
                 playhead = telem["playhead_frame"]
@@ -1022,6 +1047,9 @@ class MashupMixer:
                 worker_dispatched = False
                 try:
                     with lane.lock:
+                        # Hard-drop any lingering deactivation fade-out tail on a recycled slot
+                        # BEFORE publishing this new lane's ring buffer source.
+                        self._engine.configure_lane(slot_index, active=False, reset_dsp=True)
                         # Pre-fill initial ring buffer via atomic swap so lane starts aligned at
                         # playhead.
                         prefill_len = self._initial_prefill_frames()
@@ -1055,10 +1083,11 @@ class MashupMixer:
                         lane.pending_offline_swap = None
                         lane.pending_source_reset = False
                         lane.pending_initial_activation = False
-                        self._engine.configure_lane(slot_index, active=False)
+                        self._engine.configure_lane(slot_index, active=False, reset_dsp=True)
                     self._lanes.pop(lane_id, None)
                     self._free_slots.append(slot_index)
                     if opened_source_mm:
+                        source_mm_handled = True
                         if worker_dispatched and lane.inflight_offline_futures:
                             self._defer_close_memmap_after_futures(
                                 tuple(lane.inflight_offline_futures), source_arr
@@ -1078,7 +1107,7 @@ class MashupMixer:
                     self._offline_render_errors.pop(lane_id, None)
                 return slot_index
         except BaseException:
-            if opened_source_mm and not lane_registered:
+            if opened_source_mm and not lane_registered and not source_mm_handled:
                 self._close_memmap_handle(source_arr)
             raise
 
@@ -1116,6 +1145,7 @@ class MashupMixer:
         """Deactivate and release a mixer lane slot."""
         self._require_open()
         with self._lanes_lock:
+            self._require_open()
             lane = self._lanes.pop(lane_id, None)
             if lane is None:
                 raise KeyError(f"Unknown lane_id: {lane_id!r}.")
@@ -1173,11 +1203,14 @@ class MashupMixer:
         self._require_open()
         lane = self._get_lane(lane_id)
         with lane.lock:
+            if self._closed:
+                raise AudioProcessingError("MashupMixer is already closed.")
             if lane.removed:
                 raise KeyError(f"Unknown lane_id: {lane_id!r}.")
             if gain_db is not None:
                 if (
                     isinstance(gain_db, bool)
+                    or not isinstance(gain_db, (int, float))
                     or not math.isfinite(gain_db)
                     or not (MIN_GAIN_DB <= gain_db <= MAX_GAIN_DB)
                 ):
@@ -1221,6 +1254,8 @@ class MashupMixer:
             )
         lane = self._get_lane(lane_id)
         with lane.lock:
+            if self._closed:
+                raise AudioProcessingError("MashupMixer is already closed.")
             if lane.removed:
                 raise KeyError(f"Unknown lane_id: {lane_id!r}.")
             if lane.timeline_offset_frames == timeline_offset_frames:
@@ -1247,6 +1282,8 @@ class MashupMixer:
         self._require_open()
         lane = self._get_lane(lane_id)
         with lane.lock:
+            if self._closed:
+                raise AudioProcessingError("MashupMixer is already closed.")
             if lane.removed:
                 raise KeyError(f"Unknown lane_id: {lane_id!r}.")
             if lane.faulted:
@@ -1381,6 +1418,8 @@ class MashupMixer:
                 raise AudioProcessingError("Rendered offline buffer contains NaN or Inf samples.")
 
             with lane.lock:
+                if self._closed:
+                    raise AudioProcessingError("MashupMixer is already closed.")
                 if lane.removed:
                     raise KeyError(f"Unknown lane_id: {lane_id!r}.")
                 if lane.faulted:
@@ -1435,7 +1474,7 @@ class MashupMixer:
         while True:
             future_to_wait: concurrent.futures.Future[None] | None = None
             with lane.lock:
-                if self._is_lane_removed_locked(lane) or lane.faulted:
+                if self._closed or self._is_lane_removed_locked(lane) or lane.faulted:
                     return False
                 if lane.offline_render_error is not None:
                     return False
@@ -1459,7 +1498,7 @@ class MashupMixer:
                 remaining = max(0.0, deadline - time.monotonic())
                 try:
                     future_to_wait.result(timeout=remaining)
-                except concurrent.futures.TimeoutError:
+                except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
                     return False
                 last_awaited = future_to_wait
                 continue
@@ -1473,6 +1512,8 @@ class MashupMixer:
         self._require_open()
         lane = self._get_lane(lane_id)
         with lane.lock:
+            if self._closed:
+                raise AudioProcessingError("MashupMixer is already closed.")
             if lane.removed:
                 raise KeyError(f"Unknown lane_id: {lane_id!r}.")
             avail = (
@@ -1510,6 +1551,8 @@ class MashupMixer:
         self._require_open()
         lane = self._get_lane(lane_id)
         with lane.lock:
+            if self._closed:
+                raise AudioProcessingError("MashupMixer is already closed.")
             if lane.removed:
                 raise KeyError(f"Unknown lane_id: {lane_id!r}.")
             ps = lane.preview_stream
@@ -1529,7 +1572,7 @@ class MashupMixer:
             if lane.removed or lane.faulted:
                 return None
             if lane.offline_audio is not None:
-                return np.ascontiguousarray(lane.offline_audio, dtype=np.float32).copy()
+                return _to_stereo_f32(lane.offline_audio).copy()
             length = max(0, lane.source_out_frame - lane.source_in_frame)
             if length <= 0:
                 return None
@@ -1564,7 +1607,7 @@ class MashupMixer:
             if not (params_match and lane.stretch_mode is StretchQualityMode.OFFLINE_MASTER):
                 return None
             if lane.offline_audio is not None:
-                return (np.ascontiguousarray(lane.offline_audio, dtype=np.float32).copy(), True)
+                return (_to_stereo_f32(lane.offline_audio).copy(), True)
             length = max(0, lane.source_out_frame - lane.source_in_frame)
             if length <= 0:
                 return None
@@ -1668,6 +1711,7 @@ class MashupMixer:
         self._require_open()
         if (
             isinstance(gain_db, bool)
+            or not isinstance(gain_db, (int, float))
             or not math.isfinite(gain_db)
             or not (MIN_GAIN_DB <= gain_db <= MAX_GAIN_DB)
         ):
@@ -1863,6 +1907,10 @@ class MashupMixer:
 
     def read_headless_capture(self, max_frames: int) -> NDArray[np.float32]:
         self._require_open()
+        if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 0:
+            raise ContractValidationError(
+                f"max_frames must be a non-negative int, got {max_frames!r}."
+            )
         return self._engine.read_headless_capture(max_frames)
 
     def render_block(self, frames: int) -> NDArray[np.float32]:
@@ -1874,12 +1922,15 @@ class MashupMixer:
 
     def close(self) -> None:
         """Stop all threads/streams and release resources idempotently."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._lanes_lock:
+            if self._closed:
+                return
+            self._closed = True
         self.stop_feeder()
         self._engine.stop_headless_stream()
         self._engine.stop_stream()
+        with self._executor_lock:
+            self._executor_closed = True
         self._offline_executor.shutdown(wait=True, cancel_futures=True)
         with self._lanes_lock:
             for lane in self._lanes.values():
@@ -2211,6 +2262,14 @@ class MashupMixer:
                     )
                     wrapped.__cause__ = err
                     self._fault_lane_locked(lane, wrapped)
+                except Exception as err:
+                    if self._is_closed():
+                        continue
+                    wrapped = AudioProcessingError(
+                        f"Unexpected feeder failure for lane {lane.lane_id!r}: {err}"
+                    )
+                    wrapped.__cause__ = err
+                    self._fault_lane_locked(lane, wrapped)
         return total_pushed
 
     def _get_lane(self, lane_id: str) -> _ManagedLane:
@@ -2399,17 +2458,7 @@ class MashupMixer:
         sample_rate_hz = self._sample_rate_hz
         slot_index = lane.slot_index
         persistent_cache = self._persistent_cache
-        source_fp = self._fingerprint_source_slice(source_audio, source_in, source_out)
-        out_path = self._compute_offline_cache_path(
-            slot_index=slot_index,
-            revision=revision,
-            source_fingerprint=source_fp,
-            source_in=source_in,
-            source_out=source_out,
-            sample_rate_hz=sample_rate_hz,
-            time_map=time_map,
-            pitch_shift=pitch_shift,
-        )
+        has_cache_dir = self._cache_dir is not None
 
         expected_frames = _TimeMapEvaluator(source_out - source_in, time_map).total_output_frames
 
@@ -2417,7 +2466,20 @@ class MashupMixer:
             if self._closed:
                 return
             wrote_cache_file = False
+            out_path: Path | None = None
             try:
+                if has_cache_dir:
+                    source_fp = self._fingerprint_source_slice(source_audio, source_in, source_out)
+                    out_path = self._compute_offline_cache_path(
+                        slot_index=slot_index,
+                        revision=revision,
+                        source_fingerprint=source_fp,
+                        source_in=source_in,
+                        source_out=source_out,
+                        sample_rate_hz=sample_rate_hz,
+                        time_map=time_map,
+                        pitch_shift=pitch_shift,
+                    )
                 reused_buf: NDArray[np.float32] | None = None
                 if persistent_cache and out_path is not None and out_path.is_file():
                     candidate_mm: np.memmap[tuple[int, ...], np.dtype[np.float32]] | None = None
@@ -2585,7 +2647,10 @@ class MashupMixer:
                 self._record_offline_render_error(lane, revision, err)
 
         lane.inflight_offline_futures = {f for f in lane.inflight_offline_futures if not f.done()}
-        fut = self._offline_executor.submit(_worker)
+        with self._executor_lock:
+            if self._closed or self._executor_closed:
+                raise AudioProcessingError("MashupMixer is already closed.")
+            fut = self._offline_executor.submit(_worker)
         lane.offline_future = fut
         lane.inflight_offline_futures.add(fut)
 

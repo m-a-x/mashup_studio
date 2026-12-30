@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import multiprocessing
 import os
 import sys
@@ -22,6 +23,7 @@ from platformdirs import PlatformDirs
 from mashup_studio import __version__
 from mashup_studio.contracts import (
     AppDirectoryLayout,
+    ContractValidationError,
     LicenseTrack,
     ManifestSerializationError,
     MashupStudioError,
@@ -55,15 +57,61 @@ class PlatformDirectoryProvider:
         )
 
 
+class _NullTextStream(io.StringIO):
+    """In-memory sink installed when Windows GUI-subsystem builds start with None stdio."""
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+
+def ensure_stdio_streams() -> None:
+    """Guarantee sys.stdout and sys.stderr are writable (safe for Windows --windowed builds)."""
+    if sys.stdout is None:
+        sys.stdout = _NullTextStream()
+    if sys.stderr is None:
+        sys.stderr = _NullTextStream()
+
+
+def _safe_write_stdout(text: str) -> None:
+    stream = sys.stdout
+    if stream is not None:
+        with contextlib.suppress(OSError, ValueError):
+            stream.write(text)
+
+
+def _safe_write_stderr(text: str) -> None:
+    stream = sys.stderr
+    if stream is not None:
+        with contextlib.suppress(OSError, ValueError):
+            stream.write(text)
+
+
 def find_bundled_executable(name: str) -> str | None:
     """Locate an executable bundled with a frozen/local app before falling back to PATH.
 
     Searches PyInstaller's ``sys._MEIPASS``, the active Python/app executable directory
-    (and ``bin/`` / ``ffmpeg/`` / macOS ``Resources/`` subdirectories), and the
-    package-local ``bin/`` directory.
+    (and ``bin/`` / Windows ``Library/bin`` / ``Scripts/`` / ``ffmpeg/`` / macOS
+    ``Resources/`` subdirectories), and the package-local ``bin/`` directory.
     """
-    raw = name.strip()
-    if not raw:
+    raw_name: object = name
+    if not isinstance(raw_name, str):
+        return None
+    raw = raw_name.strip()
+    if (
+        not raw
+        or raw in {".", ".."}
+        or "/" in raw
+        or "\\" in raw
+        or ":" in raw
+        or "\x00" in raw
+        or Path(raw).name != raw
+    ):
         return None
     bin_names = (f"{raw}.exe", raw) if sys.platform == "win32" else (raw,)
 
@@ -89,6 +137,14 @@ def find_bundled_executable(name: str) -> str | None:
                     exe_dir.parent / "Resources" / "bin",
                 )
             )
+            if sys.platform == "win32":
+                search_roots.extend(
+                    (
+                        exe_dir / "Library" / "bin",
+                        exe_dir / "Scripts",
+                        exe_dir.parent / "Library" / "bin",
+                    )
+                )
 
     pkg_dir = Path(__file__).resolve().parent
     search_roots.extend((pkg_dir / "bin", pkg_dir.parent / "bin"))
@@ -189,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _write_paths_banner(layout: AppDirectoryLayout, *, status_line: str) -> None:
-    sys.stdout.write(
+    _safe_write_stdout(
         f"Mashup Studio v{__version__} ({LicenseTrack.TRACK_B_PERMISSIVE.value})\n"
         f"  data_dir:   {layout.data_dir}\n"
         f"  cache_dir:  {layout.cache_dir}\n"
@@ -211,8 +267,11 @@ def launch_gui(
     exec_loop: bool = True,
 ) -> int:
     """Launch the PySide6 + WebGPU :class:`MashupMainWindow` cleanly (lazy Qt import)."""
-    if headless_check or (screenshot_path is not None and not has_interactive_display()):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    ensure_stdio_streams()
+    if (
+        headless_check or (screenshot_path is not None and not has_interactive_display())
+    ) and not os.environ.get("QT_QPA_PLATFORM", "").strip():
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
     from PySide6 import QtWidgets
 
@@ -227,12 +286,12 @@ def launch_gui(
     loaded_manifest = None
     if project_path is not None:
         if not project_path.is_file():
-            sys.stderr.write(f"Error: Project manifest not found: {project_path}\n")
+            _safe_write_stderr(f"Error: Project manifest not found: {project_path}\n")
             return 2
         try:
             loaded_manifest = AtomicProjectManifestStore().load(project_path)
-        except ManifestSerializationError as err:
-            sys.stderr.write(f"Error: Invalid .mashup project manifest: {err}\n")
+        except (ManifestSerializationError, ContractValidationError, OSError) as err:
+            _safe_write_stderr(f"Error: Invalid .mashup project manifest: {err}\n")
             return 2
 
     existing_app = QtWidgets.QApplication.instance()
@@ -291,16 +350,16 @@ def launch_gui(
             if headless_check:
                 rgba = window.timeline_widget.render_offscreen_rgba(width=640, height=320)
                 if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.size == 0:
-                    sys.stderr.write("Error: Offscreen timeline render produced invalid frame.\n")
+                    _safe_write_stderr("Error: Offscreen timeline render produced invalid frame.\n")
                     return 1
-                sys.stdout.write(
+                _safe_write_stdout(
                     f"Headless check passed: window={window.width()}x{window.height()}, "
                     f"timeline_rgba={rgba.shape[1]}x{rgba.shape[0]}\n"
                 )
 
             if screenshot_path is not None:
                 capture_window_screenshot(window, screenshot_path)
-                sys.stdout.write(f"Screenshot captured: {screenshot_path}\n")
+                _safe_write_stdout(f"Screenshot captured: {screenshot_path}\n")
                 return 0
 
             if headless_check:
@@ -311,7 +370,7 @@ def launch_gui(
 
             return int(app.exec())
         except MashupStudioError as err:
-            sys.stderr.write(f"Mashup Studio error: {err}\n")
+            _safe_write_stderr(f"Mashup Studio error: {err}\n")
             return 1
         finally:
             if window is not None:
@@ -323,6 +382,7 @@ def launch_gui(
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the Mashup Studio CLI / PySide6 desktop entry point."""
     multiprocessing.freeze_support()
+    ensure_stdio_streams()
     parser = build_parser()
     raw_args = list(argv) if argv is not None else None
     args = parser.parse_args(raw_args)
@@ -383,6 +443,7 @@ __all__ = [
     "APP_NAME",
     "PlatformDirectoryProvider",
     "build_parser",
+    "ensure_stdio_streams",
     "find_bundled_executable",
     "has_interactive_display",
     "launch_gui",

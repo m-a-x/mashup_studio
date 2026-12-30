@@ -54,6 +54,8 @@ from mashup_studio.contracts import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from http.client import HTTPMessage
+    from typing import IO
 
     from mashup_studio.contracts import DirectoryProvider
 
@@ -289,6 +291,24 @@ def validate_model_identifier(model_id: str, filename: str = "") -> None:
             )
 
 
+_EXCLUDED_CODE_LICENSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![a-z])(?:a?gpl)(?:[-_\s]*v?\d(?:\.\d)?)?(?![a-z])"
+    r"|cc[-_\s]*by[-_\s]*nc"
+    r"|non[-_\s]*commercial"
+    r"|research[-_\s]*only"
+)
+
+
+def _validate_track_b_code_license(code_license: str, model_id: str) -> None:
+    """Reject copyleft (GPL/AGPL, excluding LGPL) or non-commercial code licenses."""
+    normalized = code_license.strip().lower()
+    if _EXCLUDED_CODE_LICENSE_RE.search(normalized) is not None:
+        raise LicenseComplianceError(
+            f"Model checkpoint {model_id!r} declares disallowed code_license={code_license!r} "
+            "under Licensing Track B (permissive / LGPL only)."
+        )
+
+
 def validate_track_b_model(
     checkpoint: ModelCheckpointRef,
     *,
@@ -303,10 +323,13 @@ def validate_track_b_model(
     # 1. Enforce frozen contract non-commercial blocklist first.
     checkpoint.assert_track_b_allowed()
 
-    # 2. Enforce full SPEC non-commercial/research-only blocklist on ID and filename.
+    # 2. Enforce copyleft/non-commercial code_license policy (GPL/AGPL excluded; LGPL allowed).
+    _validate_track_b_code_license(checkpoint.code_license, checkpoint.model_id)
+
+    # 3. Enforce full SPEC non-commercial/research-only blocklist on ID and filename.
     validate_model_identifier(checkpoint.model_id, checkpoint.filename)
 
-    # 3. Enforce opt-in tier gates.
+    # 4. Enforce opt-in tier gates.
     tier = checkpoint.weights_tier
     if tier is ModelLicenseTier.NON_COMMERCIAL_EXCLUDED:
         raise LicenseComplianceError(
@@ -735,6 +758,7 @@ class ModelManager:
         self._allow_unstated_verify = bool(allow_unstated_verify)
         self._allow_insecure_schemes = bool(allow_insecure_schemes)
         self._catalog: dict[str, ModelCatalogEntry] = {}
+        self._unloaded_custom_entries: list[dict[str, object]] = []
 
         if include_builtin_catalog:
             for entry in BUILTIN_MODEL_CATALOG:
@@ -791,10 +815,27 @@ class ModelManager:
                         else None
                     ),
                 )
-                self._assert_entry_permitted(entry)
-                self._catalog[entry.model_id] = entry
             except (KeyError, TypeError, ValueError, MashupStudioError):
                 continue
+            try:
+                self._assert_entry_permitted(entry)
+            except LicenseComplianceError:
+                # Preserve valid opt-in custom entries (GPL_EXTERNAL_DATA / UNSTATED_VERIFY)
+                # that are only disabled in this session, without preserving hard-blocked entries.
+                try:
+                    validate_track_b_model(
+                        entry.checkpoint,
+                        allow_gpl_external_data=True,
+                        allow_unstated_verify=True,
+                    )
+                    validate_model_identifier(entry.family, entry.display_name)
+                except MashupStudioError:
+                    continue
+                self._unloaded_custom_entries.append(dict(item))
+                continue
+            except MashupStudioError:
+                continue
+            self._catalog[entry.model_id] = entry
 
     def _save_persisted_custom_models(self) -> None:
         builtin_ids = {entry.model_id for entry in BUILTIN_MODEL_CATALOG}
@@ -803,10 +844,16 @@ class ModelManager:
             for entry in self._catalog.values()
             if entry.model_id not in builtin_ids and entry.family == "custom_onnx"
         ]
-        if not custom_entries:
+        active_ids = {entry.model_id for entry in custom_entries} | builtin_ids
+        preserved_unloaded = [
+            dict(raw_entry)
+            for raw_entry in self._unloaded_custom_entries
+            if str(raw_entry.get("model_id", "")) not in active_ids
+        ]
+        if not custom_entries and not preserved_unloaded:
             return
         self._models_dir.mkdir(parents=True, exist_ok=True)
-        payload = [
+        payload: list[dict[str, object]] = [
             {
                 "model_id": e.model_id,
                 "filename": e.filename,
@@ -825,6 +872,7 @@ class ModelManager:
             }
             for e in custom_entries
         ]
+        payload.extend(preserved_unloaded)
         reg_path = self.custom_registry_path
         tmp_path = reg_path.with_name(f".{reg_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
         try:
@@ -910,6 +958,16 @@ class ModelManager:
         self._assert_entry_permitted(entry)
         if not overwrite and entry.model_id in self._catalog:
             raise ContractValidationError(f"Model {entry.model_id!r} is already registered.")
+        target_fname_lower = entry.filename.lower()
+        for existing_id, existing_entry in self._catalog.items():
+            if (
+                existing_id != entry.model_id
+                and existing_entry.filename.lower() == target_fname_lower
+            ):
+                raise ContractValidationError(
+                    f"Model {entry.model_id!r} filename {entry.filename!r} collides with "
+                    f"existing catalog model {existing_id!r} ({existing_entry.filename!r})."
+                )
         self._catalog[entry.model_id] = entry
         return entry
 
@@ -1003,9 +1061,11 @@ class ModelManager:
         corrupt_path.unlink(missing_ok=True)
         return None
 
-    def _write_gpl_external_data_notice(self, entry: ModelCatalogEntry, model_path: Path) -> None:
+    def _write_gpl_external_data_notice(
+        self, entry: ModelCatalogEntry, model_path: Path
+    ) -> Path | None:
         if entry.weights_tier is not ModelLicenseTier.GPL_EXTERNAL_DATA:
-            return
+            return None
         notice_path = model_path.with_name(f"{model_path.name}.GPL-3.0-NOTICE.txt")
         tmp_notice = model_path.with_name(
             f".{notice_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
@@ -1017,10 +1077,122 @@ class ModelManager:
             f"{entry.license_notice or GPL_EXTERNAL_DATA_NOTICE}\n"
         )
         try:
-            tmp_notice.write_text(notice_text, encoding="utf-8")
+            with tmp_notice.open("wb") as fh:
+                fh.write(notice_text.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_notice, notice_path)
+            return notice_path
         finally:
             tmp_notice.unlink(missing_ok=True)
+
+    @staticmethod
+    def _validate_download_url(
+        url: str,
+        *,
+        model_id: str,
+        allowed_schemes: frozenset[str],
+        context: str = "download",
+    ) -> urllib.parse.ParseResult:
+        try:
+            parsed = urllib.parse.urlparse(url)
+            hostname = parsed.hostname
+            _ = parsed.port
+        except ValueError as err:
+            raise ContractValidationError(
+                f"Invalid {context} URL {url!r} for model {model_id!r}: {err}"
+            ) from err
+        scheme = parsed.scheme.lower()
+        if scheme not in allowed_schemes:
+            raise ContractValidationError(
+                f"Unsupported or insecure {context} URL scheme {parsed.scheme!r} for model "
+                f"{model_id!r}; only {sorted(allowed_schemes)} permitted "
+                "(use install_from_file for local paths or pass allow_insecure_schemes=True)."
+            )
+        if scheme in {"http", "https"} and not (hostname and hostname.strip()):
+            raise ContractValidationError(
+                f"Invalid {context} URL {url!r} for model {model_id!r}: missing host/netloc."
+            )
+        return parsed
+
+    @classmethod
+    def _build_url_opener(
+        cls,
+        *,
+        model_id: str,
+        allowed_schemes: frozenset[str],
+        allow_insecure_schemes: bool,
+    ) -> urllib.request.OpenerDirector:
+        validate_url = cls._validate_download_url
+
+        class _StrictSchemeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def _assert_redirect_target(self, req: urllib.request.Request, newurl: str) -> str:
+                try:
+                    raw_parsed = urllib.parse.urlsplit(newurl)
+                except ValueError as err:
+                    raise ContractValidationError(
+                        f"Invalid redirect URL {newurl!r} for model {model_id!r}: {err}"
+                    ) from err
+                if raw_parsed.scheme:
+                    validate_url(
+                        newurl,
+                        model_id=model_id,
+                        allowed_schemes=allowed_schemes,
+                        context="redirect",
+                    )
+                try:
+                    resolved = urllib.parse.urljoin(req.full_url, newurl)
+                except ValueError as err:
+                    raise ContractValidationError(
+                        f"Invalid redirect URL {newurl!r} for model {model_id!r}: {err}"
+                    ) from err
+                validate_url(
+                    resolved,
+                    model_id=model_id,
+                    allowed_schemes=allowed_schemes,
+                    context="redirect",
+                )
+                return resolved
+
+            def redirect_request(
+                self,
+                req: urllib.request.Request,
+                fp: IO[bytes],
+                code: int,
+                msg: str,
+                headers: HTTPMessage,
+                newurl: str,
+            ) -> urllib.request.Request | None:
+                resolved = self._assert_redirect_target(req, newurl)
+                return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+            def http_error_302(
+                self,
+                req: urllib.request.Request,
+                fp: IO[bytes],
+                code: int,
+                msg: str,
+                headers: HTTPMessage,
+            ) -> IO[bytes] | None:
+                location = headers.get("location") or headers.get("uri")
+                if isinstance(location, str) and location.strip():
+                    self._assert_redirect_target(req, location.strip())
+                return super().http_error_302(req, fp, code, msg, headers)
+
+            http_error_301 = http_error_302
+            http_error_303 = http_error_302
+            http_error_307 = http_error_302
+            http_error_308 = http_error_302
+
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.HTTPSHandler())
+        if allow_insecure_schemes:
+            opener.add_handler(urllib.request.HTTPHandler())
+            opener.add_handler(urllib.request.FileHandler())
+        opener.add_handler(_StrictSchemeRedirectHandler())
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        opener.add_handler(urllib.request.HTTPErrorProcessor())
+        return opener
 
     def _default_url_download(
         self,
@@ -1037,14 +1209,15 @@ class ModelManager:
                 f"No download_url configured for model {entry.model_id!r}; pass source_path or "
                 "a custom downloader callable."
             )
-        parsed = urllib.parse.urlparse(url)
-        allowed_schemes = {"https", "http", "file"} if allow_insecure_schemes else {"https"}
-        if parsed.scheme not in allowed_schemes:
-            raise ContractValidationError(
-                f"Unsupported or insecure download URL scheme {parsed.scheme!r} for model "
-                f"{entry.model_id!r}; only {sorted(allowed_schemes)} permitted "
-                "(use install_from_file for local paths or pass allow_insecure_schemes=True)."
-            )
+        allowed_schemes = (
+            frozenset({"https", "http", "file"}) if allow_insecure_schemes else frozenset({"https"})
+        )
+        self._validate_download_url(
+            url,
+            model_id=entry.model_id,
+            allowed_schemes=allowed_schemes,
+            context="download",
+        )
         if cancel_check is not None and cancel_check():
             raise ModelDownloadCancelledError(
                 f"Download cancelled for model {entry.model_id!r} before transfer started."
@@ -1053,8 +1226,13 @@ class ModelManager:
             url,
             headers={"User-Agent": f"MashupStudio/{__version__}"},
         )
+        opener = self._build_url_opener(
+            model_id=entry.model_id,
+            allowed_schemes=allowed_schemes,
+            allow_insecure_schemes=allow_insecure_schemes,
+        )
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as response, tmp_dest.open("wb") as fh:
+            with opener.open(req, timeout=30.0) as response, tmp_dest.open("wb") as fh:
                 raw_len = response.headers.get("Content-Length") if response.headers else None
                 total_bytes: int | None = None
                 if raw_len is not None:
@@ -1101,6 +1279,79 @@ class ModelManager:
             return ModelTask.INSTRUMENTAL_SEPARATION
         return ModelTask.VOCAL_SEPARATION
 
+    @staticmethod
+    def _infer_custom_onnx_license_policy(
+        filename: str,
+        resolved_id: str,
+    ) -> tuple[ModelLicenseTier | None, str | None, str | None]:
+        """Detect required Track-B tier/attribution/notice from catalog or known model names."""
+        stem_lower = Path(filename).stem.lower()
+        combined = f"{resolved_id.lower()} {filename.lower()}"
+        combined_norm = re.sub(r"[^a-z0-9]+", "_", combined)
+
+        # 1. Exact stem match against BUILTIN_MODEL_CATALOG (e.g. .ckpt/.pth converted to .onnx)
+        for builtin in BUILTIN_MODEL_CATALOG:
+            if Path(builtin.filename).stem.lower() == stem_lower:
+                return (builtin.weights_tier, builtin.attribution, builtin.license_notice)
+
+        # 2. Known GPL external-data models (anvuew dereverb)
+        if "anvuew" in combined_norm:
+            return (
+                ModelLicenseTier.GPL_EXTERNAL_DATA,
+                "anvuew (GPL-3.0 external weights)",
+                GPL_EXTERNAL_DATA_NOTICE,
+            )
+
+        # 3. Known UNSTATED_VERIFY models (ZFTurbo MSST SCNet / SC-Former / ViperX BS-RoFormer)
+        if any(
+            token in combined_norm
+            for token in (
+                "zfturbo",
+                "viperx",
+                "scnet_xl",
+                "scformer",
+                "sc_former",
+                "bs_roformer",
+            )
+        ):
+            return (
+                ModelLicenseTier.UNSTATED_VERIFY,
+                "ZFTurbo / MSST (MIT-inherited/unstated weights)",
+                UNSTATED_COMMERCIAL_VERIFY_NOTICE,
+            )
+
+        # 4. Known UVR checkpoints requiring mandatory attribution
+        if re.search(r"(?<![a-z0-9])uvr(?![a-z0-9])", combined) is not None or any(
+            token in combined_norm
+            for token in (
+                "mdxnet_kara",
+                "mdx_net_kara",
+                "mdxnet_inst_hq",
+                "mdx_net_inst_hq",
+                "deecho_dereverb",
+            )
+        ):
+            return (
+                ModelLicenseTier.MIT_ATTRIBUTION,
+                UVR_MANDATORY_CREDIT,
+                f"Required visible attribution: {UVR_MANDATORY_CREDIT}",
+            )
+
+        # 5. CPJKU/beat_this training-data note
+        if "beat_this" in combined_norm:
+            return (
+                ModelLicenseTier.MIT,
+                "CPJKU/beat_this (ISMIR 2024, Foscarin et al.)",
+                BEAT_THIS_TRAINING_DATA_NOTE,
+            )
+
+        return (None, None, None)
+
+    @staticmethod
+    def _fsync_path(path: Path) -> None:
+        with path.open("rb") as fh:
+            os.fsync(fh.fileno())
+
     def install_custom_onnx(
         self,
         source_path: Path | str,
@@ -1110,7 +1361,7 @@ class ModelManager:
         task: ModelTask | None = None,
         output_stems: Sequence[StemKind] | None = None,
         code_license: str = "MIT",
-        weights_tier: ModelLicenseTier = ModelLicenseTier.MIT,
+        weights_tier: ModelLicenseTier | None = None,
         attribution: str | None = None,
         overwrite: bool = True,
         persist: bool = True,
@@ -1123,8 +1374,7 @@ class ModelManager:
             raise ContractValidationError(
                 f"Custom ONNX installation requires a '.onnx' file, got {src.name!r}."
             )
-        size_bytes = src.stat().st_size
-        if size_bytes <= 0:
+        if src.stat().st_size <= 0:
             raise CacheIntegrityError(f"Local ONNX checkpoint {src} is empty (0 bytes).")
 
         safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", src.name).strip("._") or "custom.onnx"
@@ -1140,11 +1390,75 @@ class ModelManager:
 
         validate_model_identifier(resolved_id, safe_filename)
 
+        builtin_ids = {entry.model_id for entry in BUILTIN_MODEL_CATALOG}
+        if resolved_id in builtin_ids:
+            raise ContractValidationError(
+                f"Cannot override built-in catalog model_id {resolved_id!r} via "
+                "install_custom_onnx; use a distinct custom model_id."
+            )
+
+        unloaded_ids = {str(raw.get("model_id", "")) for raw in self._unloaded_custom_entries}
+        if not overwrite and (resolved_id in self._catalog or resolved_id in unloaded_ids):
+            raise ContractValidationError(f"Model {resolved_id!r} is already registered.")
+
+        # Enforce mandatory attribution / opt-in tiers for recognized UVR, GPL external-data,
+        # and unstated-verify checkpoints so Track-B gates can never be bypassed silently.
+        policy_tier, policy_attr, policy_notice = self._infer_custom_onnx_license_policy(
+            src.name, resolved_id
+        )
+        if policy_tier is ModelLicenseTier.GPL_EXTERNAL_DATA:
+            if weights_tier is not None and weights_tier is not ModelLicenseTier.GPL_EXTERNAL_DATA:
+                raise LicenseComplianceError(
+                    f"Checkpoint {src.name!r} requires weights_tier=GPL_EXTERNAL_DATA "
+                    "and cannot be downgraded."
+                )
+            resolved_tier = ModelLicenseTier.GPL_EXTERNAL_DATA
+        elif policy_tier is ModelLicenseTier.UNSTATED_VERIFY:
+            if weights_tier is not None and weights_tier is not ModelLicenseTier.UNSTATED_VERIFY:
+                raise LicenseComplianceError(
+                    f"Checkpoint {src.name!r} requires weights_tier=UNSTATED_VERIFY "
+                    "and cannot be downgraded."
+                )
+            resolved_tier = ModelLicenseTier.UNSTATED_VERIFY
+        elif policy_tier is ModelLicenseTier.MIT_ATTRIBUTION:
+            if weights_tier is ModelLicenseTier.MIT:
+                raise LicenseComplianceError(
+                    f"UVR checkpoint {src.name!r} requires weights_tier=MIT_ATTRIBUTION "
+                    "and cannot be downgraded to MIT."
+                )
+            resolved_tier = (
+                ModelLicenseTier.MIT_ATTRIBUTION if weights_tier is None else weights_tier
+            )
+        else:
+            resolved_tier = ModelLicenseTier.MIT if weights_tier is None else weights_tier
+
+        if policy_tier is ModelLicenseTier.MIT_ATTRIBUTION:
+            if attribution is not None and UVR_MANDATORY_CREDIT not in attribution:
+                raise LicenseComplianceError(
+                    f"UVR checkpoint {src.name!r} requires mandatory credit "
+                    f'"{UVR_MANDATORY_CREDIT}".'
+                )
+            resolved_attribution: str | None = (
+                attribution if attribution is not None else UVR_MANDATORY_CREDIT
+            )
+        elif attribution is not None:
+            resolved_attribution = attribution
+        elif policy_attr is not None:
+            resolved_attribution = policy_attr
+        elif resolved_tier is ModelLicenseTier.MIT_ATTRIBUTION:
+            resolved_attribution = UVR_MANDATORY_CREDIT
+        else:
+            resolved_attribution = "Local User ONNX Checkpoint"
+
         # Prevent custom ONNX checkpoints from colliding on disk with any other catalog entry's
         # filename (e.g. a built-in placeholder entry with the same basename), which would cause
         # verify_all_installed() to flag/quarantine the user's real model!
         colliding_filenames = {
             e.filename.lower() for mid, e in self._catalog.items() if mid != resolved_id
+        } | {
+            str(raw_entry.get("filename", "")).lower()
+            for raw_entry in self._unloaded_custom_entries
+            if str(raw_entry.get("model_id", "")) != resolved_id and raw_entry.get("filename")
         }
         stored_filename = safe_filename
         if stored_filename.lower() in colliding_filenames:
@@ -1157,7 +1471,6 @@ class ModelManager:
             _validate_safe_filename(stored_filename)
 
         resolved_task = self._infer_task_from_filename(src.name) if task is None else task
-        digest = compute_streaming_sha256(src)
 
         if output_stems is None:
             if resolved_task is ModelTask.MULTI_STEM_6:
@@ -1189,37 +1502,107 @@ class ModelManager:
         else:
             resolved_stems = tuple(output_stems)
 
-        resolved_attribution = (
-            attribution
-            if attribution is not None
-            else (
-                UVR_MANDATORY_CREDIT
-                if weights_tier is ModelLicenseTier.MIT_ATTRIBUTION
-                else "Local User ONNX Checkpoint"
-            )
-        )
-        checkpoint = ModelCheckpointRef(
+        # Validate Track-B compliance BEFORE staging any bytes on disk (using placeholder digest)
+        preflight_ref = ModelCheckpointRef(
             model_id=resolved_id,
             filename=stored_filename,
-            sha256=digest,
+            sha256=_placeholder_sha256(f"preflight:{resolved_id}"),
             code_license=code_license,
-            weights_tier=weights_tier,
+            weights_tier=resolved_tier,
             attribution=resolved_attribution,
         )
-        entry = ModelCatalogEntry(
-            checkpoint=checkpoint,
+        preflight_entry = ModelCatalogEntry(
+            checkpoint=preflight_ref,
             display_name=display_name or f"{src.stem} (Local ONNX)",
             family="custom_onnx",
             task=resolved_task,
             output_stems=resolved_stems,
             compliance_note="User-installed local ONNX checkpoint verified by SHA-256.",
-            approx_size_mb=max(0.01, round(size_bytes / (1024.0 * 1024.0), 2)),
+            license_notice=policy_notice,
         )
-        self.register_model(entry, overwrite=overwrite)
-        installed = self.install_from_file(resolved_id, src, overwrite=overwrite)
-        if persist:
-            self._save_persisted_custom_models()
-        return installed
+        self._assert_entry_permitted(preflight_entry)
+
+        # Copy and stream-hash into a staged temp file in a single pass (zero TOCTOU)
+        self._models_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = self._models_dir / stored_filename
+        if dest_path.parent != self._models_dir:
+            raise ContractValidationError(
+                f"Resolved checkpoint path {dest_path} escapes models_dir {self._models_dir}."
+            )
+        tmp_path = self._models_dir / f".{stored_filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        prev_entry = self._catalog.get(resolved_id)
+        prev_unloaded = list(self._unloaded_custom_entries)
+        written_notice: Path | None = None
+        dest_existed_before = dest_path.is_file()
+        try:
+            hasher = hashlib.sha256()
+            copied_bytes = 0
+            with src.open("rb") as in_fh, tmp_path.open("wb") as out_fh:
+                while True:
+                    block = in_fh.read(_HASH_CHUNK_BYTES)
+                    if not block:
+                        break
+                    out_fh.write(block)
+                    hasher.update(block)
+                    copied_bytes += len(block)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+
+            if copied_bytes <= 0:
+                raise CacheIntegrityError(f"Local ONNX checkpoint {src} is empty (0 bytes).")
+
+            digest = validate_sha256(hasher.hexdigest(), field_name="sha256")
+            checkpoint = ModelCheckpointRef(
+                model_id=resolved_id,
+                filename=stored_filename,
+                sha256=digest,
+                code_license=code_license,
+                weights_tier=resolved_tier,
+                attribution=resolved_attribution,
+            )
+            entry = ModelCatalogEntry(
+                checkpoint=checkpoint,
+                display_name=display_name or f"{src.stem} (Local ONNX)",
+                family="custom_onnx",
+                task=resolved_task,
+                output_stems=resolved_stems,
+                compliance_note="User-installed local ONNX checkpoint verified by SHA-256.",
+                license_notice=policy_notice,
+                approx_size_mb=max(0.01, round(copied_bytes / (1024.0 * 1024.0), 2)),
+            )
+
+            # Write GPL external-data notice BEFORE publishing the checkpoint
+            written_notice = self._write_gpl_external_data_notice(entry, dest_path)
+            os.replace(tmp_path, dest_path)
+
+            # Commit catalog mutation ONLY after atomic file publication succeeds
+            self.register_model(entry, overwrite=overwrite)
+            if overwrite:
+                self._unloaded_custom_entries = [
+                    raw
+                    for raw in self._unloaded_custom_entries
+                    if str(raw.get("model_id", "")) != resolved_id
+                ]
+            if persist:
+                self._save_persisted_custom_models()
+            return InstalledModel(
+                entry=entry,
+                path=dest_path,
+                sha256=digest,
+                size_bytes=copied_bytes,
+                required_credit=entry.attribution,
+                verified=True,
+            )
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            if written_notice is not None and not dest_existed_before and not dest_path.is_file():
+                written_notice.unlink(missing_ok=True)
+            if prev_entry is None:
+                self._catalog.pop(resolved_id, None)
+            else:
+                self._catalog[resolved_id] = prev_entry
+            self._unloaded_custom_entries = prev_unloaded
+            raise
 
     def install_from_file(
         self,
@@ -1319,6 +1702,8 @@ class ModelManager:
             else downloader
         )
 
+        dest_existed_before = dest_path.is_file()
+        written_notice: Path | None = None
         try:
             fetch(entry, tmp_path)
             if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
@@ -1348,8 +1733,11 @@ class ModelManager:
                     f"expected {entry.sha256}, got {actual_digest}.{detail}"
                 )
 
+            # Flush checkpoint data to stable storage and publish required GPL-3.0 notice
+            # BEFORE atomically publishing dest_path.
+            self._fsync_path(tmp_path)
+            written_notice = self._write_gpl_external_data_notice(entry, dest_path)
             os.replace(tmp_path, dest_path)
-            self._write_gpl_external_data_notice(entry, dest_path)
             size_bytes = dest_path.stat().st_size
             return InstalledModel(
                 entry=entry,
@@ -1361,6 +1749,8 @@ class ModelManager:
             )
         except BaseException:
             tmp_path.unlink(missing_ok=True)
+            if written_notice is not None and not dest_existed_before and not dest_path.is_file():
+                written_notice.unlink(missing_ok=True)
             raise
 
     def verify_installed(

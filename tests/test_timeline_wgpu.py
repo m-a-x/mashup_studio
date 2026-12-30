@@ -2294,3 +2294,1368 @@ def test_beat_ruler_pickup_intro_labels_first_downbeat_as_bar_1(
         first_downbeat_frame=0,
     )
     assert _extract_bar_labels(normal_grid) == ["1", "2", "3", "4"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Goal 2 Slice C Forensic Remediation Regression Tests
+#    (C1-C4, H3, H14, M1-M4, L5-L6)
+# ---------------------------------------------------------------------------
+
+
+def test_c1_c2_m1_warped_trim_source_origin_anchor_hygiene_and_short_clip_bounds() -> None:
+    """C1, C2, M1: Warped trims keep source_origin, avoid anchor bloat, and bound short clips."""
+    frames = SR * 4  # 192_000
+    track = SourceTrackRef(
+        track_id="trk-trim",
+        audio_sha256=_digest("a"),
+        original_filename="warped_trim.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    # C1: First anchor has source_origin=1000 > 0, target_frame=0 (valid contract!)
+    clip_c1 = StemClip(
+        clip_id="c-origin",
+        track_id="trk-trim",
+        stem_kind=StemKind.VOCALS,
+        source_in_frame=0,
+        source_out_frame=48_000,
+        timeline_offset_frames=0,
+        time_map=(
+            WarpAnchor(1_000, 0, pinned=True),
+            WarpAnchor(48_000, 47_000, pinned=True),
+        ),
+    )
+    # C2: Warped clip starting at source_in=24_000, source_out=96_000 for multi-tick trims
+    clip_c2 = StemClip(
+        clip_id="c-drag",
+        track_id="trk-trim",
+        stem_kind=StemKind.OTHER,
+        source_in_frame=24_000,
+        source_out_frame=96_000,
+        timeline_offset_frames=24_000,
+        time_map=(
+            WarpAnchor(0, 0, pinned=True),
+            WarpAnchor(36_000, 42_000, pinned=True),
+            WarpAnchor(72_000, 72_000, pinned=False),
+        ),
+    )
+    # M1: Short clip (< 256 frames)
+    clip_short = StemClip(
+        clip_id="c-short",
+        track_id="trk-trim",
+        stem_kind=StemKind.DRUMS,
+        source_in_frame=1_000,
+        source_out_frame=1_100,  # len = 100 < 256
+        timeline_offset_frames=1_000,
+    )
+    manifest = MashupProjectManifest(
+        project_id="proj-trim",
+        title="Trim Regressions",
+        sample_rate_hz=SR,
+        tracks=(track,),
+        clips=(clip_c1, clip_c2, clip_short),
+    )
+    state = TimelineState(manifest=manifest)
+    ctrl = TimelineController(state)
+
+    # C1: trim_clip_out on clip with (1000, 0) must NOT crash with duplicate target_frame=0
+    out_c1, _ = ctrl.trim_clip_out("c-origin", 30_000, fine_nudge=True, record_undo=False)
+    assert out_c1.source_out_frame == 31_000
+    assert out_c1.time_map[0] == WarpAnchor(1_000, 0, pinned=True)
+    assert ClipTimeMap.from_clip(out_c1).source_origin == 1_000
+
+    # C2: 30 sequential outward trim_clip_out calls and 20 leftward trim_clip_in calls must NOT
+    #     pollute time_map with junk WarpAnchors!
+    base_c2 = state.clip_by_id("c-drag")
+    assert base_c2 is not None
+    for step in range(1, 31):
+        res_out, _ = ctrl.trim_clip_out(
+            "c-drag",
+            24_000 + 72_000 + step * 1_000,
+            fine_nudge=True,
+            record_undo=False,
+            base_clip=base_c2,
+        )
+        assert len(res_out.time_map) <= 3
+
+    # Also without base_clip (sequential API calls) collinear unpinned tail pruning prevents bloat
+    for step in range(1, 15):
+        res_seq, _ = ctrl.trim_clip_out(
+            "c-drag",
+            24_000 + 102_000 + step * 1_000,
+            fine_nudge=True,
+            record_undo=False,
+        )
+        assert len(res_seq.time_map) <= 3
+
+    base_left = state.clip_by_id("c-drag")
+    assert base_left is not None
+    for step in range(1, 15):
+        res_in, _ = ctrl.trim_clip_in(
+            "c-drag",
+            24_000 - step * 1_000,
+            fine_nudge=True,
+            record_undo=False,
+            base_clip=base_left,
+        )
+        assert len(res_in.time_map) <= 4
+
+    # M1: Trimming a 100-frame clip (< 256) inward must NOT expand its length!
+    sh_in, _ = ctrl.trim_clip_in("c-short", 1_050, fine_nudge=True, record_undo=False)
+    assert sh_in.source_out_frame - sh_in.source_in_frame == 100
+    assert sh_in.source_in_frame == 1_000
+    sh_out, _ = ctrl.trim_clip_out("c-short", 1_050, fine_nudge=True, record_undo=False)
+    assert sh_out.source_out_frame - sh_out.source_in_frame == 100
+    assert sh_out.source_out_frame == 1_100
+
+    # M1: Warped trim_clip_in extending leftward past timeline frame 0 keeps source/timeline lock
+    clip_near0 = StemClip(
+        clip_id="c-near0",
+        track_id="trk-trim",
+        stem_kind=StemKind.BASS,
+        source_in_frame=20_000,
+        source_out_frame=60_000,
+        timeline_offset_frames=5_000,
+        time_map=(
+            WarpAnchor(0, 0, pinned=True),
+            WarpAnchor(40_000, 40_000, pinned=True),
+        ),
+    )
+    st_n0 = TimelineState(
+        manifest=MashupProjectManifest(
+            project_id="proj-near0",
+            title="Near Zero",
+            sample_rate_hz=SR,
+            tracks=(track,),
+            clips=(clip_near0,),
+        )
+    )
+    ctrl_n0 = TimelineController(st_n0)
+    trimmed_n0, _ = ctrl_n0.trim_clip_in("c-near0", -10_000, fine_nudge=True, record_undo=False)
+    assert trimmed_n0.timeline_offset_frames == 0
+    # Exactly 5,000 frames of pre-roll available before frame 0 => source_in_frame == 15_000!
+    assert trimmed_n0.source_in_frame == 15_000
+
+
+def test_c3_fractional_hidpi_odd_size_and_mismatched_texture_scissor_safe(
+    tmp_path: Path,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+) -> None:
+    """C3: Fractional 1.5x HiDPI odd logical sizes & 1px smaller swapchain textures never crash."""
+    import wgpu as wgpu_mod
+
+    _adapter, device = wgpu_device
+    frames = SR * 2
+    audio = _make_sine(1_000.0, frames)
+    msmp_path = _build_mipmap_file(tmp_path, "hidpi_frac", audio, digest_char="4")
+    state = _make_single_clip_state(frames, width=801, height=301, fpp=180.0, digest_char="4")
+
+    with (
+        OffscreenTimelineRenderer(device=device, width=801, height=301) as renderer,
+        MemoryMappedMipmap.open(msmp_path) as mm,
+    ):
+        # 1. Fractional 1.5x HiDPI on odd logical size 801x301
+        rgba = renderer.render_rgba(state, {"clip_a": mm}, width=801, height=301, pixel_ratio=1.5)
+        assert rgba.shape == (round(301 * 1.5), round(801 * 1.5), 4)
+
+        # 2. Explicit 1px-smaller physical texture (1201x451 while round(801*1.5)=1202, 452)
+        tex = device.create_texture(
+            size=(1201, 451, 1),
+            format=wgpu_mod.TextureFormat.rgba8unorm,
+            usage=wgpu_mod.TextureUsage.RENDER_ATTACHMENT | wgpu_mod.TextureUsage.COPY_SRC,
+        )
+        try:
+            renderer.engine.render_to_texture_view(
+                tex.create_view(),
+                state,
+                {"clip_a": mm},
+                logical_width=801.0,
+                logical_height=301.0,
+                pixel_ratio=1.5,
+            )
+            device.queue.submit([])
+        finally:
+            tex.destroy()
+
+
+def test_c4_h3_m3_m4_l5_l6_widget_drag_transactions_double_click_escape_and_adapter(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C4, H3, M3, M4, L5, L6: Drag resilience, double-click hygiene, Escape, M3 adapter, L5/L6."""
+    import mashup_studio.timeline_wgpu as timeline_wgpu_mod
+
+    adapter, device = wgpu_device
+    frames = SR * 8
+    grid = _make_beat_grid(frames, bpm=120.0)
+    phrases = _make_phrases_from_grid(
+        grid,
+        ((PhraseLabel.INTRO, 0, 2), (PhraseLabel.CHORUS, 2, 4)),
+    )
+    track = SourceTrackRef(
+        track_id="t1",
+        audio_sha256=_digest("5"),
+        original_filename="drag.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+        beat_grid=grid,
+        phrases=phrases,
+    )
+    clip = StemClip(
+        clip_id="c1",
+        track_id="t1",
+        stem_kind=StemKind.VOCALS,
+        source_out_frame=frames,
+        timeline_offset_frames=SR,
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-int",
+        title="Interactions",
+        sample_rate_hz=SR,
+        tracks=(track,),
+        clips=(clip,),
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=0.0,
+            frames_per_pixel=600.0,
+            viewport_width_px=640.0,
+            viewport_height_px=300.0,
+            timeline_left_px=132.0,
+        ),
+    )
+
+    # M3: WaveformTimelineWidget(device=device, adapter=None) must NOT call create_wgpu_device()!
+    create_calls = 0
+
+    def _forbid_create_device() -> tuple[wgpu.GPUAdapter, wgpu.GPUDevice]:
+        nonlocal create_calls
+        create_calls += 1
+        raise AssertionError("create_wgpu_device must not be called when device is supplied")
+
+    monkeypatch.setattr(timeline_wgpu_mod, "create_wgpu_device", _forbid_create_device)
+    widget_m3 = WaveformTimelineWidget(state, device=device, adapter=None)
+    assert create_calls == 0
+    widget_m3.dispose()
+
+    widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+    widget.resize(640, 300)
+    try:
+        lane = widget.state.compute_layout().lanes[0]
+        clip_pt = QtCore.QPointF(lane.x + 120.0, lane.y + 40.0)
+        move_pt = QtCore.QPointF(lane.x + 160.0, lane.y + 40.0)
+
+        # C4: Mid-drag middle-click and focusOutEvent never leak an open undo transaction
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                clip_pt,
+                clip_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert bool(widget.controller.undo_stack.in_transaction) is True
+        # Secondary middle-click mid-drag must be ignored (transaction remains clean)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                clip_pt,
+                clip_pt,
+                QtCore.Qt.MouseButton.MiddleButton,
+                QtCore.Qt.MouseButton.LeftButton | QtCore.Qt.MouseButton.MiddleButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        mid_mode = widget.state.interaction_mode
+        assert mid_mode == TimelineInteractionMode.DRAGGING_CLIP
+        # FocusOut cleans up active drag & commits/closes transaction cleanly
+        widget.focusOutEvent(QtGui.QFocusEvent(QtCore.QEvent.Type.FocusOut))
+        assert not widget.controller.undo_stack.in_transaction
+        end_mode = widget.state.interaction_mode
+        assert end_mode == TimelineInteractionMode.IDLE
+
+        # Subsequent drag succeeds without ContractValidationError
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                clip_pt,
+                clip_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move_pt,
+                move_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        widget.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                move_pt,
+                move_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        assert widget.controller.undo_stack.in_transaction is False
+
+        # H3: Double-click on clip (preceded by click 2's mousePressEvent) cancels Move transaction
+        #     and records clean "Pin warp anchor" undo entry; subsequent twitch does NOT move clip!
+        c_before_dbl = widget.state.clip_by_id("c1")
+        assert c_before_dbl is not None
+        off_before_dbl = c_before_dbl.timeline_offset_frames
+        dbl_pt = QtCore.QPointF(lane.x + 180.0, lane.y + 40.0)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                dbl_pt,
+                dbl_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert bool(widget.controller.undo_stack.in_transaction) is True
+        widget.mouseDoubleClickEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonDblClick,
+                dbl_pt,
+                dbl_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+
+        def _mode() -> TimelineInteractionMode:
+            return widget.state.interaction_mode
+
+        assert not widget.controller.undo_stack.in_transaction
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert (widget.controller.undo_stack.undo_description or "").startswith("Pin warp anchor")
+        # 5 px twitch after double-click must NOT move the clip
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(dbl_pt.x() + 5.0, dbl_pt.y()),
+                QtCore.QPointF(dbl_pt.x() + 5.0, dbl_pt.y()),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        c_after_twitch = widget.state.clip_by_id("c1")
+        assert c_after_twitch is not None
+        assert c_after_twitch.timeline_offset_frames == off_before_dbl
+
+        # H3: Double-click on phrase block resets SCRUBBING_PLAYHEAD so twitch won't scrub away
+        pr = widget.state.compute_layout().phrase_ruler_rect
+        ch_phrase = phrases[1]
+        ph_x = widget.state.viewport.frame_to_x(
+            float(ch_phrase.start_frame + off_before_dbl + SR // 4)
+        )
+        assert pr.x < ph_x < pr.right
+        ph_pt = QtCore.QPointF(ph_x, pr.y + 8.0)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                ph_pt,
+                ph_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.SCRUBBING_PLAYHEAD
+        widget.mouseDoubleClickEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonDblClick,
+                ph_pt,
+                ph_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.IDLE
+        expected_ph = ch_phrase.start_frame + off_before_dbl
+        assert widget.state.playhead_frame == expected_ph
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(ph_pt.x() + 40.0, ph_pt.y()),
+                QtCore.QPointF(ph_pt.x() + 40.0, ph_pt.y()),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert widget.state.playhead_frame == expected_ph
+
+        # M4: Escape cancels PANNING / SCRUBBING_PLAYHEAD and resets cursor to ArrowCursor
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                clip_pt,
+                clip_pt,
+                QtCore.Qt.MouseButton.MiddleButton,
+                QtCore.Qt.MouseButton.MiddleButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.PANNING
+        widget.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
+        widget.keyPressEvent(
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert widget.cursor().shape() == QtCore.Qt.CursorShape.ArrowCursor
+
+        # L6: duplicate_selected_clip and remove_selected_clip emit scroll_metrics_changed
+        scroll_emits: list[tuple[float, float, float]] = []
+        widget.scroll_metrics_changed.connect(
+            lambda sy, msy, ph: scroll_emits.append((sy, msy, ph))
+        )
+        widget.controller.set_selected_clip("c1")
+        dup = widget.duplicate_selected_clip()
+        assert dup is not None
+        assert len(scroll_emits) >= 1
+        emits_before_rm = len(scroll_emits)
+        assert widget.remove_selected_clip() is not None
+        assert len(scroll_emits) > emits_before_rm
+
+        # L5: Negative beatgrid slip pushing phrases end <= 0 must NOT phantom-hit at frame 0
+        slip_past_intro = -(phrases[0].end_frame + SR * 2)
+        widget.controller.set_beatgrid_slip("t1", slip_past_intro, record_undo=False)
+        widget.controller.move_clip("c1", 0, fine_nudge=True, record_undo=False)
+        layout_neg = widget.state.compute_layout()
+        hit_chorus = layout_neg.hit_test_phrase_block(
+            layout_neg.phrase_ruler_rect.x + 0.5,
+            layout_neg.phrase_ruler_rect.y + 8.0,
+            widget.state.viewport,
+            widget.state.track_by_id("t1"),
+            ref_shift_frames=slip_past_intro,
+        )
+        assert hit_chorus is not None
+        assert hit_chorus.phrase_index == 1  # Intro (phrase 0) skipped cleanly!
+        slip_past_all = -(phrases[-1].end_frame + SR * 2)
+        hit_zero = layout_neg.hit_test_phrase_block(
+            layout_neg.phrase_ruler_rect.x + 0.5,
+            layout_neg.phrase_ruler_rect.y + 8.0,
+            widget.state.viewport,
+            widget.state.track_by_id("t1"),
+            ref_shift_frames=slip_past_all,
+        )
+        assert hit_zero is None
+    finally:
+        widget.dispose()
+        qt_app.processEvents()
+
+
+def test_h14_m2_cue_markers_tempo_automation_header_clamp_and_scrolled_loop_bar(
+    offscreen_renderer: OffscreenTimelineRenderer,
+) -> None:
+    """H14 & M2: Cues honor tempo_automation, never bleed into header, and render scrolled loops."""
+    from mashup_studio.contracts import CueKind, CueMarker, TempoAutomationPoint
+    from mashup_studio.timeline_state import (
+        master_beat_to_timeline_frame,
+        timeline_frames_to_master_beats,
+    )
+
+    tempo_auto = (
+        TempoAutomationPoint(position_beats=0.0, bpm=120.0),
+        TempoAutomationPoint(position_beats=4.0, bpm=180.0),
+    )
+    # First 4 beats at 120 BPM = 2.0 s = 96_000 frames; next 4 beats at 180 BPM = 1.3333 s = 64_000
+    f_beat8 = master_beat_to_timeline_frame(
+        8.0, sample_rate_hz=SR, master_bpm=120.0, tempo_automation=tempo_auto
+    )
+    assert f_beat8 == pytest.approx(160_000.0, abs=2.0)
+    b_rt = timeline_frames_to_master_beats(
+        f_beat8, sample_rate_hz=SR, master_bpm=120.0, tempo_automation=tempo_auto
+    )
+    assert b_rt == pytest.approx(8.0, abs=1e-4)
+
+    frames = SR * 8
+    track = SourceTrackRef(
+        track_id="t-cue",
+        audio_sha256=_digest("6"),
+        original_filename="cues.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    clip = StemClip(
+        clip_id="c-cue", track_id="t-cue", stem_kind=StemKind.FULL_MIX, source_out_frame=frames
+    )
+    # Cue 1 is a loop cue starting at beat 0 (frame 0) with length 8 beats (ends at 160_000)
+    # Cue 2 is a hot cue at beat 8 (frame 160_000 under tempo_automation, vs 192_000 linearly)
+    cues = (
+        CueMarker(
+            cue_id="cue-loop",
+            label="L1",
+            position_beats=0.0,
+            kind=CueKind.LOOP,
+            loop_length_beats=8.0,
+            color_hex="#ff3b6b",
+        ),
+        CueMarker(
+            cue_id="cue-drop",
+            label="D",
+            position_beats=8.0,
+            kind=CueKind.HOT_CUE,
+            color_hex="#00e5ff",
+        ),
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-cue",
+        title="Tempo Cues",
+        sample_rate_hz=SR,
+        master_bpm=120.0,
+        tracks=(track,),
+        clips=(clip,),
+        tempo_automation=tempo_auto,
+        cue_markers=cues,
+    )
+
+    # Scroll start_frame to 20_000 so cue-loop starts off-screen left while ending inside viewport!
+    fpp = 400.0
+    header_w = 132.0
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=20_000.0,
+            frames_per_pixel=fpp,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            timeline_left_px=header_w,
+        ),
+        playhead_frame=frames,  # Park playhead off-screen right
+    )
+    rgba = offscreen_renderer.render_rgba(state, {}, width=640, height=220)
+    layout = state.compute_layout()
+    br = layout.beat_ruler_rect
+
+    # M2: Scrolled-in loop bar [start=20_000..end=160_000] MUST still be visible inside beat ruler!
+    loop_mid_x = round(state.viewport.frame_to_x(80_000.0))
+    loop_strip = rgba[
+        round(br.bottom - 5) : round(br.bottom + 1), loop_mid_x - 2 : loop_mid_x + 3, :3
+    ]
+    assert int(loop_strip[:, :, 0].max()) > 120  # Pink-red loop bar present
+
+    # H14: Hot cue at beat 8 must render at frame 160_000 (NOT linear 192_000!)
+    x_auto = round(state.viewport.frame_to_x(160_000.0))
+    x_lin = round(state.viewport.frame_to_x(192_000.0))
+    col_auto = rgba[round(br.y + 1) : round(br.bottom - 1), x_auto - 1 : x_auto + 3, :3]
+    col_lin = rgba[round(br.y + 1) : round(br.bottom - 1), x_lin - 1 : x_lin + 3, :3]
+    assert int(col_auto[:, :, 2].max()) > 160  # Bright cyan cue at tempo-integrated frame
+    assert int(col_lin[:, :, 2].max()) < 120  # Nothing at stale linear frame
+
+    # M2: Cue at br.x - 1.5 px must NOT bleed into left header gutter [0..header_w)!
+    state_edge = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=160_000.0 + 1.5 * fpp,
+            frames_per_pixel=fpp,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            timeline_left_px=header_w,
+        ),
+        playhead_frame=frames,
+    )
+    rgba_edge = offscreen_renderer.render_rgba(state_edge, {}, width=640, height=220)
+    # Check left header column immediately left of br.x for zero cyan cue bleed!
+    gutter = rgba_edge[round(br.y) : round(br.bottom), round(header_w) - 10 : round(header_w), :3]
+    assert int(gutter[:, :, 2].max()) < 75
+
+
+def test_pass2_h3_active_drag_guards_keys_set_manifest_and_mouse_move(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+) -> None:
+    """Pass-2 H3: Keys, set_manifest, and mouseMoveEvent safely guard active drags."""
+    from dataclasses import replace
+
+    _adapter, device = wgpu_device
+    frames = SR * 8
+    grid = _make_beat_grid(frames, bpm=120.0, sr=SR)
+    t1 = SourceTrackRef(
+        track_id="t-h3",
+        audio_sha256=_digest("7"),
+        original_filename="h3.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+        beat_grid=grid,
+    )
+    c1 = StemClip(
+        clip_id="c-h3",
+        track_id="t-h3",
+        stem_kind=StemKind.FULL_MIX,
+        source_out_frame=frames,
+        timeline_offset_frames=SR,
+        time_map=(
+            WarpAnchor(0, 0, pinned=True),
+            WarpAnchor(frames // 2, frames // 2, pinned=True),
+            WarpAnchor(frames, frames, pinned=True),
+        ),
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-h3",
+        title="Drag Guard H3",
+        sample_rate_hz=SR,
+        master_bpm=120.0,
+        tracks=(t1,),
+        clips=(c1,),
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=0.0,
+            frames_per_pixel=800.0,
+            viewport_width_px=640.0,
+            viewport_height_px=260.0,
+            timeline_left_px=132.0,
+            max_timeline_frames=frames * 2,
+        ),
+    )
+    widget = WaveformTimelineWidget(state, device=device, adapter=_adapter)
+    widget.resize(640, 260)
+    widget.show()
+    qt_app.processEvents()
+    try:
+
+        def _mode() -> TimelineInteractionMode:
+            return widget.state.interaction_mode
+
+        def _in_txn() -> bool:
+            return widget.controller.undo_stack.in_transaction
+
+        layout = widget.state.compute_layout()
+        vp = widget.state.viewport
+        lane = layout.lanes[0]
+        clip_x = vp.frame_to_x(float(c1.timeline_offset_frames + frames // 4))
+        clip_y = lane.y + lane.height * 0.5
+        press_pt = QtCore.QPointF(clip_x, clip_y)
+        move_pt = QtCore.QPointF(clip_x + 40.0, clip_y)
+
+        # 1. Start DRAGGING_CLIP and move clip
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                press_pt,
+                press_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+        assert _in_txn() is True
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move_pt,
+                move_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        moved_clip = widget.state.clip_by_id("c-h3")
+        assert moved_clip is not None
+        assert moved_clip.timeline_offset_frames != c1.timeline_offset_frames
+
+        # Delete / Backspace / Ctrl+Y / Ctrl+Shift+Z must be ignored during active drag!
+        for key, mods in (
+            (QtCore.Qt.Key.Key_Delete, QtCore.Qt.KeyboardModifier.NoModifier),
+            (QtCore.Qt.Key.Key_Backspace, QtCore.Qt.KeyboardModifier.NoModifier),
+            (QtCore.Qt.Key.Key_Y, QtCore.Qt.KeyboardModifier.ControlModifier),
+            (
+                QtCore.Qt.Key.Key_Z,
+                QtCore.Qt.KeyboardModifier.ControlModifier
+                | QtCore.Qt.KeyboardModifier.ShiftModifier,
+            ),
+        ):
+            widget.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, mods))
+            assert widget.state.clip_by_id("c-h3") is not None
+            assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+            assert _in_txn() is True
+
+        # Ctrl+Z during active drag cleanly cancels drag & reverts clip without breaking undo!
+        widget.keyPressEvent(
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Z,
+                QtCore.Qt.KeyboardModifier.ControlModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert widget._active_drag_button is None
+        assert _in_txn() is False
+        reverted = widget.state.clip_by_id("c-h3")
+        assert reverted is not None
+        assert reverted.timeline_offset_frames == c1.timeline_offset_frames
+
+        # Subsequent mouseMoveEvent must NOT mutate clip, and a new drag commits cleanly to undo
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(clip_x + 60.0, clip_y),
+                QtCore.QPointF(clip_x + 60.0, clip_y),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        still_reverted = widget.state.clip_by_id("c-h3")
+        assert still_reverted is not None
+        assert still_reverted.timeline_offset_frames == c1.timeline_offset_frames
+
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                press_pt,
+                press_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                move_pt,
+                move_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        widget.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                move_pt,
+                move_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert widget.controller.undo_stack.can_undo is True
+        assert widget.undo() is True
+
+        # 2. set_manifest removing dragged clip cancels active drag cleanly!
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                press_pt,
+                press_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+        empty_m = replace(manifest, clips=())
+        widget.set_manifest(empty_m, reset_undo=False, record_undo=False)
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert widget._active_drag_button is None
+        assert widget.controller.undo_stack.in_transaction is False
+        assert widget.manifest.clips == ()
+
+        # 3. Defensive mouseMoveEvent checks when dragged clip/track/anchor disappears mid-drag
+        widget.set_manifest(manifest, reset_undo=True, record_undo=False)
+        for mode_case in (
+            TimelineInteractionMode.DRAGGING_CLIP,
+            TimelineInteractionMode.DRAGGING_CLIP_IN,
+            TimelineInteractionMode.SLIPPING_BEATGRID,
+            TimelineInteractionMode.DRAGGING_WARP_ANCHOR,
+        ):
+            widget.state.interaction_mode = mode_case
+            widget._active_drag_button = QtCore.Qt.MouseButton.LeftButton
+            if mode_case in (
+                TimelineInteractionMode.DRAGGING_CLIP,
+                TimelineInteractionMode.DRAGGING_CLIP_IN,
+            ):
+                widget._drag_clip_id = "missing-clip"
+            elif mode_case is TimelineInteractionMode.SLIPPING_BEATGRID:
+                widget._drag_slip_track_id = "missing-track"
+            else:
+                widget._drag_warp_target = ("c-h3", 99)
+            widget.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    move_pt,
+                    move_pt,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert _mode() is TimelineInteractionMode.IDLE
+            assert widget._active_drag_button is None
+    finally:
+        widget.dispose()
+        qt_app.processEvents()
+
+
+def test_pass2_m2_trim_clip_in_source_origin_equals_clip_span() -> None:
+    """Pass-2 M2: trim_clip_in never crashes when source_origin == clip_span (min_in >= out)."""
+    frames = SR * 2
+    t1 = SourceTrackRef(
+        track_id="t-m2",
+        audio_sha256=_digest("8"),
+        original_filename="m2.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    c1 = StemClip(
+        clip_id="c-m2",
+        track_id="t-m2",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=0,
+        source_out_frame=frames,
+        timeline_offset_frames=0,
+        time_map=(WarpAnchor(source_frame=frames, target_frame=0, pinned=True),),
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-m2",
+        title="Trim In M2",
+        sample_rate_hz=SR,
+        tracks=(t1,),
+        clips=(c1,),
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(sample_rate_hz=SR, max_timeline_frames=frames * 2),
+    )
+    ctrl = TimelineController(state)
+    updated0, _guide0 = ctrl.trim_clip_in("c-m2", 0, fine_nudge=True)
+    assert updated0 == c1
+    updated1, _guide1 = ctrl.trim_clip_in("c-m2", SR // 2, fine_nudge=True)
+    assert updated1 == c1
+
+
+def test_pass2_l1_controller_set_manifest_and_apply_snapshot_scroll_y_clamp() -> None:
+    """Pass-2 L1: set_manifest resets/clamps scroll_y_px and _apply_snapshot re-clamps on undo."""
+    frames = SR * 4
+    tracks_many = tuple(
+        SourceTrackRef(
+            track_id=f"t-l1-{i}",
+            audio_sha256=_digest(str(i % 10)),
+            original_filename=f"t{i}.wav",
+            duration_frames=frames,
+            sample_rate_hz=SR,
+        )
+        for i in range(8)
+    )
+    clips_many = tuple(
+        StemClip(f"c-l1-{i}", f"t-l1-{i}", StemKind.FULL_MIX, frames) for i in range(8)
+    )
+    m_many = MashupProjectManifest(
+        project_id="p-l1-many",
+        title="Many Tracks",
+        sample_rate_hz=SR,
+        tracks=tracks_many,
+        clips=clips_many,
+    )
+    m_one = MashupProjectManifest(
+        project_id="p-l1-one",
+        title="One Track",
+        sample_rate_hz=SR,
+        tracks=(tracks_many[0],),
+        clips=(clips_many[0],),
+    )
+    state = TimelineState(
+        manifest=m_many,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            max_timeline_frames=frames * 2,
+        ),
+    )
+    ctrl = TimelineController(state)
+    assert ctrl.state.compute_layout().max_scroll_y_px > 200.0
+    ctrl.set_scroll_y(250.0)
+    assert ctrl.viewport.scroll_y_px == pytest.approx(250.0)
+
+    # 1. set_manifest(reset_undo=True) resets scroll_y_px to 0.0 even when new project scrolls
+    ctrl.set_manifest(m_many, reset_undo=True)
+    assert ctrl.viewport.scroll_y_px == pytest.approx(0.0)
+
+    # 2. set_manifest(reset_undo=False) shrinking tracks clamps scroll_y_px to new max (0.0)
+    ctrl.set_scroll_y(250.0)
+    assert ctrl.viewport.scroll_y_px == pytest.approx(250.0)
+    ctrl.set_manifest(m_one, reset_undo=False, record_undo=True)
+    assert ctrl.state.compute_layout().max_scroll_y_px == pytest.approx(0.0)
+    assert ctrl.viewport.scroll_y_px == pytest.approx(0.0)
+
+    # 3. _apply_snapshot (via undo) clamps scroll_y_px when lane height shrinks back
+    ctrl.set_manifest(m_one, reset_undo=True)
+    ctrl.set_manifest(m_many, reset_undo=False, record_undo=True)
+    ctrl.set_scroll_y(240.0)
+    assert ctrl.viewport.scroll_y_px == pytest.approx(240.0)
+    assert ctrl.undo() is True
+    assert ctrl.viewport.scroll_y_px <= ctrl.state.compute_layout().max_scroll_y_px + 1e-6
+    assert ctrl.viewport.scroll_y_px == pytest.approx(0.0)
+
+
+def test_pass2_l2_offscreen_left_cue_does_not_hide_bar_numbers(
+    offscreen_renderer: OffscreenTimelineRenderer,
+) -> None:
+    """Pass-2 L2: Off-screen left cue markers must NOT create phantom spans hiding bar numbers."""
+    from mashup_studio.contracts import CueKind, CueMarker
+
+    frames = SR * 16
+    grid = _make_beat_grid(frames, bpm=120.0, sr=SR)
+    t1 = SourceTrackRef(
+        track_id="t-l2",
+        audio_sha256=_digest("9"),
+        original_filename="l2.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+        beat_grid=grid,
+    )
+    c1 = StemClip("c-l2", "t-l2", StemKind.FULL_MIX, frames)
+    m_no_cue = MashupProjectManifest(
+        project_id="p-l2-base",
+        title="No Cue",
+        sample_rate_hz=SR,
+        master_bpm=120.0,
+        tracks=(t1,),
+        clips=(c1,),
+    )
+    # Cue at beat 0 (frame 0) is well off-screen left when start_frame = bar 5 (8.0 s = SR * 8)
+    m_offscreen_cue = MashupProjectManifest(
+        project_id="p-l2-cue",
+        title="Offscreen Cue",
+        sample_rate_hz=SR,
+        master_bpm=120.0,
+        tracks=(t1,),
+        clips=(c1,),
+        cue_markers=(
+            CueMarker(
+                cue_id="cue-left",
+                label="INTRO",
+                position_beats=0.0,
+                kind=CueKind.HOT_CUE,
+                color_hex="#00e5ff",
+            ),
+        ),
+    )
+    vp = TimelineViewport(
+        sample_rate_hz=SR,
+        start_frame=float(SR * 8),  # Bar 5 starts exactly at br.x
+        frames_per_pixel=400.0,
+        viewport_width_px=640.0,
+        viewport_height_px=220.0,
+        timeline_left_px=132.0,
+    )
+    st_base = TimelineState(manifest=m_no_cue, viewport=vp, playhead_frame=frames)
+    st_cue = TimelineState(manifest=m_offscreen_cue, viewport=vp, playhead_frame=frames)
+    rgba_base = offscreen_renderer.render_rgba(st_base, {}, width=640, height=220)
+    rgba_cue = offscreen_renderer.render_rgba(st_cue, {}, width=640, height=220)
+
+    br = st_base.compute_layout().beat_ruler_rect
+    y0, y1 = round(br.y), round(br.bottom)
+    x0, x1 = round(br.x), round(br.x + 48.0)
+    # Leftmost bar number region must match the no-cue baseline identically!
+    assert np.array_equal(rgba_cue[y0:y1, x0:x1], rgba_base[y0:y1, x0:x1])
+    # And verify bar 5 text actually rendered brightly inside [br.x + 2 .. br.x + 20]
+    bar5_patch = rgba_cue[y0:y1, round(br.x + 2) : round(br.x + 20), :3]
+    assert int(bar5_patch.max()) > 130
+
+
+def test_pass3_high1_set_manifest_and_transactions_during_active_drag(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+) -> None:
+    """Pass-3 HIGH-1: set_manifest & commit_edit_transaction handle active mutating drags."""
+    from dataclasses import replace
+
+    adapter, device = wgpu_device
+    frames = SR * 8
+    t1 = SourceTrackRef(
+        track_id="t-p3",
+        audio_sha256=_digest("a"),
+        original_filename="p3_drag.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    c1 = StemClip(
+        clip_id="c-p3",
+        track_id="t-p3",
+        stem_kind=StemKind.FULL_MIX,
+        source_in_frame=0,
+        source_out_frame=frames,
+        timeline_offset_frames=0,
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-p3-h1",
+        title="Pass3 H1",
+        sample_rate_hz=SR,
+        master_bpm=120.0,
+        tracks=(t1,),
+        clips=(c1,),
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            start_frame=0.0,
+            frames_per_pixel=1_200.0,
+            viewport_width_px=640.0,
+            viewport_height_px=240.0,
+            timeline_left_px=132.0,
+            max_timeline_frames=frames * 2,
+        ),
+    )
+    widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+    widget.resize(640, 240)
+    widget.show()
+    qt_app.processEvents()
+    try:
+
+        def _mode() -> TimelineInteractionMode:
+            return widget.state.interaction_mode
+
+        def _in_txn() -> bool:
+            return widget.controller.undo_stack.in_transaction
+
+        def _owns_txn() -> bool:
+            return widget._drag_owns_transaction
+
+        def _trim_clip() -> StemClip | None:
+            return widget._drag_trim_initial_clip
+
+        def _drag_btn() -> QtCore.Qt.MouseButton | None:
+            return widget._active_drag_button
+
+        layout = widget.state.compute_layout()
+        vp = widget.state.viewport
+        lane = layout.lanes[0]
+        right_edge_x = vp.frame_to_x(float(c1.source_out_frame)) - 2.0
+        mid_y = lane.y + lane.height * 0.5
+        edge_pt = QtCore.QPointF(right_edge_x, mid_y)
+        trim_move_pt = QtCore.QPointF(right_edge_x - 30.0, mid_y)
+
+        # (a) External set_manifest shrinking a track mid-trim-drag never crashes on stale clip
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                edge_pt,
+                edge_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.DRAGGING_CLIP_OUT
+        assert _owns_txn() is True
+        assert _trim_clip() == c1
+        assert _in_txn() is True
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                trim_move_pt,
+                trim_move_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        # Shrink track & clip (keeping same clip_id!) while DRAGGING_CLIP_OUT is active
+        short_frames = SR * 2
+        shrunk_manifest = MashupProjectManifest(
+            project_id="p-p3-h1",
+            title="Pass3 H1 Shrunk",
+            sample_rate_hz=SR,
+            master_bpm=120.0,
+            tracks=(replace(t1, duration_frames=short_frames),),
+            clips=(replace(c1, source_out_frame=short_frames),),
+        )
+        widget.set_manifest(shrunk_manifest, reset_undo=False, record_undo=False)
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert _drag_btn() is None
+        assert _trim_clip() is None
+        assert _owns_txn() is False
+        assert _in_txn() is False
+        assert widget.manifest == shrunk_manifest
+        # Subsequent mouseMoveEvent must NOT crash or mutate via stale _drag_trim_initial_clip
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(right_edge_x - 60.0, mid_y),
+                QtCore.QPointF(right_edge_x - 60.0, mid_y),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        assert widget.manifest == shrunk_manifest
+
+        # (b) External commit_edit_transaction + begin/set_manifest/commit preserves undo & drag
+        widget.set_manifest(manifest, reset_undo=True, record_undo=False)
+        drag_finished_count = 0
+
+        def _on_drag_done() -> None:
+            nonlocal drag_finished_count
+            drag_finished_count += 1
+
+        widget.drag_finished.connect(_on_drag_done)
+        clip_pt = QtCore.QPointF(vp.frame_to_x(float(frames // 2)), mid_y)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                clip_pt,
+                clip_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+        assert _owns_txn() is True
+        assert _in_txn() is True
+        # External caller commits open transaction (finishes active drag cleanly!)
+        widget.commit_edit_transaction()
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert _drag_btn() is None
+        assert _owns_txn() is False
+        assert _in_txn() is False
+        assert drag_finished_count == 1
+        # External caller wraps set_manifest in its own begin/commit transaction
+        bpm_manifest = replace(manifest, master_bpm=132.0)
+        widget.begin_edit_transaction("External BPM edit")
+        assert _owns_txn() is False
+        widget.set_manifest(bpm_manifest, reset_undo=False, record_undo=False)
+        assert widget.commit_edit_transaction() is True
+        assert widget.controller.undo_stack.can_undo is True
+        assert widget.controller.undo_stack.undo_description == "External BPM edit"
+        assert widget.manifest == bpm_manifest
+        assert widget.undo() is True
+        assert widget.manifest == manifest
+
+        # Even if an active non-owning drag mode exists inside an external transaction,
+        # set_manifest(reset_undo=False) clears the drag WITHOUT aborting the caller's transaction!
+        widget.begin_edit_transaction("Caller wrapped edit")
+        widget.state.interaction_mode = TimelineInteractionMode.DRAGGING_CLIP
+        widget._active_drag_button = QtCore.Qt.MouseButton.LeftButton
+        widget._drag_clip_id = "c-p3"
+        widget.set_manifest(bpm_manifest, reset_undo=False, record_undo=False)
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert _drag_btn() is None
+        assert _in_txn() is True
+        assert widget.commit_edit_transaction() is True
+        assert widget.controller.undo_stack.can_undo is True
+        assert widget.controller.undo_stack.undo_description == "Caller wrapped edit"
+
+        # (c) set_manifest(..., reset_undo=True) mid-drag emits NO spurious manifest_changed(OLD)
+        widget.set_manifest(manifest, reset_undo=True, record_undo=False)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                clip_pt,
+                clip_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(clip_pt.x() + 50.0, mid_y),
+                QtCore.QPointF(clip_pt.x() + 50.0, mid_y),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+        assert widget.manifest != manifest
+
+        emitted: list[MashupProjectManifest] = []
+        widget.manifest_changed.connect(emitted.append)
+        fresh_manifest = MashupProjectManifest(
+            project_id="p-p3-fresh",
+            title="Fresh Project",
+            sample_rate_hz=SR,
+            master_bpm=128.0,
+        )
+        widget.set_manifest(fresh_manifest, reset_undo=True, record_undo=False)
+        assert emitted == [fresh_manifest]
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert _drag_btn() is None
+        assert _owns_txn() is False
+        assert _in_txn() is False
+        assert widget.controller.undo_stack.can_undo is False
+    finally:
+        widget.dispose()
+        qt_app.processEvents()
+
+
+def test_pass3_low1_remove_clip_clamps_scroll_y_when_removing_extra_stem_sublane() -> None:
+    """Pass-3 LOW-1: remove_clip clamps scroll_y_px when extra/compact sub-lanes shrink."""
+    frames = SR * 4
+    t1 = SourceTrackRef(
+        track_id="t-low1",
+        audio_sha256=_digest("b"),
+        original_filename="extra_stems.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    clips = (
+        StemClip("c-drums", "t-low1", StemKind.DRUMS, frames),
+        StemClip("c-bass", "t-low1", StemKind.BASS, frames),
+        StemClip("c-other", "t-low1", StemKind.OTHER, frames),
+        StemClip("c-vocals", "t-low1", StemKind.VOCALS, frames),
+        StemClip("c-lead", "t-low1", StemKind.LEAD_VOCALS, frames),
+        StemClip("c-backing", "t-low1", StemKind.BACKING_VOCALS, frames),
+        StemClip("c-guitar", "t-low1", StemKind.GUITAR, frames),
+        StemClip("c-keys", "t-low1", StemKind.KEYS, frames),
+    )
+    manifest = MashupProjectManifest(
+        project_id="p-low1",
+        title="Extra Stems Scroll Clamp",
+        sample_rate_hz=SR,
+        tracks=(t1,),
+        clips=clips,
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            viewport_width_px=640.0,
+            viewport_height_px=220.0,
+            max_timeline_frames=frames * 2,
+        ),
+        lane_modes={"t-low1": LaneDisplayMode.EXPANDED_STACKED},
+    )
+    ctrl = TimelineController(state)
+    max_before = ctrl.state.compute_layout().max_scroll_y_px
+    assert max_before > 100.0
+    ctrl.set_scroll_y(max_before)
+    assert ctrl.viewport.scroll_y_px == pytest.approx(max_before)
+
+    # Removing an extra stem sub-lane reduces max_scroll_y_px and immediately clamps scroll_y_px!
+    ctrl.remove_clip("c-keys")
+    max_after = ctrl.state.compute_layout().max_scroll_y_px
+    assert max_after < max_before
+    assert ctrl.viewport.scroll_y_px <= max_after + 1e-6
+    assert ctrl.viewport.scroll_y_px == pytest.approx(max_after)
+
+    # Removing another extra sub-lane keeps scroll_y clamped cleanly
+    ctrl.remove_clip("c-guitar")
+    max_after_2 = ctrl.state.compute_layout().max_scroll_y_px
+    assert max_after_2 < max_after
+    assert ctrl.viewport.scroll_y_px <= max_after_2 + 1e-6
+    assert ctrl.viewport.scroll_y_px == pytest.approx(max_after_2)
+
+
+def test_pass4_begin_edit_transaction_failure_preserves_drag_transaction_ownership(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+) -> None:
+    """Pass-4 #1: Failed begin_edit_transaction mid-drag must not clear _drag_owns_transaction."""
+    adapter, device = wgpu_device
+    frames = SR * 4
+    t1 = SourceTrackRef(
+        track_id="t-p4",
+        audio_sha256=_digest("b"),
+        original_filename="p4.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    c1 = StemClip("c-p4", "t-p4", StemKind.FULL_MIX, frames)
+    manifest = MashupProjectManifest(
+        project_id="p-p4",
+        title="Pass4 Txn",
+        sample_rate_hz=SR,
+        tracks=(t1,),
+        clips=(c1,),
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            viewport_width_px=640.0,
+            viewport_height_px=240.0,
+            max_timeline_frames=frames * 2,
+        ),
+    )
+    widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+    widget.resize(640, 240)
+    widget.show()
+    qt_app.processEvents()
+    try:
+
+        def _mode() -> TimelineInteractionMode:
+            return widget.state.interaction_mode
+
+        def _owns_txn() -> bool:
+            return widget._drag_owns_transaction
+
+        def _in_txn() -> bool:
+            return widget.controller.undo_stack.in_transaction
+
+        layout = widget.state.compute_layout()
+        lane = layout.lanes[0]
+        pt = QtCore.QPointF(widget.state.viewport.frame_to_x(float(frames // 2)), lane.y + 12.0)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+        assert _owns_txn() is True
+        assert _in_txn() is True
+
+        with pytest.raises(ContractValidationError, match="already active"):
+            widget.begin_edit_transaction("Conflicting nested txn")
+
+        # Ownership must remain True so releasing the drag closes the undo transaction cleanly!
+        assert _owns_txn() is True
+        widget.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _mode() is TimelineInteractionMode.IDLE
+        assert _owns_txn() is False
+        assert _in_txn() is False
+    finally:
+        widget.dispose()
+        widget.close()
+        widget.deleteLater()
+        qt_app.processEvents()

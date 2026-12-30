@@ -1825,8 +1825,126 @@ def test_source_track_ref_source_path_lufs_bounds_and_schema_version_validation(
     payload_minor["schema_version"] = "1.2.0"
     assert MashupProjectManifest.from_dict(payload_minor).schema_version == "1.2.0"
 
-    for bad_ver in ("2.0.0", "0.9.0", "v1.0.0", "bad", "1.0"):
+    for bad_ver in ("2.0.0", "0.9.0", "v1.0.0", "bad", "1.0", " 1.0.0 "):
         bad_payload = manifest.to_dict()
         bad_payload["schema_version"] = bad_ver
         with pytest.raises((ContractValidationError, ManifestSerializationError)):
             MashupProjectManifest.from_dict(bad_payload)
+
+
+def test_goal2_slice_a_contract_and_app_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression tests for Slice A contract validations and Windows stdio-less app launch."""
+    import sys
+    from typing import Any
+
+    from mashup_studio.app import ensure_stdio_streams, find_bundled_executable
+
+    # H3: Path traversal in ModelCheckpointRef.filename and raw str in weights_tier
+    for bad_filename in (
+        "../../evil.onnx",
+        "/tmp/evil.onnx",
+        r"sub\evil.onnx",
+        "C:evil.onnx",
+        "..",
+        ".",
+        " leading.onnx",
+        "null\x00.onnx",
+    ):
+        with pytest.raises(ContractValidationError, match="filename"):
+            ModelCheckpointRef(
+                model_id="safe-model",
+                filename=bad_filename,
+                sha256=MODEL_SHA,
+                code_license="MIT",
+                weights_tier=ModelLicenseTier.MIT,
+            )
+
+    bad_tier: Any = "non_commercial_excluded"
+    with pytest.raises(ContractValidationError, match="weights_tier"):
+        ModelCheckpointRef(
+            model_id="bad-tier",
+            filename="model.onnx",
+            sha256=MODEL_SHA,
+            code_license="MIT",
+            weights_tier=bad_tier,
+        )
+
+    # M2: bool fields reject int; extra_options rejects 2-char strings; StemClip bounds time_map
+    int_bool: Any = 1
+    with pytest.raises(ContractValidationError, match="is_downbeat"):
+        BeatMarker(0.0, 0, 1, 0, is_downbeat=int_bool)
+    with pytest.raises(ContractValidationError, match="pinned"):
+        WarpAnchor(0, 0, pinned=int_bool)
+    with pytest.raises(ContractValidationError, match="muted"):
+        StemClip("c1", "t1", StemKind.VOCALS, 48_000, muted=int_bool)
+    with pytest.raises(ContractValidationError, match="mono_club_check"):
+        MashupProjectManifest("p1", "Title", mono_club_check=int_bool)
+
+    bad_extra: Any = ("ab",)
+    with pytest.raises(ContractValidationError, match="extra_options"):
+        StemSeparationParams(model_id="m", model_sha256=MODEL_SHA, extra_options=bad_extra)
+
+    with pytest.raises(ContractValidationError, match="exceeds clip source span"):
+        StemClip(
+            clip_id="c-oob",
+            track_id="t1",
+            stem_kind=StemKind.VOCALS,
+            source_in_frame=10_000,
+            source_out_frame=20_000,
+            time_map=(WarpAnchor(0, 0), WarpAnchor(15_000, 15_000)),
+        )
+
+    # M2: strict RFC 8259 JSON rejects bare -Infinity / NaN / Infinity tokens
+    valid_json = _make_sample_manifest().to_json()
+    for bad_const in ("NaN", "Infinity", "-Infinity"):
+        poisoned = valid_json.replace('"master_bpm": 128.0', f'"master_bpm": {bad_const}')
+        with pytest.raises(ManifestSerializationError, match="RFC-8259"):
+            MashupProjectManifest.from_json(poisoned)
+
+    # C2: Packaged Windows GUI builds launch with sys.stdout=None & sys.stderr=None
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    ensure_stdio_streams()
+    assert sys.stdout is not None
+    assert sys.stderr is not None
+    assert app_main(["--paths"]) == 0
+
+    # M3: find_bundled_executable rejects traversal / separators
+    for bad_bin in ("", ".", "..", "../ffmpeg", r"..\ffmpeg", "bin/ffmpeg", "C:ffmpeg"):
+        assert find_bundled_executable(bad_bin) is None
+
+    # L4: --project with invalid JSON exits 2 cleanly without uncaught exception
+    corrupt_proj = tmp_path / "corrupt.mashup"
+    corrupt_proj.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "")
+    assert app_main(["--project", str(corrupt_proj), "--headless-check"]) == 2
+
+    # Pass-2 #11: sequence element type checks prevent cross-type point crashes in to_dict()
+    wrong_tempo: Any = (GainEnvelopePoint(0.0, -3.0),)
+    with pytest.raises(ContractValidationError, match="TempoAutomationPoint"):
+        MashupProjectManifest("p-bad-tempo", "Bad", tempo_automation=wrong_tempo)
+
+    wrong_iso_env: Any = (GainEnvelopePoint(0.0, 0.0),)
+    with pytest.raises(ContractValidationError, match="IsolatorEnvelopePoint"):
+        StemClip("c-bad-env", "t1", StemKind.OTHER, 48_000, isolator_envelope=wrong_iso_env)
+
+    wrong_beats: Any = (123,)
+    with pytest.raises(ContractValidationError, match="BeatMarker"):
+        BeatGrid(48_000, 48_000, 128.0, beats=wrong_beats)
+
+    wrong_tmap: Any = ("bad",)
+    with pytest.raises(ContractValidationError, match="WarpAnchor"):
+        StemClip("c-bad-map", "t1", StemKind.OTHER, 48_000, time_map=wrong_tmap)
+
+    wrong_dtype: Any = "float32"
+    with pytest.raises(ContractValidationError, match="MipmapDType"):
+        MipmapPyramidHeader.for_audio(
+            source_digest=SAMPLE_SHA_A,
+            stem_kind=StemKind.FULL_MIX,
+            sample_rate_hz=48_000,
+            total_frames=48_000,
+            dtype=wrong_dtype,
+        )

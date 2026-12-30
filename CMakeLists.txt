@@ -103,8 +103,22 @@ target_compile_features(_rt_audio PRIVATE cxx_std_17)
 target_link_libraries(_rt_audio PRIVATE portaudio Threads::Threads)
 target_compile_definitions(_rt_audio PRIVATE _USE_MATH_DEFINES NOMINMAX)
 
-if(UNIX AND NOT APPLE)
-    set_target_properties(_rt_audio PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+if(APPLE)
+    set_target_properties(
+        _rt_audio
+        PROPERTIES
+            BUILD_WITH_INSTALL_RPATH FALSE
+            INSTALL_RPATH "@loader_path;@loader_path/../lib;@loader_path/../../../lib"
+            INSTALL_RPATH_USE_LINK_PATH TRUE
+    )
+elseif(UNIX)
+    set_target_properties(
+        _rt_audio
+        PROPERTIES
+            BUILD_WITH_INSTALL_RPATH FALSE
+            INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib;$ORIGIN/../../../lib"
+            INSTALL_RPATH_USE_LINK_PATH TRUE
+    )
 endif()
 
 if(MSVC)

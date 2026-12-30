@@ -61,6 +61,7 @@ from mashup_studio.timeline_state import (
     TimelineViewport,
     compute_timeline_layout,
     mapped_beat_timeline_frames,
+    master_beat_to_timeline_frame,
 )
 
 if TYPE_CHECKING:
@@ -280,6 +281,28 @@ def _short_track_display_name(filename: str) -> str:
     cleaned = stem.replace("_", " ").replace("-", " ").strip()
     folded = _sanitize_hud_text(cleaned)
     return folded.upper() if folded else "TRACK"
+
+
+def _parse_hex_rgba(color_hex: str, *, alpha: float = 1.0) -> tuple[float, float, float, float]:
+    """Parse ``#RRGGBB`` color strings into clamped sRGB float tuples."""
+    raw = color_hex.strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            r = int(raw[0:2], 16) / 255.0
+            g = int(raw[2:4], 16) / 255.0
+            b = int(raw[4:6], 16) / 255.0
+            return (r, g, b, max(0.0, min(1.0, float(alpha))))
+        except ValueError:
+            pass
+    return (0.22, 0.74, 0.97, max(0.0, min(1.0, float(alpha))))
+
+
+_CLIP_HOVER_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.320, 0.780, 0.980, 0.88)
+_CLIP_TRIM_HANDLE_RGBA: Final[tuple[float, float, float, float]] = (0.680, 0.820, 0.980, 0.68)
+_CLIP_TRIM_ACTIVE_RGBA: Final[tuple[float, float, float, float]] = (0.220, 0.920, 0.980, 1.0)
+_LOOP_BRACE_RGBA: Final[tuple[float, float, float, float]] = (0.140, 0.860, 0.640, 0.92)
+_LOOP_CURTAIN_RGBA: Final[tuple[float, float, float, float]] = (0.120, 0.780, 0.580, 0.085)
+_LOOP_EDGE_RGBA: Final[tuple[float, float, float, float]] = (0.200, 0.940, 0.720, 0.68)
 
 
 # Obsidian dark studio palette (sRGB values in [0.0, 1.0])
@@ -824,16 +847,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 # ---------------------------------------------------------------------------
 
 
-def create_wgpu_device(
+def _request_wgpu_adapter(
     *,
     power_preference: str = "high-performance",
-) -> tuple[wgpu.GPUAdapter, wgpu.GPUDevice]:
-    """Acquire a real ``wgpu`` adapter and device (hardware first, software Vulkan fallback)."""
+) -> wgpu.GPUAdapter:
+    """Acquire a real ``wgpu`` adapter (hardware first, software Vulkan fallback)."""
     adapter = wgpu.gpu.request_adapter_sync(power_preference=power_preference)
     if adapter is None:
         adapter = wgpu.gpu.request_adapter_sync(force_fallback_adapter=True)
     if adapter is None:
         raise AudioProcessingError("No WebGPU adapter (hardware or fallback) is available.")
+    return adapter
+
+
+def create_wgpu_device(
+    *,
+    power_preference: str = "high-performance",
+) -> tuple[wgpu.GPUAdapter, wgpu.GPUDevice]:
+    """Acquire a real ``wgpu`` adapter and device (hardware first, software Vulkan fallback)."""
+    adapter = _request_wgpu_adapter(power_preference=power_preference)
     device = adapter.request_device_sync()
     return (adapter, device)
 
@@ -1631,7 +1663,7 @@ class TimelineGpuEngine:
                 ref_track.beat_grid.slip_offset_frames if ref_track.beat_grid is not None else 0
             )
             ref_shift = ref_clip_off + ref_slip
-            for phrase in ref_track.phrases:
+            for p_idx, phrase in enumerate(ref_track.phrases):
                 x0 = vp.frame_to_x(float(phrase.start_frame + ref_shift))
                 x1 = vp.frame_to_x(float(phrase.end_frame + ref_shift))
                 cx0 = max(pr.x, x0)
@@ -1639,12 +1671,13 @@ class TimelineGpuEngine:
                 if cx1 - cx0 < 1.0:
                     continue
                 p_col = PHRASE_COLORS_RGBA.get(phrase.label, (0.35, 0.45, 0.65, 0.90))
+                is_p_hover = state.hovered_phrase_index == p_idx
                 _push(
                     bg_rects,
                     (cx0 + 1.0, pr.y + 3.0, max(1.0, (cx1 - cx0) - 2.0), max(2.0, pr.height - 6.0)),
                     p_col,
-                    (1.0, 1.0, 1.0, 0.25),
-                    border_px=1.0,
+                    (1.0, 1.0, 1.0, 0.85 if is_p_hover else 0.25),
+                    border_px=1.6 if is_p_hover else 1.0,
                     radius_px=4.0,
                 )
 
@@ -1766,15 +1799,47 @@ class TimelineGpuEngine:
                             radius_px=4.0,
                         )
                     is_selected = clip.clip_id == state.selected_clip_id
-                    border_col = _CLIP_SELECTED_BORDER_RGBA if is_selected else _CLIP_BORDER_RGBA
+                    is_hovered = clip.clip_id == state.hovered_clip_id
+                    if is_selected:
+                        border_col = _CLIP_SELECTED_BORDER_RGBA
+                        border_w = 2.0
+                    elif is_hovered:
+                        border_col = _CLIP_HOVER_BORDER_RGBA
+                        border_w = 1.5
+                    else:
+                        border_col = _CLIP_BORDER_RGBA
+                        border_w = 1.0
                     _push(
                         lane_fg_rects,
                         (cx0, vis_y + 2.0, cx1 - cx0, max(2.0, vis_h - 4.0)),
                         (0.0, 0.0, 0.0, 0.0),
                         border_col,
-                        border_px=2.0 if is_selected else 1.0,
+                        border_px=border_w,
                         radius_px=4.0,
                     )
+                    # Subtle left/right non-destructive trim edge grips on selected/hovered clips
+                    if (is_selected or is_hovered) and (cx1 - cx0) >= 26.0 and vis_h >= 24.0:
+                        grip_h = min(22.0, max(8.0, vis_h * 0.36))
+                        grip_y = vis_y + 0.5 * (vis_h - grip_h)
+                        in_active = state.hovered_clip_edge == (clip.clip_id, "in")
+                        out_active = state.hovered_clip_edge == (clip.clip_id, "out")
+                        _push(
+                            lane_fg_rects,
+                            (cx0 + 2.0, grip_y, 3.0 if in_active else 2.0, grip_h),
+                            _CLIP_TRIM_ACTIVE_RGBA if in_active else _CLIP_TRIM_HANDLE_RGBA,
+                            radius_px=1.0,
+                        )
+                        _push(
+                            lane_fg_rects,
+                            (
+                                cx1 - (5.0 if out_active else 4.0),
+                                grip_y,
+                                3.0 if out_active else 2.0,
+                                grip_h,
+                            ),
+                            _CLIP_TRIM_ACTIVE_RGBA if out_active else _CLIP_TRIM_HANDLE_RGBA,
+                            radius_px=1.0,
+                        )
 
                 # WarpAnchor stems & diamond pin markers
                 marker_y = lane.y + min(14.0, lane.height * 0.25)
@@ -1843,6 +1908,93 @@ class TimelineGpuEngine:
                     _DOWNBEAT_LINE_RGBA if beat.is_downbeat else _BEAT_LINE_RGBA,
                     kind=_SHAPE_VERTICAL_LINE,
                 )
+
+        # 4b. Active Loop Region brace on beat ruler + translucent lane curtain
+        if state.loop_enabled and state.loop_end_frame > state.loop_start_frame:
+            lx0 = vp.frame_to_x(float(state.loop_start_frame))
+            lx1 = vp.frame_to_x(float(state.loop_end_frame))
+            clx0 = max(br.x, lx0)
+            clx1 = min(br.right, lx1)
+            if clx1 - clx0 >= 2.0:
+                _push(
+                    ruler_fg_rects,
+                    (clx0, br.y + 1.0, clx1 - clx0, 4.0),
+                    _LOOP_BRACE_RGBA,
+                    radius_px=1.5,
+                )
+                if logical_h > rulers_bottom:
+                    _push(
+                        lane_fg_rects,
+                        (clx0, rulers_bottom, clx1 - clx0, logical_h - rulers_bottom),
+                        _LOOP_CURTAIN_RGBA,
+                    )
+                if br.x <= lx0 <= br.right:
+                    _push(
+                        ruler_fg_rects,
+                        (lx0 - 0.75, br.y, 1.5, logical_h - br.y),
+                        _LOOP_EDGE_RGBA,
+                        kind=_SHAPE_VERTICAL_LINE,
+                    )
+                if br.x <= lx1 <= br.right:
+                    _push(
+                        ruler_fg_rects,
+                        (lx1 - 0.75, br.y, 1.5, logical_h - br.y),
+                        _LOOP_EDGE_RGBA,
+                        kind=_SHAPE_VERTICAL_LINE,
+                    )
+
+        # 4c. Cue Marker flags on beat ruler (drawn in bg_rects so ruler_glyphs render ON TOP!)
+        #     + subtle dashed vertical cue guides down the lanes (tempo_automation-aware)
+        if state.manifest.cue_markers:
+            for cue in state.manifest.cue_markers:
+                cue_frame = master_beat_to_timeline_frame(
+                    cue.position_beats,
+                    sample_rate_hz=state.manifest.sample_rate_hz,
+                    master_bpm=state.manifest.master_bpm,
+                    tempo_automation=state.manifest.tempo_automation,
+                )
+                qx = vp.frame_to_x(cue_frame)
+                # Evaluate cue loop span BEFORE skipping off-screen cue starts (M2)
+                if cue.loop_length_beats is not None and cue.loop_length_beats > 0.0:
+                    loop_end_frame = master_beat_to_timeline_frame(
+                        cue.position_beats + cue.loop_length_beats,
+                        sample_rate_hz=state.manifest.sample_rate_hz,
+                        master_bpm=state.manifest.master_bpm,
+                        tempo_automation=state.manifest.tempo_automation,
+                    )
+                    qlx0 = max(br.x, qx)
+                    qlx1 = min(br.right, vp.frame_to_x(loop_end_frame))
+                    if qlx1 > qlx0 + 2.0:
+                        _push(
+                            bg_rects,
+                            (qlx0, br.bottom - 3.5, qlx1 - qlx0, 3.0),
+                            _parse_hex_rgba(cue.color_hex, alpha=0.78),
+                            radius_px=1.0,
+                        )
+                if qx < br.x - 2.0 or qx > br.right + 2.0:
+                    continue
+                c_line = _parse_hex_rgba(cue.color_hex, alpha=0.45)
+                c_flag = _parse_hex_rgba(cue.color_hex, alpha=0.95)
+                if br.x <= qx <= br.right:
+                    _push(
+                        ruler_fg_rects,
+                        (qx - 0.75, br.bottom, 1.5, max(0.0, logical_h - br.bottom)),
+                        c_line,
+                        kind=_SHAPE_VERTICAL_LINE,
+                        dash_px=6.0,
+                    )
+                flag_x = max(br.x, qx)
+                flag_w = min(50.0, max(18.0, float(len(cue.label[:7]) * 6 + 8)))
+                clipped_w = min(flag_w, max(0.0, br.right - flag_x))
+                if clipped_w >= 2.0:
+                    _push(
+                        bg_rects,
+                        (flag_x, br.y + 1.0, clipped_w, br.height - 2.0),
+                        c_flag,
+                        (0.05, 0.07, 0.10, 0.85),
+                        border_px=1.0,
+                        radius_px=3.0,
+                    )
 
         # 5. Active magnetic phrase-snap vertical guide line (dashed emerald/cyan)
         guide = state.active_snap_guide
@@ -2018,6 +2170,21 @@ class TimelineGpuEngine:
                     0,
                 )
                 ph_x = vp.frame_to_x(float(state.playhead_frame))
+                cue_flag_spans: list[tuple[float, float]] = []
+                if state.manifest.cue_markers:
+                    for cue in state.manifest.cue_markers:
+                        cue_frame = master_beat_to_timeline_frame(
+                            cue.position_beats,
+                            sample_rate_hz=state.manifest.sample_rate_hz,
+                            master_bpm=state.manifest.master_bpm,
+                            tempo_automation=state.manifest.tempo_automation,
+                        )
+                        raw_qx = vp.frame_to_x(cue_frame)
+                        if raw_qx < br.x - 2.0 or raw_qx > br.right + 2.0:
+                            continue
+                        qx = max(br.x, raw_qx)
+                        fw = min(50.0, max(18.0, float(len(cue.label[:7]) * 6 + 8)))
+                        cue_flag_spans.append((qx - 3.0, qx + fw + 4.0))
                 last_right = br.x - 100.0
                 for tl_frame, beat in mapped_beat_timeline_frames(ref_track.beat_grid, ref_primary):
                     if not beat.is_downbeat:
@@ -2028,8 +2195,10 @@ class TimelineGpuEngine:
                     label_x = bx + 4.0
                     if label_x < last_right + 14.0:
                         continue
-                    # Avoid colliding directly with playhead red line
+                    # Avoid colliding directly with playhead red line or colored cue marker flags
                     if abs(label_x - ph_x) < 8.0 or abs(bx - ph_x) < 4.0:
+                        continue
+                    if any(cx0 <= label_x <= cx1 for cx0, cx1 in cue_flag_spans):
                         continue
                     bar_str = str((beat.bar_index - bar1_index) + 1)
                     end_x = _emit_text(
@@ -2041,6 +2210,28 @@ class TimelineGpuEngine:
                         max_width_px=max(0.0, br.right - label_x - 2.0),
                     )
                     last_right = end_x
+
+        # 3b. Cue marker labels tucked inside beat-ruler flags
+        if state.manifest.cue_markers and br.height >= 12.0:
+            for cue in state.manifest.cue_markers:
+                cue_frame = master_beat_to_timeline_frame(
+                    cue.position_beats,
+                    sample_rate_hz=state.manifest.sample_rate_hz,
+                    master_bpm=state.manifest.master_bpm,
+                    tempo_automation=state.manifest.tempo_automation,
+                )
+                qx = vp.frame_to_x(cue_frame)
+                if qx < br.x - 2.0 or qx > br.right - 12.0:
+                    continue
+                flag_x = max(br.x, qx)
+                _emit_text(
+                    ruler_glyphs,
+                    cue.label[:7].upper(),
+                    flag_x + 3.0,
+                    br.y + max(2.0, (br.height - _FONT_GLYPH_H) * 0.5),
+                    (0.04, 0.06, 0.10, 0.96),
+                    max_width_px=min(40.0, max(0.0, br.right - flag_x - 4.0)),
+                )
 
         # 4. Left Track & Stem Sub-Lane Header Labels (strictly inside x <= header_w - 30!)
         tracks_by_id = {t.track_id: t for t in state.manifest.tracks}
@@ -2402,10 +2593,20 @@ class TimelineGpuEngine:
             self._ensure_text_storage(len(glyph_bytes))
             self._device.queue.write_buffer(self._text_storage_buf, 0, glyph_bytes)
 
-        phys_w = max(1, round(log_w * dpr))
-        phys_h = max(1, round(log_h * dpr))
-        raw_sc_x = max(0, math.floor(layout.phrase_ruler_rect.x * dpr))
-        raw_sc_y = max(0, math.floor(layout.config.rulers_total_height_px * dpr))
+        tex_obj = getattr(texture_view, "texture", None)
+        tex_size = getattr(tex_obj, "size", None)
+        if isinstance(tex_size, (tuple, list)) and len(tex_size) >= 2:
+            phys_w = max(1, int(tex_size[0]))
+            phys_h = max(1, int(tex_size[1]))
+        else:
+            phys_w = max(1, round(log_w * dpr))
+            phys_h = max(1, round(log_h * dpr))
+        eff_scale_x = float(phys_w) / max(1.0, log_w)
+        eff_scale_y = float(phys_h) / max(1.0, log_h)
+        raw_sc_x = max(0, min(phys_w, math.floor(layout.phrase_ruler_rect.x * eff_scale_x)))
+        raw_sc_y = max(
+            0, min(phys_h, math.floor(layout.config.rulers_total_height_px * eff_scale_y))
+        )
         has_timeline_x = raw_sc_x < phys_w
         has_lane_area = has_timeline_x and (raw_sc_y < phys_h)
 
@@ -2649,6 +2850,17 @@ class OffscreenTimelineRenderer:
 # ---------------------------------------------------------------------------
 
 
+_MUTATING_DRAG_MODES: Final[frozenset[TimelineInteractionMode]] = frozenset(
+    {
+        TimelineInteractionMode.DRAGGING_CLIP,
+        TimelineInteractionMode.DRAGGING_CLIP_IN,
+        TimelineInteractionMode.DRAGGING_CLIP_OUT,
+        TimelineInteractionMode.SLIPPING_BEATGRID,
+        TimelineInteractionMode.DRAGGING_WARP_ANCHOR,
+    }
+)
+
+
 class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     """Native PySide6 ``QRenderWidget`` rendering the WebGPU RGB mashup timeline.
 
@@ -2676,6 +2888,10 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     undo_state_changed = QtCore.Signal(bool, bool)
     context_menu_requested = QtCore.Signal(object, object)  # (clip_id | None, QPoint)
     scroll_metrics_changed = QtCore.Signal(float, float, float)  # (scroll_y, max_scroll_y, page_h)
+    loop_region_changed = QtCore.Signal(bool, int, int)  # (enabled, start_frame, end_frame)
+    phrase_clicked = QtCore.Signal(int)  # phrase start timeline frame
+    phrase_loop_requested = QtCore.Signal(int, int)  # (start_frame, end_frame)
+    drag_finished = QtCore.Signal()
 
     def __init__(
         self,
@@ -2706,18 +2922,23 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self._active_drag_button: QtCore.Qt.MouseButton | None = None
         self._drag_clip_id: str | None = None
         self._drag_clip_initial_offset: int = 0
+        self._drag_trim_initial_clip: StemClip | None = None
         self._drag_slip_track_id: str | None = None
         self._drag_slip_initial_offset: int = 0
         self._drag_warp_target: tuple[str, int] | None = None
+        self._drag_owns_transaction: bool = False
         self._space_held: bool = False
         self._last_context_track_id: str | None = None
 
-        # Acquire real WebGPU device + bind to QRenderWidget's WgpuContext
+        # Acquire real WebGPU device + bind to QRenderWidget's WgpuContext (zero device leak)
         self._owns_device = device is None
-        if device is None or adapter is None:
+        if device is None:
             resolved_adapter, resolved_device = create_wgpu_device()
             self._adapter = resolved_adapter if adapter is None else adapter
-            self._device = resolved_device if device is None else device
+            self._device = resolved_device
+        elif adapter is None:
+            self._adapter = _request_wgpu_adapter()
+            self._device = device
         else:
             self._adapter = adapter
             self._device = device
@@ -2849,6 +3070,23 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         record_undo: bool = False,
     ) -> None:
         """Synchronize the widget with a new immutable ``MashupProjectManifest``."""
+        state = self._controller.state
+        drag_active = (
+            self._active_drag_button is not None
+            or state.interaction_mode is not TimelineInteractionMode.IDLE
+        )
+        emit_drag_finished_after = False
+        if drag_active:
+            if reset_undo:
+                # Reset pointer drag & snap-guide state directly without cancel_edit_transaction()
+                # so no spurious manifest_changed(OLD_MANIFEST) fires before reset_undo clears undo.
+                emit_drag_finished_after = (
+                    state.interaction_mode is not TimelineInteractionMode.IDLE
+                )
+                self._clear_drag_pointer_state(emit_finished=False)
+            elif state.interaction_mode in _MUTATING_DRAG_MODES:
+                self._reset_active_drag(commit=False)
+
         before_modes = dict(self._controller.state.lane_modes)
         self._controller.set_manifest(
             manifest,
@@ -2859,6 +3097,8 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self._emit_lane_mode_diffs(before_modes)
         self._emit_undo_state()
         self._emit_scroll_metrics()
+        if emit_drag_finished_after:
+            self.drag_finished.emit()
         self._schedule_draw()
 
     def set_playhead_frame(self, frame: int) -> None:
@@ -2953,9 +3193,12 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     def begin_edit_transaction(self, description: str) -> None:
         """Start a coalesced undo transaction (e.g. Step 3 EQ knob drag)."""
         self._controller.begin_transaction(description)
+        self._drag_owns_transaction = False
 
     def commit_edit_transaction(self) -> bool:
         """Commit an active coalesced edit transaction."""
+        if self._drag_owns_transaction:
+            return self._reset_active_drag(commit=True)
         committed = self._controller.commit_transaction()
         if committed:
             self._emit_undo_state()
@@ -2963,6 +3206,8 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
 
     def cancel_edit_transaction(self) -> bool:
         """Cancel an active coalesced edit transaction and restore prior state."""
+        if self._drag_owns_transaction:
+            return self._reset_active_drag(commit=False)
         before_modes = dict(self._controller.state.lane_modes)
         cancelled = self._controller.cancel_transaction()
         if cancelled:
@@ -3003,7 +3248,44 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self._schedule_draw()
         return updated
 
+    def pan_to_frame(self, start_frame: float) -> TimelineViewport:
+        updated = self._controller.pan_to_frame(start_frame)
+        self.viewport_changed.emit(updated.start_frame, updated.frames_per_pixel)
+        self._schedule_draw()
+        return updated
+
+    def set_viewport_range(self, start_frame: float, end_frame: float) -> TimelineViewport:
+        updated = self._controller.set_viewport_range(start_frame, end_frame)
+        self.viewport_changed.emit(updated.start_frame, updated.frames_per_pixel)
+        self._schedule_draw()
+        return updated
+
+    def set_loop_region(
+        self, start_frame: int, end_frame: int, *, enabled: bool = True
+    ) -> tuple[bool, int, int]:
+        res = self._controller.set_loop_region(start_frame, end_frame, enabled=enabled)
+        self.loop_region_changed.emit(res[0], res[1], res[2])
+        self._schedule_draw()
+        return res
+
+    def set_loop_enabled(self, enabled: bool) -> bool:
+        flag = self._controller.set_loop_enabled(enabled)
+        st = self._controller.state
+        self.loop_region_changed.emit(flag, st.loop_start_frame, st.loop_end_frame)
+        self._schedule_draw()
+        return flag
+
     def undo(self) -> bool:
+        if (
+            (
+                self._active_drag_button is not None
+                or self._controller.state.interaction_mode is not TimelineInteractionMode.IDLE
+            )
+            and self._drag_owns_transaction
+            and self._controller.undo_stack.in_transaction
+        ):
+            self._reset_active_drag(commit=False)
+            return True
         before_modes = dict(self._controller.state.lane_modes)
         if not self._controller.undo():
             return False
@@ -3040,6 +3322,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self.manifest_changed.emit(self._controller.manifest)
         self.clip_selected.emit(self._controller.state.selected_clip_id)
         self._emit_undo_state()
+        self._emit_scroll_metrics()
         self._schedule_draw()
         return removed
 
@@ -3055,6 +3338,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self.manifest_changed.emit(self._controller.manifest)
         self.clip_selected.emit(cloned.clip_id)
         self._emit_undo_state()
+        self._emit_scroll_metrics()
         self._schedule_draw()
         return cloned
 
@@ -3174,10 +3458,54 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         self.request_draw()
         event.accept()
 
+    def _clear_drag_pointer_state(self, *, emit_finished: bool = True) -> None:
+        """Clear pointer drag state, snap guide, and cursor without touching undo transactions."""
+        state = self._controller.state
+        prev_mode = state.interaction_mode
+        if state.active_snap_guide is not None:
+            self._controller.set_active_snap_guide(None)
+            self.snap_guide_changed.emit(None)
+        state.interaction_mode = TimelineInteractionMode.IDLE
+        self._active_drag_button = None
+        self._drag_clip_id = None
+        self._drag_trim_initial_clip = None
+        self._drag_slip_track_id = None
+        self._drag_warp_target = None
+        self._drag_owns_transaction = False
+        self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        if emit_finished and prev_mode is not TimelineInteractionMode.IDLE:
+            self.drag_finished.emit()
+
+    def _reset_active_drag(self, *, commit: bool, emit_finished: bool = True) -> bool:
+        """Cleanly terminate any active pointer drag and its owned undo transaction."""
+        state = self._controller.state
+        prev_mode = state.interaction_mode
+        owns_txn = self._drag_owns_transaction
+        self._clear_drag_pointer_state(emit_finished=False)
+        txn_changed = False
+        if owns_txn and self._controller.undo_stack.in_transaction:
+            if commit:
+                txn_changed = self._controller.commit_transaction()
+                if txn_changed:
+                    self._emit_undo_state()
+            else:
+                txn_changed = self.cancel_edit_transaction()
+        if emit_finished and prev_mode is not TimelineInteractionMode.IDLE:
+            self.drag_finished.emit()
+        self._schedule_draw()
+        return txn_changed
+
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         if self._disposed:
             return
         self.setFocus()
+        # Ignore secondary buttons while a primary pointer drag is already active (C4)
+        if self._active_drag_button is not None:
+            event.accept()
+            return
+        # Close any external open transaction (e.g. dock slider) before starting a new gesture
+        if self._controller.undo_stack.in_transaction:
+            self.commit_edit_transaction()
         px, py = self._event_pos(event)
         btn = event.button()
         mods = event.modifiers()
@@ -3192,6 +3520,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             state.interaction_mode = TimelineInteractionMode.PANNING
             self._active_drag_button = btn
             self._drag_origin_px = (px, py)
+            self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
 
@@ -3250,8 +3579,29 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
 
-        # 2. Ruler scrub -> playhead jump & drag scrub
+        # 2. Ruler scrub -> exact playhead jump & drag scrub (Shift+Click phrase jumps to start;
+        #    Double-Click phrase in mouseDoubleClickEvent jumps & loops the exact phrase!)
         if layout.hit_test_ruler(px, py):
+            if mods & QtCore.Qt.KeyboardModifier.ShiftModifier:
+                ref_track = state.reference_track()
+                ref_shift = 0
+                if ref_track is not None:
+                    ref_shift = state.reference_clip_offset_frames(ref_track.track_id) + (
+                        ref_track.beat_grid.slip_offset_frames
+                        if ref_track.beat_grid is not None
+                        else 0
+                    )
+                phrase_hit = layout.hit_test_phrase_block(
+                    px, py, vp, ref_track, ref_shift_frames=ref_shift
+                )
+                if phrase_hit is not None:
+                    frame = phrase_hit.timeline_start_frame
+                    self._controller.set_playhead_frame(frame)
+                    self.phrase_clicked.emit(frame)
+                    self.playhead_scrubbed.emit(frame)
+                    self._schedule_draw()
+                    event.accept()
+                    return
             frame = max(0, round(vp.x_to_frame(px)))
             self._controller.set_playhead_frame(frame)
             state.interaction_mode = TimelineInteractionMode.SCRUBBING_PLAYHEAD
@@ -3268,6 +3618,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
                 track = state.track_by_id(lane.track_id)
                 if track is not None and track.beat_grid is not None:
                     self._controller.begin_transaction(f"Slip beatgrid ({track.track_id})")
+                    self._drag_owns_transaction = True
                     self._drag_slip_track_id = track.track_id
                     self._drag_slip_initial_offset = track.beat_grid.slip_offset_frames
                     self._drag_origin_px = (px, py)
@@ -3282,6 +3633,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             self._controller.set_selected_clip(anchor_hit.clip_id)
             self._controller.set_selected_warp_anchor((anchor_hit.clip_id, anchor_hit.anchor_index))
             self._controller.begin_transaction(f"Move warp anchor ({anchor_hit.clip_id})")
+            self._drag_owns_transaction = True
             self._drag_warp_target = (anchor_hit.clip_id, anchor_hit.anchor_index)
             self._drag_origin_px = (px, py)
             self._active_drag_button = btn
@@ -3298,11 +3650,40 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
 
+        # 5b. Left-drag on a clip's left/right edge -> non-destructive clip trim
+        edge_hit = layout.hit_test_clip_edge(px, py, vp)
+        if edge_hit is not None:
+            edge_clip = edge_hit.clip
+            self._controller.set_selected_clip(edge_clip.clip_id)
+            self._controller.set_selected_warp_anchor(None)
+            action_lbl = (
+                f"Trim clip in ({edge_clip.clip_id})"
+                if edge_hit.edge == "in"
+                else f"Trim clip out ({edge_clip.clip_id})"
+            )
+            self._controller.begin_transaction(action_lbl)
+            self._drag_owns_transaction = True
+            self._drag_clip_id = edge_clip.clip_id
+            self._drag_trim_initial_clip = edge_clip
+            self._drag_origin_px = (px, py)
+            self._active_drag_button = btn
+            state.interaction_mode = (
+                TimelineInteractionMode.DRAGGING_CLIP_IN
+                if edge_hit.edge == "in"
+                else TimelineInteractionMode.DRAGGING_CLIP_OUT
+            )
+            self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
+            self.clip_selected.emit(edge_clip.clip_id)
+            self._schedule_draw()
+            event.accept()
+            return
+
         # 6. Left-drag on a clip -> phrase-snapped clip move (Alt bypasses for fine nudge)
         if hit_clip is not None:
             self._controller.set_selected_clip(hit_clip.clip_id)
             self._controller.set_selected_warp_anchor(None)
             self._controller.begin_transaction(f"Move clip ({hit_clip.clip_id})")
+            self._drag_owns_transaction = True
             self._drag_clip_id = hit_clip.clip_id
             self._drag_clip_initial_offset = hit_clip.timeline_offset_frames
             self._drag_origin_px = (px, py)
@@ -3324,9 +3705,40 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         if self._disposed:
             return
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            # Qt delivers mousePressEvent for click 2 immediately before mouseDoubleClickEvent;
+            # cancel any drag/scrub transaction started by click 2 so it never leaks (H3).
+            if (
+                self._active_drag_button is not None
+                or self._controller.state.interaction_mode is not TimelineInteractionMode.IDLE
+                or self._drag_owns_transaction
+            ):
+                self._reset_active_drag(commit=False, emit_finished=False)
             px, py = self._event_pos(event)
             state = self._controller.state
             layout = state.compute_layout()
+            # Double-clicking a phrase block loops that exact phrase & jumps playhead to its start
+            ref_track = state.reference_track()
+            ref_shift = 0
+            if ref_track is not None:
+                ref_shift = state.reference_clip_offset_frames(ref_track.track_id) + (
+                    ref_track.beat_grid.slip_offset_frames if ref_track.beat_grid is not None else 0
+                )
+            phrase_hit = layout.hit_test_phrase_block(
+                px, py, state.viewport, ref_track, ref_shift_frames=ref_shift
+            )
+            if phrase_hit is not None:
+                self.set_loop_region(
+                    phrase_hit.timeline_start_frame,
+                    phrase_hit.timeline_end_frame,
+                    enabled=True,
+                )
+                self._controller.set_playhead_frame(phrase_hit.timeline_start_frame)
+                self.playhead_scrubbed.emit(phrase_hit.timeline_start_frame)
+                self.phrase_loop_requested.emit(
+                    phrase_hit.timeline_start_frame, phrase_hit.timeline_end_frame
+                )
+                event.accept()
+                return
             hit_clip = layout.hit_test_clip(px, py, state.viewport)
             if hit_clip is not None:
                 self._pin_anchor_at_x(hit_clip, px)
@@ -3377,14 +3789,62 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
 
+        if (
+            mode
+            in (
+                TimelineInteractionMode.DRAGGING_CLIP_IN,
+                TimelineInteractionMode.DRAGGING_CLIP_OUT,
+            )
+            and self._drag_clip_id is not None
+        ):
+            if state.clip_by_id(self._drag_clip_id) is None:
+                self._reset_active_drag(commit=False)
+                event.accept()
+                return
+            raw_frame = max(0, round(vp.x_to_frame(px)))
+            fine_nudge = bool(event.modifiers() & QtCore.Qt.KeyboardModifier.AltModifier)
+            prev_manifest = self._controller.manifest
+            prev_guide: ActiveSnapGuide | None = state.active_snap_guide
+            if mode is TimelineInteractionMode.DRAGGING_CLIP_IN:
+                _updated, guide = self._controller.trim_clip_in(
+                    self._drag_clip_id,
+                    raw_frame,
+                    fine_nudge=fine_nudge,
+                    record_undo=False,
+                    base_clip=self._drag_trim_initial_clip,
+                )
+            else:
+                _updated, guide = self._controller.trim_clip_out(
+                    self._drag_clip_id,
+                    raw_frame,
+                    fine_nudge=fine_nudge,
+                    record_undo=False,
+                    base_clip=self._drag_trim_initial_clip,
+                )
+            changed = False
+            if guide != prev_guide:
+                self.snap_guide_changed.emit(guide)
+                changed = True
+            if self._controller.manifest != prev_manifest:
+                self.manifest_changed.emit(self._controller.manifest)
+                changed = True
+            if changed:
+                self._schedule_draw()
+            event.accept()
+            return
+
         if mode is TimelineInteractionMode.DRAGGING_CLIP and self._drag_clip_id is not None:
+            prev_clip = state.clip_by_id(self._drag_clip_id)
+            if prev_clip is None:
+                self._reset_active_drag(commit=False)
+                event.accept()
+                return
             dx_px = px - self._drag_origin_px[0]
             raw_offset = max(0, round(self._drag_clip_initial_offset + dx_px * vp.frames_per_pixel))
             fine_nudge = bool(event.modifiers() & QtCore.Qt.KeyboardModifier.AltModifier)
-            prev_clip = state.clip_by_id(self._drag_clip_id)
-            prev_offset = prev_clip.timeline_offset_frames if prev_clip is not None else -1
+            prev_offset = prev_clip.timeline_offset_frames
             prev_manifest = self._controller.manifest
-            prev_guide: ActiveSnapGuide | None = state.active_snap_guide
+            prev_guide = state.active_snap_guide
             updated, guide = self._controller.move_clip(
                 self._drag_clip_id,
                 raw_offset,
@@ -3410,14 +3870,14 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             mode is TimelineInteractionMode.SLIPPING_BEATGRID
             and self._drag_slip_track_id is not None
         ):
+            prev_track = state.track_by_id(self._drag_slip_track_id)
+            if prev_track is None or prev_track.beat_grid is None:
+                self._reset_active_drag(commit=False)
+                event.accept()
+                return
             dx_px = px - self._drag_origin_px[0]
             new_slip = round(self._drag_slip_initial_offset + dx_px * vp.frames_per_pixel)
-            prev_track = state.track_by_id(self._drag_slip_track_id)
-            prev_slip = (
-                prev_track.beat_grid.slip_offset_frames
-                if prev_track is not None and prev_track.beat_grid is not None
-                else None
-            )
+            prev_slip = prev_track.beat_grid.slip_offset_frames
             prev_manifest = self._controller.manifest
             grid = self._controller.set_beatgrid_slip(
                 self._drag_slip_track_id,
@@ -3438,36 +3898,100 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         ):
             clip_id, anchor_idx = self._drag_warp_target
             clip = state.clip_by_id(clip_id)
-            if clip is not None:
-                prev_time_map = clip.time_map
-                prev_manifest = self._controller.manifest
-                tl_frame = vp.x_to_frame(px)
-                new_target = round(tl_frame - float(clip.timeline_offset_frames))
-                updated = self._controller.move_warp_anchor(
-                    clip_id,
-                    anchor_idx,
-                    new_target,
-                    clamp_to_neighbors=True,
-                    record_undo=False,
-                )
-                if updated.time_map != prev_time_map:
-                    self.warp_anchors_changed.emit(updated.clip_id, updated.time_map)
-                if self._controller.manifest != prev_manifest:
-                    self.manifest_changed.emit(self._controller.manifest)
-                    self._schedule_draw()
+            if clip is None or not (0 <= anchor_idx < len(clip.time_map)):
+                self._reset_active_drag(commit=False)
+                event.accept()
+                return
+            prev_time_map = clip.time_map
+            prev_manifest = self._controller.manifest
+            tl_frame = vp.x_to_frame(px)
+            new_target = round(tl_frame - float(clip.timeline_offset_frames))
+            updated = self._controller.move_warp_anchor(
+                clip_id,
+                anchor_idx,
+                new_target,
+                clamp_to_neighbors=True,
+                record_undo=False,
+            )
+            if updated.time_map != prev_time_map:
+                self.warp_anchors_changed.emit(updated.clip_id, updated.time_map)
+            if self._controller.manifest != prev_manifest:
+                self.manifest_changed.emit(self._controller.manifest)
+                self._schedule_draw()
             event.accept()
             return
 
-        # Idle hover feedback on WarpAnchor pins
+        # Idle hover feedback on WarpAnchor pins, clip trim edges, clips, & phrase ruler blocks
         layout = state.compute_layout()
         anchor_hit = layout.hit_test_warp_anchor(px, py, vp)
-        new_hover = (
+        new_hover_anchor = (
             (anchor_hit.clip_id, anchor_hit.anchor_index) if anchor_hit is not None else None
         )
-        if new_hover != state.hovered_warp_anchor:
-            self._controller.set_hovered_warp_anchor(new_hover)
+        edge_hit = None if anchor_hit is not None else layout.hit_test_clip_edge(px, py, vp)
+        new_hover_edge = (edge_hit.clip.clip_id, edge_hit.edge) if edge_hit is not None else None
+        hit_clip = (
+            edge_hit.clip
+            if edge_hit is not None
+            else (None if anchor_hit is not None else layout.hit_test_clip(px, py, vp))
+        )
+        new_hover_clip = hit_clip.clip_id if hit_clip is not None else None
+
+        ref_track = state.reference_track()
+        ref_shift = 0
+        if ref_track is not None:
+            ref_shift = state.reference_clip_offset_frames(ref_track.track_id) + (
+                ref_track.beat_grid.slip_offset_frames if ref_track.beat_grid is not None else 0
+            )
+        phrase_hit = layout.hit_test_phrase_block(px, py, vp, ref_track, ref_shift_frames=ref_shift)
+        new_hover_phrase = phrase_hit.phrase_index if phrase_hit is not None else None
+
+        dirty = False
+        if new_hover_anchor != state.hovered_warp_anchor:
+            self._controller.set_hovered_warp_anchor(new_hover_anchor)
+            dirty = True
+        if new_hover_edge != state.hovered_clip_edge:
+            self._controller.set_hovered_clip_edge(new_hover_edge)
+            dirty = True
+        if new_hover_clip != state.hovered_clip_id:
+            self._controller.set_hovered_clip(new_hover_clip)
+            dirty = True
+        if new_hover_phrase != state.hovered_phrase_index:
+            self._controller.set_hovered_phrase_index(new_hover_phrase)
+            dirty = True
+
+        # Contextual studio pointer cursor
+        if self._space_held:
+            self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        elif anchor_hit is not None or edge_hit is not None:
+            self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
+        elif phrase_hit is not None or layout.hit_test_collapse_toggle(px, py) is not None:
+            self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        elif hit_clip is not None:
+            self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+
+        if dirty:
             self._schedule_draw()
         event.accept()
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        if not self._disposed:
+            state = self._controller.state
+            dirty = (
+                state.hovered_warp_anchor is not None
+                or state.hovered_clip_edge is not None
+                or state.hovered_clip_id is not None
+                or state.hovered_phrase_index is not None
+            )
+            if dirty:
+                self._controller.set_hovered_warp_anchor(None)
+                self._controller.set_hovered_clip_edge(None)
+                self._controller.set_hovered_clip(None)
+                self._controller.set_hovered_phrase_index(None)
+                self._schedule_draw()
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
         if self._disposed:
@@ -3475,27 +3999,7 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         if self._active_drag_button is None or event.button() != self._active_drag_button:
             super().mouseReleaseEvent(event)
             return
-
-        state = self._controller.state
-        mode = state.interaction_mode
-
-        if mode in (
-            TimelineInteractionMode.DRAGGING_CLIP,
-            TimelineInteractionMode.SLIPPING_BEATGRID,
-            TimelineInteractionMode.DRAGGING_WARP_ANCHOR,
-        ):
-            if self._controller.commit_transaction():
-                self._emit_undo_state()
-            if state.active_snap_guide is not None:
-                self._controller.set_active_snap_guide(None)
-                self.snap_guide_changed.emit(None)
-            self._schedule_draw()
-
-        state.interaction_mode = TimelineInteractionMode.IDLE
-        self._active_drag_button = None
-        self._drag_clip_id = None
-        self._drag_slip_track_id = None
-        self._drag_warp_target = None
+        self._reset_active_drag(commit=True, emit_finished=True)
         event.accept()
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
@@ -3509,31 +4013,42 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
 
-        if key == QtCore.Qt.Key.Key_Escape and self._controller.undo_stack.in_transaction:
-            self.cancel_edit_transaction()
-            self._controller.state.interaction_mode = TimelineInteractionMode.IDLE
-            self._active_drag_button = None
-            self._drag_clip_id = None
-            self._drag_slip_track_id = None
-            self._drag_warp_target = None
-            self.snap_guide_changed.emit(None)
+        drag_active = (
+            self._active_drag_button is not None
+            or self._controller.state.interaction_mode is not TimelineInteractionMode.IDLE
+        )
+
+        if key == QtCore.Qt.Key.Key_Escape and (
+            self._controller.undo_stack.in_transaction or drag_active
+        ):
+            if drag_active:
+                self._reset_active_drag(commit=False)
+            else:
+                self.cancel_edit_transaction()
             event.accept()
             return
 
         if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
             if key == QtCore.Qt.Key.Key_Z:
                 if mods & QtCore.Qt.KeyboardModifier.ShiftModifier:
-                    self.redo()
+                    if not drag_active:
+                        self.redo()
+                elif drag_active:
+                    self._reset_active_drag(commit=False)
                 else:
                     self.undo()
                 event.accept()
                 return
             if key == QtCore.Qt.Key.Key_Y:
-                self.redo()
+                if not drag_active:
+                    self.redo()
                 event.accept()
                 return
 
         if key in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace):
+            if drag_active:
+                event.accept()
+                return
             sel_anchor = self._controller.state.selected_warp_anchor
             if sel_anchor is not None:
                 clip_id, idx = sel_anchor
@@ -3572,6 +4087,11 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
 
     def focusOutEvent(self, event: QtGui.QFocusEvent) -> None:
         self._space_held = False
+        if not self._disposed and (
+            self._active_drag_button is not None
+            or self._controller.state.interaction_mode is not TimelineInteractionMode.IDLE
+        ):
+            self._reset_active_drag(commit=True)
         super().focusOutEvent(event)
 
 

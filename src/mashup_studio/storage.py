@@ -418,7 +418,7 @@ class TrackAnalysisStore:
         try:
             self._configure_pragmas(conn, busy_timeout_ms=busy_timeout_ms)
             self._initialize_schema()
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -442,7 +442,10 @@ class TrackAnalysisStore:
         row = conn.execute("SELECT MAX(version) FROM schema_migrations;").fetchone()
         if row is None or row[0] is None:
             return 0
-        return int(row[0])
+        try:
+            return int(row[0])
+        except (TypeError, ValueError) as err:
+            raise CacheIntegrityError(f"Corrupted schema_migrations.version: {row[0]!r}") from err
 
     def _require_connection(self) -> sqlite3.Connection:
         if self._closed or self._conn is None:
@@ -451,10 +454,10 @@ class TrackAnalysisStore:
 
     @staticmethod
     def _configure_pragmas(conn: sqlite3.Connection, *, busy_timeout_ms: int = 5_000) -> None:
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms};")
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms};")
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection]:
@@ -502,7 +505,15 @@ class TrackAnalysisStore:
                 """
             )
             row = conn.execute("SELECT MAX(version) FROM schema_migrations;").fetchone()
-            current_version = int(row[0]) if row is not None and row[0] is not None else 0
+            if row is None or row[0] is None:
+                current_version = 0
+            else:
+                try:
+                    current_version = int(row[0])
+                except (TypeError, ValueError) as err:
+                    raise CacheIntegrityError(
+                        f"Corrupted schema_migrations.version value: {row[0]!r}"
+                    ) from err
 
             if current_version > STORAGE_SCHEMA_VERSION:
                 raise CacheIntegrityError(
@@ -703,6 +714,40 @@ class TrackAnalysisStore:
         source_path: str | _UnsetType | None = _UNSET,
     ) -> TrackAnalysisRecord | None:
         """Atomically update MIR fields on an existing stored track, returning None if absent."""
+        if (
+            not isinstance(beat_grid, _UnsetType)
+            and beat_grid is not None
+            and not isinstance(beat_grid, BeatGrid)
+        ):
+            raise ContractValidationError(
+                f"beat_grid must be a BeatGrid or None, got {type(beat_grid).__name__}."
+            )
+        if not isinstance(phrases, _UnsetType):
+            raw_phrases: object = phrases
+            if isinstance(raw_phrases, (str, bytes)) or not isinstance(raw_phrases, Sequence):
+                raise ContractValidationError(
+                    f"phrases must be a sequence of PhraseSegment, got {type(phrases).__name__}."
+                )
+            for idx, phrase in enumerate(phrases):
+                if not isinstance(phrase, PhraseSegment):
+                    raise ContractValidationError(
+                        f"phrases[{idx}] must be a PhraseSegment, got {type(phrase).__name__}."
+                    )
+        if (
+            not isinstance(key_analysis, _UnsetType)
+            and key_analysis is not None
+            and not isinstance(key_analysis, KeyAnalysis)
+        ):
+            raise ContractValidationError(
+                f"key_analysis must be a KeyAnalysis or None, got {type(key_analysis).__name__}."
+            )
+        if (
+            not isinstance(source_path, _UnsetType)
+            and source_path is not None
+            and (not isinstance(source_path, str) or not source_path.strip())
+        ):
+            raise ContractValidationError("source_path must be a non-empty string or None.")
+
         digest = validate_sha256(audio_sha256, field_name="audio_sha256")
         with self.transaction() as conn:
             row = conn.execute(

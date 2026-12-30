@@ -22,6 +22,7 @@ GPL dependencies:
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import shutil
 import struct
@@ -31,7 +32,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, BinaryIO, Final
 
 import numpy as np
 import soundfile
@@ -90,6 +91,8 @@ _FLAC_MAX_BLOCK_LEN: Final[int] = 0xFFFFFF
 _VORBIS_VENDOR: Final[str] = "Mashup Studio Track-B"
 
 _MAX_REKORDBOX_HOT_CUES: Final[int] = 8
+_STREAM_COPY_CHUNK_BYTES: Final[int] = 1_048_576
+_FFMPEG_MP3_TIMEOUT_SECONDS: Final[float] = 600.0
 
 _PHRASE_DISPLAY_DEFAULTS: Final[dict[PhraseLabel, tuple[str, str]]] = {
     PhraseLabel.INTRO: ("Intro", "#22C55E"),
@@ -205,11 +208,44 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp_path.write_bytes(payload)
+        with tmp_path.open("wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, path)
     except OSError as err:
         tmp_path.unlink(missing_ok=True)
         raise AudioProcessingError(f"Failed to write {path}: {err}") from err
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _stream_copy_range(
+    src_fh: BinaryIO,
+    dst_fh: BinaryIO,
+    start: int,
+    length: int,
+) -> None:
+    if length <= 0:
+        return
+    src_fh.seek(start)
+    remaining = length
+    while remaining > 0:
+        block = src_fh.read(min(_STREAM_COPY_CHUNK_BYTES, remaining))
+        if not block:
+            raise AudioProcessingError("Unexpected EOF while streaming audio file data.")
+        dst_fh.write(block)
+        remaining -= len(block)
+
+
+def _stream_copy_to_eof(src_fh: BinaryIO, dst_fh: BinaryIO, start: int) -> None:
+    src_fh.seek(start)
+    while True:
+        block = src_fh.read(_STREAM_COPY_CHUNK_BYTES)
+        if not block:
+            break
+        dst_fh.write(block)
 
 
 def _resolve_ffmpeg_binary(ffmpeg_bin: str | None = None) -> str:
@@ -430,6 +466,33 @@ def strip_id3v2_tag(data: bytes) -> bytes:
     return data[offset:]
 
 
+def _remove_id3_unsync(data: bytes) -> bytes:
+    """Reverse ID3v2 unsynchronisation scheme (``0xFF 0x00`` -> ``0xFF``)."""
+    return data.replace(b"\xff\x00", b"\xff")
+
+
+def _leading_id3v2_end_offset(fh: BinaryIO, file_size: int) -> int:
+    """Compute byte offset immediately past any leading ID3v2 header(s) without loading audio."""
+    offset = 0
+    while offset + _ID3_HEADER_SIZE <= file_size:
+        fh.seek(offset)
+        hdr = fh.read(_ID3_HEADER_SIZE)
+        if len(hdr) < _ID3_HEADER_SIZE or hdr[:3] != _ID3_MAGIC:
+            break
+        major = hdr[3]
+        flags = hdr[5]
+        size_bytes = hdr[6:10]
+        if major not in (2, 3, 4) or any(b & 0x80 for b in size_bytes):
+            break
+        tag_size = _decode_synchsafe(size_bytes)
+        footer_size = 10 if (major == 4 and (flags & 0x10)) else 0
+        next_offset = offset + _ID3_HEADER_SIZE + tag_size + footer_size
+        if next_offset > file_size:
+            break
+        offset = next_offset
+    return offset
+
+
 def _decode_utf16_with_bom(raw: bytes) -> str:
     # Strip aligned UTF-16 null terminators
     end = len(raw)
@@ -438,11 +501,14 @@ def _decode_utf16_with_bom(raw: bytes) -> str:
     trimmed = raw[:end]
     if not trimmed:
         return ""
-    if trimmed.startswith(b"\xff\xfe"):
-        return trimmed[2:].decode("utf-16-le")
-    if trimmed.startswith(b"\xfe\xff"):
-        return trimmed[2:].decode("utf-16-be")
-    return trimmed.decode("utf-16-le")
+    try:
+        if trimmed.startswith(b"\xff\xfe"):
+            return trimmed[2:].decode("utf-16-le")
+        if trimmed.startswith(b"\xfe\xff"):
+            return trimmed[2:].decode("utf-16-be")
+        return trimmed.decode("utf-16-le")
+    except UnicodeDecodeError as err:
+        raise AudioProcessingError(f"Malformed UTF-16 bytes in ID3v2 text frame: {err}") from err
 
 
 def _split_utf16_null(raw: bytes) -> tuple[bytes, bytes]:
@@ -453,17 +519,22 @@ def _split_utf16_null(raw: bytes) -> tuple[bytes, bytes]:
 
 
 def _decode_encoded_text(encoding: int, raw: bytes) -> str:
-    if encoding == _ID3_ENC_LATIN1:
-        return raw.rstrip(b"\x00").decode("latin-1")
-    if encoding == _ID3_ENC_UTF16_BOM:
-        return _decode_utf16_with_bom(raw)
-    if encoding == _ID3_ENC_UTF16_BE:
-        end = len(raw)
-        while end >= 2 and raw[end - 2 : end] == b"\x00\x00":
-            end -= 2
-        return raw[:end].decode("utf-16-be")
-    if encoding == _ID3_ENC_UTF8:
-        return raw.rstrip(b"\x00").decode("utf-8")
+    try:
+        if encoding == _ID3_ENC_LATIN1:
+            return raw.rstrip(b"\x00").decode("latin-1")
+        if encoding == _ID3_ENC_UTF16_BOM:
+            return _decode_utf16_with_bom(raw)
+        if encoding == _ID3_ENC_UTF16_BE:
+            end = len(raw)
+            while end >= 2 and raw[end - 2 : end] == b"\x00\x00":
+                end -= 2
+            return raw[:end].decode("utf-16-be")
+        if encoding == _ID3_ENC_UTF8:
+            return raw.rstrip(b"\x00").decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise AudioProcessingError(
+            f"Malformed text bytes in ID3v2 frame (encoding 0x{encoding:02x}): {err}"
+        ) from err
     raise AudioProcessingError(f"Unsupported ID3v2 text encoding byte: 0x{encoding:02x}.")
 
 
@@ -481,61 +552,141 @@ def _decode_encoded_pair(encoding: int, raw: bytes) -> tuple[str, str]:
 
 
 def parse_id3v2_tag(source: Path | bytes) -> ParsedId3v2Tag:
-    """Parse an ID3v2.3 or ID3v2.4 binary tag from raw bytes or a file path."""
-    raw = source.read_bytes() if isinstance(source, Path) else bytes(source)
-    if len(raw) < _ID3_HEADER_SIZE or raw[:3] != _ID3_MAGIC:
-        raise AudioProcessingError("No valid ID3v2 header found.")
+    """Parse an ID3v2.3 or ID3v2.4 binary tag from raw bytes or a file path.
 
-    major = raw[3]
-    revision = raw[4]
-    flags = raw[5]
+    Handles tag-level and ID3v2.4 frame-level unsynchronisation, ID3v2.4 Data Length
+    Indicators and grouping identity flags, validates extended header bounds and
+    truncated frames, preserves described ``COMM:<desc>`` frames separately from empty-
+    description ``COMM``, and reads only the header+tag bytes when given a ``Path``.
+    """
+    if isinstance(source, Path):
+        if not source.is_file():
+            raise AudioProcessingError(f"ID3v2 source file not found: {source}")
+        with source.open("rb") as fh:
+            header = fh.read(_ID3_HEADER_SIZE)
+            if len(header) < _ID3_HEADER_SIZE or header[:3] != _ID3_MAGIC:
+                raise AudioProcessingError("No valid ID3v2 header found.")
+            tag_size = _decode_synchsafe(header[6:10])
+            tag_body = fh.read(tag_size)
+            if len(tag_body) < tag_size:
+                raise AudioProcessingError(
+                    f"Truncated ID3v2 tag: header declares {tag_size} bytes, "
+                    f"only {len(tag_body)} present."
+                )
+    else:
+        raw = bytes(source)
+        if len(raw) < _ID3_HEADER_SIZE or raw[:3] != _ID3_MAGIC:
+            raise AudioProcessingError("No valid ID3v2 header found.")
+        header = raw[:_ID3_HEADER_SIZE]
+        tag_size = _decode_synchsafe(header[6:10])
+        body_end = _ID3_HEADER_SIZE + tag_size
+        if body_end > len(raw):
+            raise AudioProcessingError(
+                f"Truncated ID3v2 tag: header declares {tag_size} bytes, "
+                f"only {len(raw) - _ID3_HEADER_SIZE} present."
+            )
+        tag_body = raw[_ID3_HEADER_SIZE:body_end]
+
+    major = header[3]
+    revision = header[4]
+    flags = header[5]
     if major not in (3, 4):
         raise AudioProcessingError(f"Unsupported ID3v2 major version: 2.{major}.")
 
-    tag_size = _decode_synchsafe(raw[6:10])
-    body_end = _ID3_HEADER_SIZE + tag_size
-    if body_end > len(raw):
-        raise AudioProcessingError(
-            f"Truncated ID3v2 tag: header declares {tag_size} bytes, only {len(raw) - 10} present."
-        )
+    tag_unsync = bool(flags & 0x80)
+    # ID3v2.3 unsynchronisation applies to the entire tag body prior to frame parsing.
+    body = _remove_id3_unsync(tag_body) if (major == 3 and tag_unsync) else tag_body
+    body_len = len(body)
 
-    pos = _ID3_HEADER_SIZE
+    pos = 0
     # Skip optional extended header if flag bit 6 (0x40) is set
     if flags & 0x40:
-        if pos + 4 > body_end:
+        if pos + 4 > body_len:
             raise AudioProcessingError("Truncated ID3v2 extended header.")
         if major == 3:
-            ext_size = struct.unpack(">I", raw[pos : pos + 4])[0]
+            ext_size = struct.unpack(">I", body[pos : pos + 4])[0]
+            if pos + 4 + ext_size > body_len:
+                raise AudioProcessingError(
+                    f"Corrupt ID3v2.3 extended header size {ext_size} exceeds tag bounds."
+                )
             pos += 4 + ext_size
         else:
-            ext_size = _decode_synchsafe(raw[pos : pos + 4])
+            ext_size = _decode_synchsafe(body[pos : pos + 4])
+            if ext_size < 6 or pos + ext_size > body_len:
+                raise AudioProcessingError(
+                    f"Corrupt ID3v2.4 extended header size: {ext_size} "
+                    "(must be >= 6 and in bounds)."
+                )
             pos += ext_size
 
     frames: dict[str, str] = {}
     frame_encodings: dict[str, int] = {}
     frame_payload_sizes: dict[str, int] = {}
 
-    while pos + _ID3_FRAME_HEADER_SIZE <= body_end:
-        fid_raw = raw[pos : pos + 4]
-        if fid_raw == b"\x00\x00\x00\x00":
+    while pos < body_len:
+        if body[pos] == 0:
+            # Zero-byte padding region
             break
+        if pos + _ID3_FRAME_HEADER_SIZE > body_len:
+            raise AudioProcessingError(
+                f"Truncated ID3v2 frame header at offset {pos} ({body_len - pos} bytes remaining)."
+            )
+        fid_raw = body[pos : pos + 4]
         try:
             frame_id = fid_raw.decode("ascii")
         except UnicodeDecodeError as err:
             raise AudioProcessingError(f"Invalid non-ASCII ID3v2 frame ID: {fid_raw!r}.") from err
 
-        size_slice = raw[pos + 4 : pos + 8]
+        size_slice = body[pos + 4 : pos + 8]
         frame_size = (
             struct.unpack(">I", size_slice)[0] if major == 3 else _decode_synchsafe(size_slice)
         )
+        frame_flag_1 = body[pos + 9]
         pos += _ID3_FRAME_HEADER_SIZE
-        if frame_size == 0 or pos + frame_size > body_end:
-            break
 
-        payload = raw[pos : pos + frame_size]
+        if frame_size == 0:
+            raise AudioProcessingError(f"Invalid zero-length ID3v2 frame {frame_id!r}.")
+        if pos + frame_size > body_len:
+            raise AudioProcessingError(
+                f"Truncated ID3v2 frame {frame_id!r}: declares {frame_size} bytes, "
+                f"only {body_len - pos} remaining."
+            )
+
+        payload = body[pos : pos + frame_size]
         pos += frame_size
 
+        # Apply per-frame format flags cleanly
+        if major == 4:
+            if tag_unsync or (frame_flag_1 & 0x02):
+                payload = _remove_id3_unsync(payload)
+            if frame_flag_1 & 0x40:  # Grouping identity (1 byte)
+                if len(payload) < 1:
+                    raise AudioProcessingError(f"Truncated grouping flag in frame {frame_id!r}.")
+                payload = payload[1:]
+            if frame_flag_1 & 0x0C:  # Compression (0x08) or Encryption (0x04)
+                raise AudioProcessingError(
+                    f"Compressed or encrypted ID3v2.4 frame {frame_id!r} is not supported."
+                )
+            if frame_flag_1 & 0x01:  # Data Length Indicator (4-byte synchsafe)
+                if len(payload) < 4:
+                    raise AudioProcessingError(
+                        f"Truncated Data Length Indicator in ID3v2.4 frame {frame_id!r}."
+                    )
+                _decode_synchsafe(payload[:4])
+                payload = payload[4:]
+        else:
+            if frame_flag_1 & 0xC0:  # Compression (0x80) or Encryption (0x40)
+                raise AudioProcessingError(
+                    f"Compressed or encrypted ID3v2.3 frame {frame_id!r} is not supported."
+                )
+            if frame_flag_1 & 0x20:  # Grouping identity (1 byte)
+                if len(payload) < 1:
+                    raise AudioProcessingError(f"Truncated grouping flag in frame {frame_id!r}.")
+                payload = payload[1:]
+
         if frame_id == "TXXX":
+            if len(payload) < 1:
+                raise AudioProcessingError("Truncated ID3v2 TXXX frame payload.")
             enc = payload[0]
             desc, val = _decode_encoded_pair(enc, payload[1:])
             key = f"TXXX:{desc}" if desc else "TXXX"
@@ -544,14 +695,17 @@ def parse_id3v2_tag(source: Path | bytes) -> ParsedId3v2Tag:
             frame_payload_sizes[key] = frame_size
         elif frame_id == "COMM":
             if len(payload) < 4:
-                continue
+                raise AudioProcessingError("Truncated ID3v2 COMM frame payload.")
             enc = payload[0]
             # payload[1:4] is 3-byte ISO-639-2 language code
-            _short_desc, text = _decode_encoded_pair(enc, payload[4:])
-            frames["COMM"] = text
-            frame_encodings["COMM"] = enc
-            frame_payload_sizes["COMM"] = frame_size
+            short_desc, text = _decode_encoded_pair(enc, payload[4:])
+            key = f"COMM:{short_desc}" if short_desc else "COMM"
+            frames[key] = text
+            frame_encodings[key] = enc
+            frame_payload_sizes[key] = frame_size
         elif frame_id.startswith("T"):
+            if len(payload) < 1:
+                raise AudioProcessingError(f"Truncated ID3v2 text frame {frame_id!r}.")
             enc = payload[0]
             frames[frame_id] = _decode_encoded_text(enc, payload[1:])
             frame_encodings[frame_id] = enc
@@ -575,13 +729,27 @@ def read_id3v2_tags(source: Path | bytes) -> dict[str, str]:
 
 
 def write_mp3_id3v2_tags(mp3_path: Path, metadata: ExportMetadata) -> dict[str, str]:
-    """Strip any existing ID3v2 header, prepend a fresh ID3v2.3/v2.4 tag atomically."""
+    """Strip any existing ID3v2 header and prepend a fresh ID3v2.3/v2.4 tag via streaming I/O."""
     if not mp3_path.is_file():
         raise AudioProcessingError(f"MP3 file not found: {mp3_path}")
-    raw_mp3 = mp3_path.read_bytes()
-    audio_frames = strip_id3v2_tag(raw_mp3)
     tag_bytes = build_id3v2_tag(metadata)
-    _atomic_write_bytes(mp3_path, tag_bytes + audio_frames)
+    file_size = mp3_path.stat().st_size
+    tmp_path = mp3_path.with_name(f".{mp3_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with mp3_path.open("rb") as src_fh:
+            audio_offset = _leading_id3v2_end_offset(src_fh, file_size)
+            with tmp_path.open("wb") as dst_fh:
+                dst_fh.write(tag_bytes)
+                _stream_copy_to_eof(src_fh, dst_fh, audio_offset)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+        os.replace(tmp_path, mp3_path)
+    except OSError as err:
+        tmp_path.unlink(missing_ok=True)
+        raise AudioProcessingError(f"Failed to write ID3v2 tags to {mp3_path}: {err}") from err
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return read_id3v2_tags(tag_bytes)
 
 
@@ -623,42 +791,97 @@ def _iter_riff_wave_chunks(raw: bytes) -> list[tuple[bytes, bytes]]:
         chunk_size = struct.unpack("<I", raw[pos + 4 : pos + 8])[0]
         data_start = pos + 8
         data_end = data_start + chunk_size
-        if data_end > len(raw):
+        if data_end > declared_end:
             raise AudioProcessingError(
-                f"Truncated RIFF chunk {chunk_id!r}: declared {chunk_size} bytes."
+                f"Truncated RIFF chunk {chunk_id!r}: declared {chunk_size} bytes "
+                f"(exceeds RIFF boundary {declared_end})."
             )
         chunks.append((chunk_id, raw[data_start:data_end]))
         pos = data_end + (chunk_size % 2)
     return chunks
 
 
+def _scan_riff_wave_chunks_file(
+    fh: BinaryIO, file_size: int
+) -> list[tuple[bytes, int, int, bytes]]:
+    """Stream-scan RIFF/WAVE chunks as ``(chunk_id, data_start, chunk_size, list_tag)``."""
+    fh.seek(0)
+    hdr12 = fh.read(12)
+    if len(hdr12) < 12 or hdr12[:4] != _RIFF_MAGIC or hdr12[8:12] != _WAVE_MAGIC:
+        raise AudioProcessingError("Invalid RIFF/WAVE file header.")
+    declared_end = min(file_size, 8 + struct.unpack("<I", hdr12[4:8])[0])
+    chunks: list[tuple[bytes, int, int, bytes]] = []
+    pos = 12
+    while pos + 8 <= declared_end:
+        fh.seek(pos)
+        ch_hdr = fh.read(8)
+        if len(ch_hdr) < 8:
+            break
+        chunk_id = ch_hdr[:4]
+        chunk_size = struct.unpack("<I", ch_hdr[4:8])[0]
+        data_start = pos + 8
+        data_end = data_start + chunk_size
+        if data_end > declared_end:
+            raise AudioProcessingError(
+                f"Truncated RIFF chunk {chunk_id!r}: declared {chunk_size} bytes "
+                f"(exceeds RIFF boundary {declared_end})."
+            )
+        list_tag = b""
+        if chunk_id == b"LIST" and chunk_size >= 4:
+            list_tag = fh.read(4)
+        chunks.append((chunk_id, data_start, chunk_size, list_tag))
+        pos = data_end + (chunk_size % 2)
+    return chunks
+
+
 def write_wav_metadata(wav_path: Path, metadata: ExportMetadata) -> dict[str, str]:
-    """Append/replace word-aligned RIFF ``LIST/INFO`` and ``id3 `` chunks in a WAV file."""
+    """Append/replace word-aligned RIFF ``LIST/INFO`` and ``id3 `` chunks via streaming I/O."""
     if not wav_path.is_file():
         raise AudioProcessingError(f"WAV file not found: {wav_path}")
-
-    raw = wav_path.read_bytes()
-    existing_chunks = _iter_riff_wave_chunks(raw)
-
-    preserved: list[bytes] = []
-    for chunk_id, payload in existing_chunks:
-        # Strip prior LIST/INFO and id3 chunks for idempotent re-tagging
-        if chunk_id == b"LIST" and payload[:4] == b"INFO":
-            continue
-        if chunk_id.lower() == b"id3 ":
-            continue
-        preserved.append(_pack_riff_chunk(chunk_id, payload))
 
     list_info_chunk = _build_wav_list_info_chunk(metadata)
     id3_bytes = build_id3v2_tag(metadata)
     id3_chunk = _pack_riff_chunk(b"id3 ", id3_bytes)
 
-    wave_body = _WAVE_MAGIC + b"".join(preserved) + list_info_chunk + id3_chunk
-    if len(wave_body) > _MAX_RIFF_UINT32:
-        raise AudioProcessingError("WAV file exceeds 4 GiB RIFF size limit.")
+    file_size = wav_path.stat().st_size
+    tmp_path = wav_path.with_name(f".{wav_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with wav_path.open("rb") as src_fh:
+            scanned = _scan_riff_wave_chunks_file(src_fh, file_size)
+            preserved: list[tuple[bytes, int, int]] = []
+            preserved_bytes_total = 0
+            for chunk_id, data_start, chunk_size, list_tag in scanned:
+                if chunk_id == b"LIST" and list_tag == b"INFO":
+                    continue
+                if chunk_id.lower() == b"id3 ":
+                    continue
+                preserved.append((chunk_id, data_start, chunk_size))
+                preserved_bytes_total += 8 + chunk_size + (chunk_size % 2)
 
-    full_riff = _RIFF_MAGIC + struct.pack("<I", len(wave_body)) + wave_body
-    _atomic_write_bytes(wav_path, full_riff)
+            wave_body_size = (
+                len(_WAVE_MAGIC) + preserved_bytes_total + len(list_info_chunk) + len(id3_chunk)
+            )
+            if wave_body_size > _MAX_RIFF_UINT32:
+                raise AudioProcessingError("WAV file exceeds 4 GiB RIFF size limit.")
+
+            with tmp_path.open("wb") as dst_fh:
+                dst_fh.write(_RIFF_MAGIC + struct.pack("<I", wave_body_size) + _WAVE_MAGIC)
+                for chunk_id, data_start, chunk_size in preserved:
+                    dst_fh.write(chunk_id + struct.pack("<I", chunk_size))
+                    _stream_copy_range(src_fh, dst_fh, data_start, chunk_size)
+                    if chunk_size % 2 == 1:
+                        dst_fh.write(b"\x00")
+                dst_fh.write(list_info_chunk)
+                dst_fh.write(id3_chunk)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+        os.replace(tmp_path, wav_path)
+    except OSError as err:
+        tmp_path.unlink(missing_ok=True)
+        raise AudioProcessingError(f"Failed to write WAV metadata to {wav_path}: {err}") from err
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return read_wav_metadata(wav_path)
 
 
@@ -667,25 +890,32 @@ def read_wav_metadata(wav_path: Path) -> dict[str, str]:
     if not wav_path.is_file():
         raise AudioProcessingError(f"WAV file not found: {wav_path}")
 
-    raw = wav_path.read_bytes()
-    chunks = _iter_riff_wave_chunks(raw)
+    file_size = wav_path.stat().st_size
     result: dict[str, str] = {}
 
-    for chunk_id, payload in chunks:
-        if chunk_id == b"LIST" and len(payload) >= 4 and payload[:4] == b"INFO":
-            pos = 4
-            while pos + 8 <= len(payload):
-                sub_id = payload[pos : pos + 4].decode("ascii", errors="replace")
-                sub_size = struct.unpack("<I", payload[pos + 4 : pos + 8])[0]
-                sub_start = pos + 8
-                sub_end = sub_start + sub_size
-                if sub_end > len(payload):
-                    break
-                text = payload[sub_start:sub_end].rstrip(b"\x00").decode("utf-8", errors="replace")
-                result[sub_id] = text
-                pos = sub_end + (sub_size % 2)
-        elif chunk_id.lower() == b"id3 ":
-            result.update(read_id3v2_tags(payload))
+    with wav_path.open("rb") as fh:
+        scanned = _scan_riff_wave_chunks_file(fh, file_size)
+        for chunk_id, data_start, chunk_size, list_tag in scanned:
+            if chunk_id == b"LIST" and chunk_size >= 4 and list_tag == b"INFO":
+                fh.seek(data_start)
+                payload = fh.read(chunk_size)
+                pos = 4
+                while pos + 8 <= len(payload):
+                    sub_id = payload[pos : pos + 4].decode("ascii", errors="replace")
+                    sub_size = struct.unpack("<I", payload[pos + 4 : pos + 8])[0]
+                    sub_start = pos + 8
+                    sub_end = sub_start + sub_size
+                    if sub_end > len(payload):
+                        break
+                    text = (
+                        payload[sub_start:sub_end].rstrip(b"\x00").decode("utf-8", errors="replace")
+                    )
+                    result[sub_id] = text
+                    pos = sub_end + (sub_size % 2)
+            elif chunk_id.lower() == b"id3 ":
+                fh.seek(data_start)
+                payload = fh.read(chunk_size)
+                result.update(read_id3v2_tags(payload))
 
     return result
 
@@ -706,11 +936,15 @@ def export_wav_24(
         soundfile.write(tmp_wav, normalized, sample_rate_hz, format="WAV", subtype="PCM_24")
         write_wav_metadata(tmp_wav, metadata)
         os.replace(tmp_wav, output_path)
+    except (AudioProcessingError, ContractValidationError):
+        tmp_wav.unlink(missing_ok=True)
+        raise
     except Exception as err:
         tmp_wav.unlink(missing_ok=True)
-        if isinstance(err, (AudioProcessingError, ContractValidationError)):
-            raise
         raise AudioProcessingError(f"Failed to export 24-bit WAV to {output_path}: {err}") from err
+    except BaseException:
+        tmp_wav.unlink(missing_ok=True)
+        raise
     return output_path
 
 
@@ -780,40 +1014,79 @@ def _parse_flac_metadata_blocks(raw: bytes) -> tuple[list[tuple[int, bytes]], in
     return blocks, pos
 
 
+def _parse_flac_metadata_blocks_file(fh: BinaryIO) -> tuple[list[tuple[int, bytes]], int]:
+    """Read ONLY FLAC metadata blocks from ``fh`` without loading compressed audio frames."""
+    fh.seek(0)
+    magic = fh.read(4)
+    if len(magic) < 4 or magic != _FLAC_MAGIC:
+        raise AudioProcessingError("Invalid FLAC file: missing 'fLaC' magic header.")
+
+    blocks: list[tuple[int, bytes]] = []
+    seen_last = False
+    while True:
+        blk_hdr = fh.read(4)
+        if len(blk_hdr) < 4:
+            break
+        header_byte = blk_hdr[0]
+        is_last = bool(header_byte & 0x80)
+        block_type = header_byte & 0x7F
+        block_len = int.from_bytes(blk_hdr[1:4], "big")
+        payload = fh.read(block_len)
+        if len(payload) < block_len:
+            raise AudioProcessingError(
+                f"Truncated FLAC metadata block (type={block_type}, declared={block_len})."
+            )
+        blocks.append((block_type, payload))
+        if is_last:
+            seen_last = True
+            break
+
+    if not seen_last or not blocks or blocks[0][0] != _FLAC_BLOCK_STREAMINFO:
+        raise AudioProcessingError("Invalid FLAC header chain: missing STREAMINFO or last-block.")
+    return blocks, fh.tell()
+
+
 def write_flac_vorbis_comments(flac_path: Path, metadata: ExportMetadata) -> dict[str, str]:
-    """Insert or replace ``METADATA_BLOCK_VORBIS_COMMENT`` (type 4) in a FLAC file."""
+    """Insert or replace ``METADATA_BLOCK_VORBIS_COMMENT`` (type 4) via streaming I/O."""
     if not flac_path.is_file():
         raise AudioProcessingError(f"FLAC file not found: {flac_path}")
 
-    raw = flac_path.read_bytes()
-    blocks, audio_offset = _parse_flac_metadata_blocks(raw)
     new_vc_payload = _build_vorbis_comment_payload(metadata)
+    tmp_path = flac_path.with_name(f".{flac_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with flac_path.open("rb") as src_fh:
+            blocks, audio_offset = _parse_flac_metadata_blocks_file(src_fh)
+            updated_blocks: list[tuple[int, bytes]] = []
+            inserted = False
+            for block_type, payload in blocks:
+                if block_type == _FLAC_BLOCK_VORBIS_COMMENT:
+                    if not inserted:
+                        updated_blocks.append((_FLAC_BLOCK_VORBIS_COMMENT, new_vc_payload))
+                        inserted = True
+                    continue
+                updated_blocks.append((block_type, payload))
 
-    updated_blocks: list[tuple[int, bytes]] = []
-    inserted = False
-    for block_type, payload in blocks:
-        if block_type == _FLAC_BLOCK_VORBIS_COMMENT:
             if not inserted:
-                updated_blocks.append((_FLAC_BLOCK_VORBIS_COMMENT, new_vc_payload))
-                inserted = True
-            continue
-        updated_blocks.append((block_type, payload))
-        if block_type == _FLAC_BLOCK_STREAMINFO and not inserted:
-            # Delay insertion only if an existing VORBIS_COMMENT appears later
-            pass
+                updated_blocks.insert(1, (_FLAC_BLOCK_VORBIS_COMMENT, new_vc_payload))
 
-    if not inserted:
-        # Insert immediately after STREAMINFO (index 0)
-        updated_blocks.insert(1, (_FLAC_BLOCK_VORBIS_COMMENT, new_vc_payload))
-
-    out_parts: list[bytes] = [_FLAC_MAGIC]
-    last_idx = len(updated_blocks) - 1
-    for idx, (block_type, payload) in enumerate(updated_blocks):
-        header_byte = (block_type & 0x7F) | (0x80 if idx == last_idx else 0x00)
-        out_parts.append(bytes((header_byte,)) + len(payload).to_bytes(3, "big") + payload)
-
-    out_parts.append(raw[audio_offset:])
-    _atomic_write_bytes(flac_path, b"".join(out_parts))
+            with tmp_path.open("wb") as dst_fh:
+                dst_fh.write(_FLAC_MAGIC)
+                last_idx = len(updated_blocks) - 1
+                for idx, (block_type, payload) in enumerate(updated_blocks):
+                    header_byte = (block_type & 0x7F) | (0x80 if idx == last_idx else 0x00)
+                    dst_fh.write(bytes((header_byte,)) + len(payload).to_bytes(3, "big") + payload)
+                _stream_copy_to_eof(src_fh, dst_fh, audio_offset)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+        os.replace(tmp_path, flac_path)
+    except OSError as err:
+        tmp_path.unlink(missing_ok=True)
+        raise AudioProcessingError(
+            f"Failed to write FLAC Vorbis comments to {flac_path}: {err}"
+        ) from err
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return read_flac_vorbis_comments(flac_path)
 
 
@@ -822,8 +1095,8 @@ def read_flac_vorbis_comments(flac_path: Path) -> dict[str, str]:
     if not flac_path.is_file():
         raise AudioProcessingError(f"FLAC file not found: {flac_path}")
 
-    raw = flac_path.read_bytes()
-    blocks, _audio_offset = _parse_flac_metadata_blocks(raw)
+    with flac_path.open("rb") as fh:
+        blocks, _audio_offset = _parse_flac_metadata_blocks_file(fh)
     comments: dict[str, str] = {}
 
     for block_type, payload in blocks:
@@ -845,7 +1118,12 @@ def read_flac_vorbis_comments(flac_path: Path) -> dict[str, str]:
             pos += 4
             if pos + entry_len > len(payload):
                 raise AudioProcessingError("Truncated FLAC VORBIS_COMMENT entry body.")
-            entry_text = payload[pos : pos + entry_len].decode("utf-8")
+            try:
+                entry_text = payload[pos : pos + entry_len].decode("utf-8")
+            except UnicodeDecodeError as err:
+                raise AudioProcessingError(
+                    f"Malformed UTF-8 in FLAC VORBIS_COMMENT entry: {err}"
+                ) from err
             pos += entry_len
             if "=" in entry_text:
                 k, v = entry_text.split("=", 1)
@@ -873,11 +1151,15 @@ def export_flac_24(
         soundfile.write(tmp_flac, normalized, sample_rate_hz, format="FLAC", subtype="PCM_24")
         write_flac_vorbis_comments(tmp_flac, metadata)
         os.replace(tmp_flac, output_path)
+    except (AudioProcessingError, ContractValidationError):
+        tmp_flac.unlink(missing_ok=True)
+        raise
     except Exception as err:
         tmp_flac.unlink(missing_ok=True)
-        if isinstance(err, (AudioProcessingError, ContractValidationError)):
-            raise
         raise AudioProcessingError(f"Failed to export 24-bit FLAC to {output_path}: {err}") from err
+    except BaseException:
+        tmp_flac.unlink(missing_ok=True)
+        raise
     return output_path
 
 
@@ -908,6 +1190,7 @@ def export_mp3_320_cbr(
             cmd = [
                 resolved_ffmpeg,
                 "-y",
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -934,19 +1217,35 @@ def export_mp3_320_cbr(
                 "0",
                 str(tmp_mp3),
             ]
-            completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            try:
+                completed = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=_FFMPEG_MP3_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as err:
+                raise AudioProcessingError(
+                    f"ffmpeg 320k CBR MP3 encoding timed out after "
+                    f"{_FFMPEG_MP3_TIMEOUT_SECONDS:.0f}s."
+                ) from err
             if completed.returncode != 0:
                 stderr = completed.stderr.strip() or f"exit code {completed.returncode}"
                 raise AudioProcessingError(f"ffmpeg 320k CBR MP3 encoding failed: {stderr}")
             write_mp3_id3v2_tags(tmp_mp3, metadata)
             os.replace(tmp_mp3, output_path)
+        except (AudioProcessingError, ContractValidationError):
+            tmp_mp3.unlink(missing_ok=True)
+            raise
         except Exception as err:
             tmp_mp3.unlink(missing_ok=True)
-            if isinstance(err, (AudioProcessingError, ContractValidationError)):
-                raise
             raise AudioProcessingError(
                 f"Failed to export 320 kbps CBR MP3 to {output_path}: {err}"
             ) from err
+        except BaseException:
+            tmp_mp3.unlink(missing_ok=True)
+            raise
     return output_path
 
 
@@ -1023,6 +1322,42 @@ def _resolve_track_clip_shift_frames(
     return int(ref_clip.timeline_offset_frames) - int(ref_clip.source_in_frame)
 
 
+def _variable_grid_beats_to_seconds(
+    position_beats: float,
+    beat_grid: BeatGrid,
+    *,
+    shift_seconds: float = 0.0,
+) -> float:
+    """Map beat coordinates relative to Bar 1 onto a variable-tempo BeatGrid's timestamps."""
+    beats = beat_grid.beats
+    if len(beats) < 2:
+        bar1_sec = (
+            beat_grid.first_downbeat_frame / float(beat_grid.sample_rate_hz)
+        ) + shift_seconds
+        return bar1_sec + (float(position_beats) * 60.0 / float(beat_grid.nominal_bpm))
+
+    first_db_idx = next((i for i, b in enumerate(beats) if b.is_downbeat), 0)
+    beat_idx_f = float(first_db_idx) + float(position_beats)
+
+    if beat_idx_f <= 0.0:
+        dt0 = max(1e-6, beats[1].time_seconds - beats[0].time_seconds)
+        return beats[0].time_seconds + (beat_idx_f * dt0) + shift_seconds
+    last_idx = len(beats) - 1
+    if beat_idx_f >= float(last_idx):
+        dt_last = max(1e-6, beats[last_idx].time_seconds - beats[last_idx - 1].time_seconds)
+        return (
+            beats[last_idx].time_seconds
+            + ((beat_idx_f - float(last_idx)) * dt_last)
+            + shift_seconds
+        )
+
+    lo = math.floor(beat_idx_f)
+    frac = beat_idx_f - float(lo)
+    t_lo = beats[lo].time_seconds
+    t_hi = beats[lo + 1].time_seconds
+    return t_lo + frac * (t_hi - t_lo) + shift_seconds
+
+
 def _build_tempo_entries(
     *,
     master_bpm: float,
@@ -1034,29 +1369,76 @@ def _build_tempo_entries(
     beats_per_bar = beat_grid.beats_per_bar if beat_grid is not None else 4
     metro = f"{beats_per_bar}/4"
 
+    raw_origin_sec = 0.0
     origin_sec = 0.0
+    origin_battito = 1
     if beat_grid is not None:
-        shifted_frame = max(
-            0, beat_grid.first_downbeat_frame + beat_grid.slip_offset_frames + clip_shift_frames
+        raw_shifted_frame = (
+            beat_grid.first_downbeat_frame + beat_grid.slip_offset_frames + clip_shift_frames
         )
-        origin_sec = shifted_frame / float(beat_grid.sample_rate_hz)
+        sr_f = float(beat_grid.sample_rate_hz)
+        raw_origin_sec = raw_shifted_frame / sr_f
+        if raw_shifted_frame >= 0:
+            origin_sec = raw_origin_sec
+            origin_battito = 1
+        else:
+            # Advance forward by whole beats to the first beat >= 0 and emit its true Battito
+            # instead of clamping to (0.0, 1) which phase-shifts the entire beatgrid.
+            beat_sec = 60.0 / float(master_bpm)
+            beats_to_advance = math.ceil((-raw_origin_sec) / beat_sec - 1e-12)
+            advanced_sec = raw_origin_sec + (beats_to_advance * beat_sec)
+            if advanced_sec < -1e-9:
+                beats_to_advance += 1
+                advanced_sec = raw_origin_sec + (beats_to_advance * beat_sec)
+            origin_sec = max(0.0, advanced_sec)
+            origin_battito = (beats_to_advance % beats_per_bar) + 1
 
     # 1. Explicit master tempo automation points take precedence
     if tempo_automation:
         entries: list[tuple[float, float, str, int]] = []
-        first_pt = tempo_automation[0]
-        if first_pt.position_beats > 1e-6:
-            entries.append((round(origin_sec, 3) or 0.0, round(float(master_bpm), 2), metro, 1))
+        seg_start_beat = 0.0
+        seg_start_sec = raw_origin_sec
+        seg_bpm = float(master_bpm)
+        visible_points: list[tuple[float, float, float]] = []
+
         for pt in tempo_automation:
             sec = _beats_to_seconds(
                 pt.position_beats,
                 master_bpm=master_bpm,
                 tempo_automation=tempo_automation,
-                origin_seconds=origin_sec,
+                origin_seconds=raw_origin_sec,
             )
-            battito = (round(pt.position_beats) % beats_per_bar) + 1
-            rounded_sec = round(sec, 3) or 0.0
-            entry = (rounded_sec, round(float(pt.bpm), 2), metro, battito)
+            if sec < -1e-9:
+                seg_start_beat = float(pt.position_beats)
+                seg_start_sec = sec
+                seg_bpm = float(pt.bpm)
+            else:
+                visible_points.append((max(0.0, sec), float(pt.bpm), float(pt.position_beats)))
+
+        if seg_start_sec < 0.0:
+            active_beat_sec = 60.0 / seg_bpm
+            first_beat_idx = math.ceil(seg_start_beat + (-seg_start_sec) / active_beat_sec - 1e-12)
+            first_beat_sec = seg_start_sec + ((first_beat_idx - seg_start_beat) * active_beat_sec)
+            if first_beat_sec < -1e-9:
+                first_beat_idx += 1
+                first_beat_sec = seg_start_sec + (
+                    (first_beat_idx - seg_start_beat) * active_beat_sec
+                )
+            initial_sec = max(0.0, first_beat_sec)
+            initial_battito = (first_beat_idx % beats_per_bar) + 1
+        else:
+            initial_sec = seg_start_sec
+            initial_battito = 1
+
+        if not visible_points or initial_sec < visible_points[0][0] - 1e-6:
+            entries.append(
+                (round(initial_sec, 3) or 0.0, round(seg_bpm, 2), metro, initial_battito)
+            )
+
+        for vis_sec, pt_bpm, pt_beat in visible_points:
+            battito = (round(pt_beat) % beats_per_bar) + 1
+            rounded_sec = round(vis_sec, 3) or 0.0
+            entry = (rounded_sec, round(pt_bpm, 2), metro, battito)
             if entries and entries[-1][0] == rounded_sec:
                 entries[-1] = entry
             else:
@@ -1065,8 +1447,8 @@ def _build_tempo_entries(
 
     # 2. Variable-tempo BeatGrid emits tempo changes across downbeats/beats
     if beat_grid is not None and beat_grid.is_variable_tempo and len(beat_grid.beats) >= 2:
-        last_at_or_before_zero: tuple[float, float, str, int] | None = None
-        positive_entries: list[tuple[float, float, str, int]] = []
+        last_pre_zero: tuple[float, float, int] | None = None
+        visible_entries: list[tuple[float, float, str, int]] = []
         shift_sec = (beat_grid.slip_offset_frames + clip_shift_frames) / float(
             beat_grid.sample_rate_hz
         )
@@ -1079,27 +1461,34 @@ def _build_tempo_entries(
             if dt <= 1e-6:
                 continue
             inst_bpm = round(60.0 / dt, 2)
+            shifted_raw_sec = b0.time_seconds + shift_sec
+            if shifted_raw_sec < -1e-9:
+                last_pre_zero = (shifted_raw_sec, inst_bpm, b0.beat_in_bar)
+                continue
             if last_bpm is None or abs(inst_bpm - last_bpm) >= 0.05:
-                shifted_sec = round(b0.time_seconds + shift_sec, 3)
-                if shifted_sec <= 0.0:
-                    last_at_or_before_zero = (0.0, inst_bpm, metro, b0.beat_in_bar)
+                shifted_sec = max(0.0, round(shifted_raw_sec, 3)) or 0.0
+                pos_entry = (shifted_sec, inst_bpm, metro, b0.beat_in_bar)
+                if visible_entries and visible_entries[-1][0] == shifted_sec:
+                    visible_entries[-1] = pos_entry
                 else:
-                    pos_entry = (shifted_sec, inst_bpm, metro, b0.beat_in_bar)
-                    if positive_entries and positive_entries[-1][0] == shifted_sec:
-                        positive_entries[-1] = pos_entry
-                    else:
-                        positive_entries.append(pos_entry)
+                    visible_entries.append(pos_entry)
                 last_bpm = inst_bpm
-        entries = (
-            [last_at_or_before_zero, *positive_entries]
-            if last_at_or_before_zero is not None
-            else positive_entries
-        )
-        if entries:
-            return entries
+        if visible_entries:
+            return visible_entries
+        if last_pre_zero is not None:
+            pre_sec, pre_bpm, pre_battito = last_pre_zero
+            beat_sec = 60.0 / pre_bpm
+            beats_to_advance = math.ceil((-pre_sec) / beat_sec - 1e-12)
+            advanced_sec = pre_sec + (beats_to_advance * beat_sec)
+            if advanced_sec < -1e-9:
+                beats_to_advance += 1
+                advanced_sec = pre_sec + (beats_to_advance * beat_sec)
+            first_sec = max(0.0, round(advanced_sec, 3)) or 0.0
+            first_battito = ((pre_battito - 1 + beats_to_advance) % beats_per_bar) + 1
+            return [(first_sec, pre_bpm, metro, first_battito)]
 
     # 3. Standard constant-tempo mashup master grid
-    return [(round(origin_sec, 3), round(float(master_bpm), 2), metro, 1)]
+    return [(round(origin_sec, 3) or 0.0, round(float(master_bpm), 2), metro, origin_battito)]
 
 
 def _set_mark_rgb(mark: object, color_hex: str) -> None:
@@ -1150,24 +1539,39 @@ def export_rekordbox_xml(
 
     resolved_phrases: tuple[PhraseSegment, ...]
     phrase_grid = resolved_grid
+    phrase_track_id = grid_track_id
     phrase_beats_per_bar = resolved_grid.beats_per_bar if resolved_grid is not None else 4
     if phrases is not None:
         resolved_phrases = tuple(phrases)
     elif manifest is not None:
         found_phrases: tuple[PhraseSegment, ...] = ()
-        for track in manifest.tracks:
-            if track.phrases:
-                found_phrases = track.phrases
-                if track.beat_grid is not None:
+        # Prefer phrases from the same reference track as resolved_grid to avoid shift mismatches
+        if grid_track_id is not None:
+            for track in manifest.tracks:
+                if track.track_id == grid_track_id and track.phrases:
+                    found_phrases = track.phrases
+                    phrase_track_id = track.track_id
+                    if track.beat_grid is not None:
+                        phrase_grid = track.beat_grid
+                        phrase_beats_per_bar = track.beat_grid.beats_per_bar
+                    break
+        if not found_phrases:
+            for track in manifest.tracks:
+                if track.phrases:
+                    found_phrases = track.phrases
+                    phrase_track_id = track.track_id
                     phrase_grid = track.beat_grid
-                    phrase_beats_per_bar = track.beat_grid.beats_per_bar
-                break
+                    phrase_beats_per_bar = (
+                        track.beat_grid.beats_per_bar if track.beat_grid is not None else 4
+                    )
+                    break
         resolved_phrases = found_phrases
     else:
         resolved_phrases = ()
 
     bar1_index = _first_downbeat_bar_index(phrase_grid)
     ref_clip_shift_frames = _resolve_track_clip_shift_frames(manifest, grid_track_id)
+    phrase_clip_shift_frames = _resolve_track_clip_shift_frames(manifest, phrase_track_id)
 
     resolved_cues: tuple[CueMarker, ...] = (
         tuple(cue_markers)
@@ -1220,39 +1624,99 @@ def export_rekordbox_xml(
         beat_grid=resolved_grid,
         clip_shift_frames=ref_clip_shift_frames,
     )
-    origin_sec = tempo_entries[0][0] if tempo_entries else 0.0
     for inizio, bpm_val, metro, battito in tempo_entries:
         rb_track.add_tempo(Inizio=inizio, Bpm=bpm_val, Metro=metro, Battito=battito)
+
+    # Anchor Bar-1 origin explicitly to Bar 1 (Battito == 1) rather than tempo_entries[0][0],
+    # which on variable-tempo pickup grids is a pickup beat (e.g. Battito=4) or on trimmed clips
+    # advances past Bar 1. Preserve the exact signed origin so _beats_to_seconds aligns cues to
+    # the shifted grid before final _clamp_sec clamping.
+    if resolved_grid is not None:
+        raw_grid_shift_sec = (resolved_grid.slip_offset_frames + ref_clip_shift_frames) / float(
+            resolved_grid.sample_rate_hz
+        )
+        bar1_origin_sec = (
+            resolved_grid.first_downbeat_frame / float(resolved_grid.sample_rate_hz)
+        ) + raw_grid_shift_sec
+    else:
+        raw_grid_shift_sec = 0.0
+        bar1_origin_sec = next(
+            (inizio for inizio, _bpm, _metro, battito in tempo_entries if battito == 1),
+            tempo_entries[0][0] if tempo_entries else 0.0,
+        )
+
+    use_variable_grid_for_cues = (
+        not tempo_automation
+        and resolved_grid is not None
+        and resolved_grid.is_variable_tempo
+        and len(resolved_grid.beats) >= 2
+    )
+    max_sec = max(0.0, round(float(duration_seconds), 3))
+
+    def _clamp_sec(val: float) -> float:
+        return min(max_sec, max(0.0, round(float(val), 3))) or 0.0
 
     # 2. POSITION_MARK entries from CueMarkers (hot cues Num=0..7, loops Type="4", memory Num=-1)
     next_hot_cue = 0
     recorded_cue_times: list[tuple[float, str]] = []
 
     for cue in sorted(resolved_cues, key=lambda c: c.position_beats):
-        start_sec = round(
-            _beats_to_seconds(
+        if cue.kind is CueKind.LOOP and cue.loop_length_beats is None:
+            raise ContractValidationError(
+                f"Loop CueMarker {cue.cue_id!r} ({cue.label!r}) requires a positive "
+                "loop_length_beats."
+            )
+
+        if use_variable_grid_for_cues:
+            assert resolved_grid is not None
+            raw_start_sec = _variable_grid_beats_to_seconds(
+                cue.position_beats,
+                resolved_grid,
+                shift_seconds=raw_grid_shift_sec,
+            )
+        else:
+            raw_start_sec = _beats_to_seconds(
                 cue.position_beats,
                 master_bpm=average_bpm,
                 tempo_automation=tempo_automation,
-                origin_seconds=origin_sec,
-            ),
-            3,
-        )
+                origin_seconds=bar1_origin_sec,
+            )
+        start_sec = _clamp_sec(raw_start_sec)
+
         is_loop = cue.kind is CueKind.LOOP or cue.loop_length_beats is not None
+        end_sec: float | None = None
         if is_loop and cue.loop_length_beats is not None:
             mark_type = "loop"
-            end_sec: float | None = round(
-                _beats_to_seconds(
+            if use_variable_grid_for_cues:
+                assert resolved_grid is not None
+                raw_end_sec = _variable_grid_beats_to_seconds(
+                    cue.position_beats + cue.loop_length_beats,
+                    resolved_grid,
+                    shift_seconds=raw_grid_shift_sec,
+                )
+            else:
+                raw_end_sec = _beats_to_seconds(
                     cue.position_beats + cue.loop_length_beats,
                     master_bpm=average_bpm,
                     tempo_automation=tempo_automation,
-                    origin_seconds=origin_sec,
-                ),
-                3,
-            )
+                    origin_seconds=bar1_origin_sec,
+                )
+            loop_end_sec = _clamp_sec(raw_end_sec)
+            if loop_end_sec <= start_sec:
+                if max_sec >= 0.001:
+                    if start_sec + 0.001 <= max_sec:
+                        loop_end_sec = round(start_sec + 0.001, 3)
+                    else:
+                        loop_end_sec = max_sec
+                        start_sec = max(0.0, round(max_sec - 0.001, 3))
+                else:
+                    raise ContractValidationError(
+                        f"Loop CueMarker {cue.cue_id!r} cannot satisfy end > start within "
+                        f"duration_seconds={duration_seconds}."
+                    )
+            end_sec = loop_end_sec
         else:
             mark_type = "cue"
-            end_sec = None
 
         if cue.kind is CueKind.PHRASE:
             num = -1
@@ -1281,26 +1745,72 @@ def export_rekordbox_xml(
         recorded_cue_times.append((start_sec, cue.label.strip().lower()))
 
     # 3. POSITION_MARK entries from PhraseSegments (memory cues Num=-1 + hot cues Num=0..7)
+    if phrase_grid is not None:
+        phrase_shift_sec = (phrase_grid.slip_offset_frames + phrase_clip_shift_frames) / float(
+            phrase_grid.sample_rate_hz
+        )
+        phrase_bar1_src_sec = phrase_grid.first_downbeat_frame / float(phrase_grid.sample_rate_hz)
+        phrase_origin_sec = phrase_bar1_src_sec + phrase_shift_sec
+        phrase_downbeats_by_bar = {
+            b.bar_index: b.time_seconds for b in phrase_grid.beats if b.is_downbeat
+        }
+    else:
+        phrase_shift_sec = phrase_clip_shift_frames / float(sample_rate_hz)
+        phrase_bar1_src_sec = 0.0
+        phrase_origin_sec = (
+            phrase_shift_sec
+            if (phrase_track_id is not None and phrase_track_id != grid_track_id)
+            else (bar1_origin_sec + phrase_shift_sec)
+        )
+        phrase_downbeats_by_bar = {}
+
+    use_variable_grid_for_phrases = (
+        not tempo_automation and phrase_grid is not None and phrase_grid.is_variable_tempo
+    )
+
+    def _resolve_phrase_time_sec(bar_index: int, fallback_src_sec: float) -> float:
+        rel_bars = bar_index - bar1_index
+        if use_variable_grid_for_phrases:
+            if bar_index in phrase_downbeats_by_bar:
+                return phrase_downbeats_by_bar[bar_index] + phrase_shift_sec
+            return fallback_src_sec + phrase_shift_sec
+        if rel_bars >= 0:
+            beat_pos = float(rel_bars * phrase_beats_per_bar)
+            return _beats_to_seconds(
+                beat_pos,
+                master_bpm=average_bpm,
+                tempo_automation=tempo_automation,
+                origin_seconds=phrase_origin_sec,
+            )
+        # Pickup / pre-Bar-1 section: preserve actual phrase start timestamp relative to Bar 1
+        # rather than subtracting a full bar length (misplaces partial pickups after silence).
+        if phrase_grid is not None:
+            tempo_scale = float(phrase_grid.nominal_bpm) / float(average_bpm)
+            delta_from_bar1 = (fallback_src_sec - phrase_bar1_src_sec) * tempo_scale
+            return phrase_origin_sec + delta_from_bar1
+        return fallback_src_sec + phrase_shift_sec
+
     for phrase in resolved_phrases:
         display_name, color_hex = _PHRASE_DISPLAY_DEFAULTS.get(
             phrase.label,
             (phrase.label.value.replace("_", " ").title(), "#38BDF8"),
         )
-        rel_bars = phrase.start_bar - bar1_index
-        if rel_bars >= 0:
-            start_beats = float(rel_bars * phrase_beats_per_bar)
-            start_sec = round(
-                _beats_to_seconds(
-                    start_beats,
-                    master_bpm=average_bpm,
-                    tempo_automation=tempo_automation,
-                    origin_seconds=origin_sec,
-                ),
-                3,
-            )
+        raw_phrase_sec = _resolve_phrase_time_sec(phrase.start_bar, phrase.start_seconds)
+        if phrase.end_bar > phrase.start_bar:
+            raw_phrase_end_sec = _resolve_phrase_time_sec(phrase.end_bar, phrase.end_seconds)
+        elif use_variable_grid_for_phrases:
+            raw_phrase_end_sec = phrase.end_seconds + phrase_shift_sec
         else:
-            pickup_shift_sec = float(-rel_bars * phrase_beats_per_bar) * (60.0 / average_bpm)
-            start_sec = round(max(0.0, origin_sec - pickup_shift_sec), 3)
+            tempo_scale = (
+                float(phrase_grid.nominal_bpm) / float(average_bpm)
+                if phrase_grid is not None
+                else 1.0
+            )
+            raw_phrase_end_sec = raw_phrase_sec + (phrase.duration_seconds * tempo_scale)
+        if raw_phrase_end_sec <= 1e-9:
+            continue
+
+        start_sec = _clamp_sec(raw_phrase_sec)
         norm_name = display_name.lower()
 
         already_present = any(
@@ -1339,6 +1849,9 @@ def export_rekordbox_xml(
     except Exception as err:
         tmp_xml.unlink(missing_ok=True)
         raise AudioProcessingError(f"Failed to save Rekordbox XML to {xml_path}: {err}") from err
+    except BaseException:
+        tmp_xml.unlink(missing_ok=True)
+        raise
 
     return xml_path
 

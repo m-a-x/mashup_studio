@@ -42,6 +42,9 @@ from mashup_studio.sep_worker import (
     OverlapMode,
     SeparationCancelledError,
     SeparationEngineConfig,
+    SeparationInferenceTelemetry,
+    SeparationJobResult,
+    SeparationSessionTelemetry,
     SeparationWorkerPool,
     SubprocessStemSeparator,
     compute_sliding_window_starts,
@@ -1441,7 +1444,9 @@ def test_subprocess_two_stage_dry_vocal_and_bleed_gate_end_to_end(tmp_path: Path
         dry_voc = np.array(cache_store.open_memmap(dry_keys[StemKind.VOCALS]))
         dry_lead = np.array(cache_store.open_memmap(dry_keys[StemKind.LEAD_VOCALS]))
         backing = np.array(cache_store.open_memmap(dry_keys[StemKind.BACKING_VOCALS]))
-        np.testing.assert_array_equal(dry_voc, dry_lead)
+        # H-7: VOCALS preserves full Stage-0 vocal while LEAD_VOCALS holds the dry lead vocal
+        np.testing.assert_allclose(dry_voc, raw_vocal, atol=1e-5)
+        assert not np.allclose(dry_voc, dry_lead, atol=1e-2)
 
         # Reverb tail [0.95s..1.30s] is attenuated vs raw vocal; backing harmony captured separately
         tail_lo, tail_hi = int(0.95 * sr), int(1.30 * sr)
@@ -2068,3 +2073,555 @@ def test_four_stem_static_onnx_two_stage_dry_vocal_phase_exact_null_sum(
     for stem_arr in out6.stems.values():
         total6 += stem_arr.astype(np.float64)
     assert float(np.max(np.abs(total6 - mix.astype(np.float64)))) < 1e-5
+
+
+def test_c3_put_stems_atomic_batch_quota_check_and_sibling_protection(tmp_path: Path) -> None:
+    """C-3: put_stems checks total batch size against quota and never evicts sibling stems."""
+    sr = 48_000
+    n_frames = 4_096
+    stem_bytes = n_frames * 2 * 4  # 32,768 bytes per stereo float32 stem
+    # Quota fits 2 stems comfortably, but NOT 4 stems!
+    cache_store = DiskStemCacheStore(
+        cache_dir=tmp_path / "cache",
+        cache_quota_bytes=stem_bytes * 2 + 4_096,
+    )
+    params = StemSeparationParams(
+        model_id="quota-test",
+        model_sha256="a" * 64,
+        sample_rate_hz=sr,
+        overlap=2,
+    )
+    audio = np.full((n_frames, 2), 0.1, dtype=np.float32)
+
+    # Seed one pre-existing stem
+    old_key = StemCacheKey("0" * 64, StemKind.OTHER, params)
+    cache_store.put_stem(old_key, audio)
+    assert cache_store.contains(old_key)
+
+    # 4-stem batch exceeding quota fails atomically & preserves pre-existing stem
+    four_items = {
+        StemCacheKey("1" * 64, stem, params): audio
+        for stem in (StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER)
+    }
+    with pytest.raises(AudioProcessingError, match="exceeds configured cache_quota_bytes"):
+        cache_store.put_stems(four_items)
+    assert cache_store.contains(old_key)
+    for k in four_items:
+        assert not cache_store.contains(k)
+
+    # 2-stem batch fits quota: evicts old_key while keeping BOTH sibling stems alive!
+    two_items = {
+        StemCacheKey("2" * 64, StemKind.VOCALS, params): audio,
+        StemCacheKey("2" * 64, StemKind.INSTRUMENTAL, params): np.ascontiguousarray(
+            audio * 0.5, dtype=np.float32
+        ),
+    }
+    paths = cache_store.put_stems(two_items)
+    assert len(paths) == 2
+    assert not cache_store.contains(old_key)
+    for k in two_items:
+        assert cache_store.contains(k)
+
+
+def test_c4_corrupted_nan_inf_memmap_rejected_and_recomputed(tmp_path: Path) -> None:
+    """C-4: NaN/Inf corrupted .f32 cache files fail open_memmap, evict on contains, & recompute."""
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+    ref, _ = _register_and_install_onnx(
+        model_mgr,
+        "c4-nan-test",
+        "c4_nan_test.onnx",
+        _build_time_domain_mid_side_onnx(),
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+
+    sr = 48_000
+    t = np.arange(4_096, dtype=np.float64) / float(sr)
+    mix = np.column_stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.4 * np.sin(2.0 * np.pi * 440.0 * t)]
+    ).astype(np.float32)
+    wav_path = tmp_path / "c4_mix.wav"
+    soundfile.write(str(wav_path), mix, sr, subtype="FLOAT")
+    source_sha = compute_file_sha256(wav_path)
+    params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+    )
+    cfg = SeparationEngineConfig(segment_frames=2_048, prefer_gpu=False)
+
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=cfg,
+        max_workers=1,
+    ) as separator:
+        keys = separator.separate(wav_path, source_sha, params, [StemKind.VOCALS])
+        voc_key = keys[StemKind.VOCALS]
+        f32_path = cache_store.resolve_path(voc_key)
+
+        # Corrupt cached .f32 in-place with NaN preserving exact byte size
+        corrupted = np.array(cache_store.open_memmap(voc_key), copy=True)
+        corrupted[100, 0] = np.nan
+        f32_path.write_bytes(corrupted.tobytes())
+
+        with pytest.raises(CacheIntegrityError, match="NaN or infinite"):
+            cache_store.open_memmap(voc_key)
+
+        # contains() treats corrupted .f32 as cache miss and unlinks it
+        assert cache_store.contains(voc_key) is False
+        assert not f32_path.exists()
+
+        # Re-running separate() recomputes clean finite audio (not a cache hit!)
+        recomputed_keys = separator.separate(wav_path, source_sha, params, [StemKind.VOCALS])
+        assert separator.last_telemetry is not None
+        assert separator.last_telemetry.forward_passes > 0
+        clean_voc = np.array(cache_store.open_memmap(recomputed_keys[StemKind.VOCALS]))
+        assert np.all(np.isfinite(clean_voc))
+
+        # Inf corruption also rejected
+        corrupted_inf = clean_voc.copy()
+        corrupted_inf[200, 1] = np.inf
+        f32_path.write_bytes(corrupted_inf.tobytes())
+        with pytest.raises(CacheIntegrityError, match="NaN or infinite"):
+            cache_store.open_memmap(voc_key)
+
+
+def test_h6_stft_cola_hop_validation_trailing_samples_and_short_center_roundtrip() -> None:
+    """H-6: hop_length > n_fft // 2 rejected; center=False keeps tail; short center=True clean."""
+    sig = np.sin(np.linspace(0.0, 40.0 * np.pi, 2_300, dtype=np.float64)).astype(np.float32)
+
+    with pytest.raises(ContractValidationError, match="hop_length"):
+        SeparationEngineConfig(n_fft=4_096, hop_length=2_049)
+    with pytest.raises(ContractValidationError, match="hop_length"):
+        numpy_stft(sig, n_fft=4_096, hop_length=2_049)
+    with pytest.raises(ContractValidationError, match="hop_length"):
+        numpy_istft(np.zeros((2_049, 4), dtype=np.complex64), n_fft=4_096, hop_length=2_049)
+
+    # center=False preserves trailing samples beyond the last unpadded frame boundary (2048..2300)
+    spec_nc = numpy_stft(sig, n_fft=2_048, hop_length=512, center=False)
+    rec_nc = numpy_istft(spec_nc, n_fft=2_048, hop_length=512, center=False, length=len(sig))
+    assert rec_nc.shape == (len(sig), 1)
+    rec_nc_1d = rec_nc[:, 0]
+    # Tail samples [2048:2300] must NOT be truncated to zeros!
+    assert float(np.max(np.abs(rec_nc_1d[2_048:]))) > 0.5
+    assert float(np.max(np.abs(rec_nc_1d[1_024:2_250] - sig[1_024:2_250]))) < 1e-4
+
+    # center=True edge lengths where num_samples < hop_length (e.g. 2047 < 2048, 4095 < 4096)
+    for n_fft, hop, n_len in ((4_096, 2_048, 2_047), (8_192, 4_096, 4_095)):
+        short_sig = np.sin(np.linspace(0.0, 20.0 * np.pi, n_len, dtype=np.float64)).astype(
+            np.float32
+        )
+        spec_c = numpy_stft(short_sig, n_fft=n_fft, hop_length=hop, center=True)
+        rec_c = numpy_istft(spec_c, n_fft=n_fft, hop_length=hop, center=True, length=n_len)
+        assert np.all(np.isfinite(rec_c))
+        assert float(np.max(np.abs(rec_c[:, 0] - short_sig))) < 1e-5
+
+
+def test_h7_two_stage_dry_vocal_phase_exact_subtraction_preserves_vocals_and_clean_inst(
+    tmp_path: Path,
+) -> None:
+    """H-7: two_stage_dry_vocal keeps full VOCALS and never leaks backing/reverb into INST."""
+    sr = 48_000
+    n_frames = 16_384
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    # Mix = center lead vocal + wide stereo backing vocal (panned L/R) + instrumental bass
+    lead = (0.35 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    backing_l = (0.25 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32)
+    backing_r = (-0.25 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32)
+    # Model extracts 0.5 * input as "vocals"
+    model_path = tmp_path / "h7_scale_vocal.onnx"
+    scale_arr = np.full((1, 2, 1), 0.5, dtype=np.float32)
+    graph = (
+        _pb_field_bytes(1, _onnx_node("Mul", ["input", "g"], ["vocals"], "mul_v"))
+        + _pb_field_str(2, "h7_vocal_scale")
+        + _pb_field_bytes(5, _onnx_tensor_f32("g", scale_arr))
+        + _pb_field_bytes(11, _onnx_value_info("input", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "T"]))
+    )
+    model_path.write_bytes(_wrap_onnx_model(graph))
+    mix = np.column_stack([lead + backing_l, lead + backing_r]).astype(np.float32)
+    engine = OnnxStemEngine(
+        model_path,
+        config=SeparationEngineConfig(segment_frames=4_096, prefer_gpu=False),
+    )
+
+    out = engine.separate_array(
+        mix,
+        stems=(
+            StemKind.VOCALS,
+            StemKind.LEAD_VOCALS,
+            StemKind.BACKING_VOCALS,
+            StemKind.INSTRUMENTAL,
+        ),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+    )
+    expected_raw_vocal = mix * 0.5
+    expected_inst = mix - expected_raw_vocal
+    # VOCALS keeps full Stage-0 vocal (distinct from dry LEAD_VOCALS)
+    np.testing.assert_allclose(out.stems[StemKind.VOCALS], expected_raw_vocal, atol=1e-5)
+    assert not np.allclose(out.stems[StemKind.VOCALS], out.stems[StemKind.LEAD_VOCALS], atol=1e-2)
+    # INSTRUMENTAL == mix - raw_stage0_vocals (NOT polluted by stripped backing vocals!)
+    np.testing.assert_allclose(out.stems[StemKind.INSTRUMENTAL], expected_inst, atol=1e-5)
+
+
+def test_h8_installing_karaoke_onnx_invalidates_two_stage_dsp_cache_key(tmp_path: Path) -> None:
+    """H-8: Installing a karaoke ONNX model changes the StemCacheKey digest vs DSP fallback."""
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout)
+    ref, _ = _register_and_install_onnx(
+        model_mgr,
+        "h8-sep-model",
+        "h8_sep_model.onnx",
+        _build_time_domain_mid_side_onnx(),
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+
+    sr = 48_000
+    t = np.arange(8_192, dtype=np.float64) / float(sr)
+    mix = np.column_stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.4 * np.sin(2.0 * np.pi * 440.0 * t)]
+    ).astype(np.float32)
+    wav_path = tmp_path / "h8_mix.wav"
+    soundfile.write(str(wav_path), mix, sr, subtype="FLOAT")
+    source_sha = compute_file_sha256(wav_path)
+
+    params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+        two_stage_dry_vocal=True,
+    )
+    cfg = SeparationEngineConfig(segment_frames=4_096, prefer_gpu=False)
+
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=cfg,
+        max_workers=1,
+    ) as separator:
+        dsp_keys = separator.separate(wav_path, source_sha, params, [StemKind.LEAD_VOCALS])
+        dsp_digest = dsp_keys[StemKind.LEAD_VOCALS].digest()
+        assert dict(dsp_keys[StemKind.LEAD_VOCALS].params.extra_options)["karaoke_stage"] == "dsp"
+
+        # Now install a custom karaoke ONNX model into ModelManager
+        scale_arr = np.full((1, 2, 1), 0.25, dtype=np.float32)
+        kara_graph = (
+            _pb_field_bytes(1, _onnx_node("Mul", ["input", "g"], ["lead"], "mul_kara"))
+            + _pb_field_str(2, "h8_kara_scale")
+            + _pb_field_bytes(5, _onnx_tensor_f32("g", scale_arr))
+            + _pb_field_bytes(11, _onnx_value_info("input", [1, 2, "T"]))
+            + _pb_field_bytes(12, _onnx_value_info("lead", [1, 2, "T"]))
+        )
+        kara_src = tmp_path / "custom_karaoke_h8.onnx"
+        kara_src.write_bytes(_wrap_onnx_model(kara_graph))
+        installed_kara = model_mgr.install_custom_onnx(
+            kara_src,
+            task=ModelTask.KARAOKE_LEAD_BACKING,
+        )
+
+        # Identical caller StemSeparationParams must produce a NEW cache key & miss DSP cache!
+        onnx_keys = separator.separate(wav_path, source_sha, params, [StemKind.LEAD_VOCALS])
+        onnx_digest = onnx_keys[StemKind.LEAD_VOCALS].digest()
+        assert onnx_digest != dsp_digest
+        assert (
+            dict(onnx_keys[StemKind.LEAD_VOCALS].params.extra_options)["karaoke_stage"]
+            == f"onnx:{installed_kara.checkpoint.sha256}"
+        )
+        assert separator.last_telemetry is not None
+        assert separator.last_telemetry.forward_passes > 0
+
+
+def test_m5_static_3d_time_onnx_infers_segment_frames(tmp_path: Path) -> None:
+    """M-5: Static 3D TIME-domain ONNX models (1, 2, 4096) & (1, 4096, 2) auto-infer segment."""
+    sr = 48_000
+    n_frames = 10_000
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    mix = np.column_stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.3 * np.sin(2.0 * np.pi * 660.0 * t)]
+    ).astype(np.float32)
+
+    for label, dims, scale_shape in (
+        ("nct", [1, 2, 4_096], (1, 2, 1)),
+        ("ntc", [1, 4_096, 2], (1, 1, 2)),
+    ):
+        garr = np.full(scale_shape, 0.5, dtype=np.float32)
+        graph = (
+            _pb_field_bytes(1, _onnx_node("Mul", ["input", "g"], ["vocals"], f"mul_{label}"))
+            + _pb_field_str(2, f"static_3d_{label}")
+            + _pb_field_bytes(5, _onnx_tensor_f32("g", garr))
+            + _pb_field_bytes(11, _onnx_value_info("input", dims))
+            + _pb_field_bytes(12, _onnx_value_info("vocals", dims))
+        )
+        mpath = tmp_path / f"static_3d_{label}.onnx"
+        mpath.write_bytes(_wrap_onnx_model(graph))
+        engine = OnnxStemEngine(
+            mpath,
+            config=SeparationEngineConfig(prefer_gpu=False),
+        )
+        assert engine.resolved_domain is ModelInputDomain.TIME
+        out = engine.separate_array(mix, stems=(StemKind.VOCALS,), sample_rate_hz=sr, overlap=2)
+        np.testing.assert_allclose(out.stems[StemKind.VOCALS], mix * 0.5, atol=1e-4)
+
+
+def test_m6_worker_pool_bounded_teardown_join_terminates_hung_child(tmp_path: Path) -> None:
+    """M-6: Hung child after emitting 'done' is terminated within teardown_join_seconds."""
+    import contextlib
+    import subprocess
+    import sys
+
+    class _HungAfterDoneProcess:
+        """Real OS child sleeping 60 s after immediately sending 'done' over the IPC pipe."""
+
+        def __init__(self, child_conn: object, job_result: SeparationJobResult) -> None:
+            self._child_conn = child_conn
+            self._job_result = job_result
+            self._subproc: subprocess.Popen[bytes] | None = None
+            self.pid: int | None = None
+            self.exitcode: int | None = None
+
+        def start(self) -> None:
+            from typing import Protocol
+
+            class _Sender(Protocol):
+                def send(self, obj: object) -> None: ...
+
+            self._subproc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60.0)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.pid = self._subproc.pid
+            conn = cast("_Sender", self._child_conn)
+            conn.send(("started", self.pid))
+            conn.send(("done", self._job_result))
+
+        def is_alive(self) -> bool:
+            if self._subproc is None:
+                return False
+            rc = self._subproc.poll()
+            if rc is not None:
+                self.exitcode = rc
+                return False
+            return True
+
+        def join(self, timeout: float | None = None) -> None:
+            if self._subproc is None:
+                return
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.exitcode = self._subproc.wait(timeout=timeout)
+
+        def terminate(self) -> None:
+            if self._subproc is not None and self._subproc.poll() is None:
+                self._subproc.terminate()
+
+        def kill(self) -> None:
+            if self._subproc is not None and self._subproc.poll() is None:
+                self._subproc.kill()
+
+        def close(self) -> None:
+            if self._subproc is not None and self._subproc.poll() is None:
+                self._subproc.kill()
+                self._subproc.wait(timeout=2.0)
+
+    sr = 48_000
+    wav_path = tmp_path / "m6.wav"
+    soundfile.write(str(wav_path), np.zeros((1_024, 2), dtype=np.float32), sr)
+    sha = compute_file_sha256(wav_path)
+    model_path = tmp_path / "m6.onnx"
+    model_bytes = _build_time_domain_mid_side_onnx()
+    model_path.write_bytes(model_bytes)
+    ref = ModelCheckpointRef(
+        model_id="m6-test",
+        filename=model_path.name,
+        sha256=hashlib.sha256(model_bytes).hexdigest(),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=sr,
+        overlap=2,
+    )
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    voc_key = StemCacheKey(source_audio_sha256=sha, stem_kind=StemKind.VOCALS, params=params)
+    fake_telemetry = SeparationInferenceTelemetry(
+        forward_passes=1,
+        chunk_count=1,
+        overlap=2,
+        segment_frames=1_024,
+        hop_frames=512,
+        input_domain=ModelInputDomain.TIME,
+        session_telemetry=SeparationSessionTelemetry(
+            requested_providers=("CPUExecutionProvider",),
+            active_providers=("CPUExecutionProvider",),
+            fell_back_to_cpu=False,
+            fallback_reason=None,
+            directml_configured=False,
+            enable_mem_pattern=True,
+            execution_mode="ORT_PARALLEL",
+        ),
+    )
+
+    spawned: list[_HungAfterDoneProcess] = []
+    with SeparationWorkerPool(max_workers=1, teardown_join_seconds=0.25) as pool:
+        real_ctx = pool._mp_ctx
+
+        class _ProxyCtx:
+            def Pipe(self, *, duplex: bool = False) -> tuple[object, object]:
+                return real_ctx.Pipe(duplex=duplex)
+
+            def Process(
+                self,
+                *,
+                target: object,
+                args: tuple[object, ...],
+                name: str,
+                daemon: bool,
+            ) -> object:
+                del target, name, daemon
+                payload_arg = args[0]
+                child_conn = args[1]
+                job_id = str(getattr(payload_arg, "job_id", "m6-job"))
+                job_res = SeparationJobResult(
+                    job_id=job_id,
+                    worker_pid=os.getpid(),
+                    stem_keys={StemKind.VOCALS: voc_key},
+                    cache_paths={StemKind.VOCALS: cache_dir / "fake.f32"},
+                    telemetry=fake_telemetry,
+                )
+                proc = _HungAfterDoneProcess(child_conn, job_res)
+                spawned.append(proc)
+                return proc
+
+        from typing import Any
+
+        cast("Any", pool)._mp_ctx = _ProxyCtx()
+        t0 = time.monotonic()
+        handle = pool.submit(
+            source_path=wav_path,
+            source_audio_sha256=sha,
+            params=params,
+            stems=[StemKind.VOCALS],
+            model_path=model_path,
+            model_checkpoint=ref,
+            cache_dir=cache_dir,
+            config=SeparationEngineConfig(prefer_gpu=False),
+        )
+        res = handle.result(timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert StemKind.VOCALS in res.stem_keys
+        # Completed well before the 60s child sleep thanks to bounded teardown_join_seconds!
+        assert elapsed < 4.0
+        assert len(spawned) == 1
+        assert spawned[0].is_alive() is False
+
+
+def test_pass2_post_stage_path_validation_and_unlimited_quota_put_stems_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-2 #7: Validate post-stage paths under Track B; rollback put_stems when quota is None."""
+    import mashup_studio.sep_worker as sep_mod
+
+    # 1. SeparationEngineConfig rejects excluded Track-B post-stage paths immediately
+    with pytest.raises(LicenseComplianceError):
+        SeparationEngineConfig(karaoke_model_path="/models/htdemucs/karaoke.onnx")
+    with pytest.raises(LicenseComplianceError):
+        SeparationEngineConfig(dereverb_model_path="/models/madmom_dereverb.onnx")
+    with pytest.raises(ContractValidationError):
+        SeparationEngineConfig(karaoke_model_path="   ")
+
+    # 2. _resolve_effective_params_and_config validates paths BEFORE hashing (even if bypassed)
+    layout = AppDirectoryLayout(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        config_dir=tmp_path / "config",
+    )
+    model_mgr = ModelManager(layout=layout)
+    cache_store = DiskStemCacheStore(layout=layout, cache_quota_bytes=None)
+    ref, _model_path = _register_and_install_onnx(
+        model_mgr,
+        "p2-sep-model",
+        "p2_sep_model.onnx",
+        _build_time_domain_mid_side_onnx(),
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+    installed = model_mgr.activate_model(ref.model_id)
+    params = StemSeparationParams(
+        model_id=ref.model_id,
+        model_sha256=ref.sha256,
+        sample_rate_hz=48_000,
+        overlap=2,
+        two_stage_dry_vocal=True,
+    )
+    with SubprocessStemSeparator(
+        model_manager=model_mgr,
+        cache_store=cache_store,
+        engine_config=SeparationEngineConfig(prefer_gpu=False),
+        max_workers=1,
+    ) as separator:
+        bypassed_kara = SeparationEngineConfig(prefer_gpu=False)
+        object.__setattr__(bypassed_kara, "karaoke_model_path", "/nonexistent/htdemucs/kara.onnx")
+        # Must raise LicenseComplianceError before hashing (not CacheIntegrityError)
+        with pytest.raises(LicenseComplianceError):
+            separator._resolve_effective_params_and_config(installed, params, bypassed_kara)
+
+        bypassed_derev = SeparationEngineConfig(prefer_gpu=False)
+        object.__setattr__(bypassed_derev, "dereverb_model_path", "/nonexistent/madmom/derev.onnx")
+        with pytest.raises(LicenseComplianceError):
+            separator._resolve_effective_params_and_config(installed, params, bypassed_derev)
+
+    # 3. DiskStemCacheStore.put_stems rolls back newly created files when cache_quota_bytes is None
+    unlimited_store = DiskStemCacheStore(
+        cache_dir=tmp_path / "unlimited_cache",
+        cache_quota_bytes=None,
+    )
+    audio = np.full((1_024, 2), 0.25, dtype=np.float32)
+    existing_key = StemCacheKey("e" * 64, StemKind.OTHER, params)
+    unlimited_store.put_stem(existing_key, audio)
+    assert unlimited_store.contains(existing_key)
+
+    from mashup_studio.mixer import write_stem_memmap as real_write
+
+    key1 = StemCacheKey("f" * 64, StemKind.VOCALS, params)
+    key2 = StemCacheKey("f" * 64, StemKind.INSTRUMENTAL, params)
+    call_count = 0
+
+    def _fail_on_second(
+        path: Path,
+        buf: NDArray[np.float32],
+        *,
+        ensure_stereo: bool = True,
+    ) -> Path:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise OSError("simulated disk full on second stem")
+        return real_write(path, buf, ensure_stereo=ensure_stereo)
+
+    monkeypatch.setattr(sep_mod, "write_stem_memmap", _fail_on_second)
+    with pytest.raises(OSError, match="simulated disk full"):
+        unlimited_store.put_stems({key1: audio, key2: audio})
+
+    # Newly written first stem was rolled back; pre-existing stem remains untouched!
+    assert not unlimited_store.resolve_path(key1).exists()
+    assert not unlimited_store.resolve_path(key2).exists()
+    assert unlimited_store.contains(existing_key)

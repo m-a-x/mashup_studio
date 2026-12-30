@@ -12,7 +12,7 @@ Before building any release artifact, `packaging/build_dist.py` automatically au
 
 ## 2. Multi-File Build Commands (`packaging/build_dist.py`)
 
-Prefix all Python invocations with `pixi run`.
+Prefix all Python invocations with `pixi run` on Linux (`linux-64`) and Windows (`win-64`). Note that `pixi.toml` locks `platforms = ["linux-64", "win-64"]` by default per `docs/SPEC.md`; to run native macOS Apple Silicon (`osx-arm64`) packaging builds on a Mac host, either add `osx-arm64` to a local Pixi environment or run `packaging/build_dist.py` inside a Python 3.13 conda-forge environment with the same Track-B dependencies installed.
 
 ### Nuitka `--standalone` (Recommended for release CI)
 

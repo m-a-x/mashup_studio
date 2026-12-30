@@ -43,7 +43,6 @@ from mashup_studio.contracts import (
     StemClip,
     StemKind,
     VocalShiftTier,
-    net_semitone_shift,
     tuning_offset_cents,
 )
 from mashup_studio.mir_harmony import (
@@ -140,7 +139,7 @@ def decode_track_mime_payload(
     try:
         raw_text = bytes(payload).decode("utf-8")
         parsed = json.loads(raw_text)
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError):
         return ()
     if not isinstance(parsed, dict):
         return ()
@@ -199,6 +198,22 @@ def decompose_semitone_and_micro_tuning(
     return (clamped_st, rem_cents)
 
 
+def _musical_semitone_interval(
+    pitch: PitchShiftSpec,
+    source_tuning_hz: float,
+    master_tuning_hz: float = DEFAULT_CONCERT_PITCH_HZ,
+) -> int:
+    """Recover musical semitone transposition after subtracting carried A440 micro-tuning."""
+    comp_cents = 1200.0 * math.log2(master_tuning_hz / source_tuning_hz)
+    if abs(comp_cents) <= 100.0:
+        return pitch.semitone_interval
+    expected_rem = ((comp_cents / 100.0) - round(comp_cents / 100.0)) * 100.0
+    delta_mod = ((pitch.micro_tuning_cents - expected_rem + 50.0) % 100.0) - 50.0
+    if abs(delta_mod) <= 0.01:
+        return round(pitch.net_semitones - (comp_cents / 100.0))
+    return pitch.semitone_interval
+
+
 @dataclass(frozen=True, slots=True)
 class HarmonicMatchBadgeState:
     """Immutable view-model snapshot driving the Harmonic Match Assistant badge & controls."""
@@ -236,6 +251,9 @@ class HarmonicMatchBadgeState:
     badge_level: str  # "optimal" | "caution" | "split" | "unassigned"
     badge_title: str
     badge_summary: str
+    is_unpitched: bool = False
+    split_vocal_source_key: CamelotKey | None = None
+    split_companion_source_key: CamelotKey | None = None
 
 
 class HarmonicMatchViewModel:
@@ -248,10 +266,10 @@ class HarmonicMatchViewModel:
     ) -> tuple[StemClip | None, tuple[StemClip, ...]]:
         """Resolve ``(vocal_clip, pitched_companion_clips)`` for Split-Transposition.
 
-        Always protects vocals from large shifts: if the user selected an instrumental
+        Always protects vocals from large shifts and excludes unpitched ``DRUMS`` from
+        both ``vocal_clip`` and ``companions``: if the user selected an instrumental
         clip while a vocal clip exists on another track, assigns the vocal shift to the
-        vocal clip and the instrumental shift to pitched companion clips (skipping
-        unpitched ``DRUMS`` and companion vocal stems).
+        vocal clip and the instrumental shift to pitched companion clips.
         """
         if not manifest.clips:
             return (None, ())
@@ -266,10 +284,15 @@ class HarmonicMatchViewModel:
         if selected is None:
             selected = next(
                 (c for c in manifest.clips if c.stem_kind in VOCAL_STEM_KINDS),
-                manifest.clips[0],
+                next(
+                    (c for c in manifest.clips if c.stem_kind is not StemKind.DRUMS),
+                    None,
+                ),
             )
+            if selected is None:
+                return (None, ())
 
-        vocal_clip: StemClip
+        vocal_clip: StemClip | None
         if selected.stem_kind in VOCAL_STEM_KINDS:
             vocal_clip = selected
         else:
@@ -282,7 +305,22 @@ class HarmonicMatchViewModel:
                 ),
                 None,
             )
-            vocal_clip = other_vocal if other_vocal is not None else selected
+            if other_vocal is not None:
+                vocal_clip = other_vocal
+            elif selected.stem_kind is StemKind.DRUMS:
+                # Never select unpitched DRUMS as vocal_clip; fall back to a pitched clip
+                vocal_clip = next(
+                    (c for c in manifest.clips if c.stem_kind in VOCAL_STEM_KINDS),
+                    next(
+                        (c for c in manifest.clips if c.stem_kind in PITCHED_COMPANION_STEM_KINDS),
+                        None,
+                    ),
+                )
+            else:
+                vocal_clip = selected
+
+        if vocal_clip is None:
+            return (None, ())
 
         companions = tuple(
             c
@@ -298,6 +336,7 @@ class HarmonicMatchViewModel:
         *,
         selected_clip_id: str | None = None,
         selected_is_vocal: bool = True,
+        selected_is_unpitched: bool = False,
         source_tuning_hz: float = DEFAULT_CONCERT_PITCH_HZ,
         target_tuning_hz: float = DEFAULT_CONCERT_PITCH_HZ,
         master_tuning_hz: float = DEFAULT_CONCERT_PITCH_HZ,
@@ -306,24 +345,36 @@ class HarmonicMatchViewModel:
         split_vocal_clip_id: str | None = None,
         split_companion_clip_ids: tuple[str, ...] = (),
         split_already_locked: bool = False,
+        split_vocal_source_key: CamelotKey | None = None,
+        split_companion_source_key: CamelotKey | None = None,
     ) -> HarmonicMatchBadgeState:
         """Compute an immutable :class:`HarmonicMatchBadgeState` from keys & tuning."""
         pitch = PitchShiftSpec() if current_pitch_shift is None else current_pitch_shift
         detuning_cents = tuning_offset_cents(source_tuning_hz, DEFAULT_CONCERT_PITCH_HZ)
         comp_cents = 1200.0 * math.log2(master_tuning_hz / source_tuning_hz)
-        cur_tier = CamelotKey.classify_vocal_shift(pitch.semitone_interval)
-        cur_formant_mandatory = selected_is_vocal and abs(pitch.semitone_interval) >= 3
+        musical_shift = _musical_semitone_interval(pitch, source_tuning_hz, master_tuning_hz)
+        cur_tier = CamelotKey.classify_vocal_shift(musical_shift)
+        cur_formant_mandatory = selected_is_vocal and (
+            abs(musical_shift) >= 3 or abs(pitch.semitone_interval) >= 3
+        )
 
-        if source_key is None or target_key is None:
-            src_not = format_key_notations(source_key) if source_key is not None else None
+        if selected_is_unpitched or source_key is None or target_key is None:
+            eff_src_key = None if selected_is_unpitched else source_key
+            src_not = format_key_notations(eff_src_key) if eff_src_key is not None else None
             tgt_not = format_key_notations(target_key) if target_key is not None else None
-            landed = source_key.transpose(pitch.semitone_interval) if source_key else None
+            landed = eff_src_key.transpose(musical_shift) if eff_src_key else None
             landed_not = format_key_notations(landed) if landed is not None else None
+            title = "UNPITCHED · DRUMS" if selected_is_unpitched else "HARMONIC MATCH · NO KEY"
+            summary = (
+                "Percussive drums stem is unpitched and excluded from harmonic transposition."
+                if selected_is_unpitched
+                else "Select a key-analyzed clip and master key to compute harmonic match."
+            )
             return HarmonicMatchBadgeState(
                 has_keys=False,
                 selected_clip_id=selected_clip_id,
-                selected_is_vocal=selected_is_vocal,
-                source_key=source_key,
+                selected_is_vocal=False if selected_is_unpitched else selected_is_vocal,
+                source_key=eff_src_key,
                 target_key=target_key,
                 source_notation=src_not,
                 target_notation=tgt_not,
@@ -332,14 +383,16 @@ class HarmonicMatchViewModel:
                 master_tuning_hz=master_tuning_hz,
                 source_detuning_cents=detuning_cents,
                 micro_tuning_compensation_cents=comp_cents,
-                current_semitone_shift=pitch.semitone_interval,
+                current_semitone_shift=musical_shift,
                 current_micro_tuning_cents=pitch.micro_tuning_cents,
                 current_applied_semitones=pitch.net_semitones,
                 current_landed_key=landed,
                 current_landed_notation=landed_not,
                 current_tier=cur_tier,
                 current_formant_preserve=pitch.formant_preserve,
-                current_formant_lock_mandatory=cur_formant_mandatory,
+                current_formant_lock_mandatory=False
+                if selected_is_unpitched
+                else cur_formant_mandatory,
                 is_currently_compatible=False,
                 solution=None,
                 recommended_compatible_shift=0,
@@ -347,14 +400,15 @@ class HarmonicMatchViewModel:
                 exact_shift=0,
                 exact_tier=VocalShiftTier.OPTIMAL,
                 split_plan=None,
-                split_vocal_clip_id=split_vocal_clip_id,
-                split_companion_clip_ids=split_companion_clip_ids,
+                split_vocal_clip_id=None if selected_is_unpitched else split_vocal_clip_id,
+                split_companion_clip_ids=() if selected_is_unpitched else split_companion_clip_ids,
                 can_apply_split=False,
                 badge_level="unassigned",
-                badge_title="HARMONIC MATCH · NO KEY",
-                badge_summary=(
-                    "Select a key-analyzed clip and master key to compute harmonic match."
-                ),
+                badge_title=title,
+                badge_summary=summary,
+                is_unpitched=selected_is_unpitched,
+                split_vocal_source_key=None,
+                split_companion_source_key=None,
             )
 
         solution = solve_camelot_transposition(
@@ -367,7 +421,7 @@ class HarmonicMatchViewModel:
         )
         src_not = format_key_notations(source_key)
         tgt_not = format_key_notations(target_key)
-        landed = source_key.transpose(pitch.semitone_interval)
+        landed = source_key.transpose(musical_shift)
         landed_not = format_key_notations(landed)
 
         # Match CamelotKey.is_harmonically_compatible() & TrackLibraryFilterProxyModel:
@@ -382,6 +436,17 @@ class HarmonicMatchViewModel:
             and split_vocal_clip_id is not None
             and len(split_companion_clip_ids) > 0
         )
+        resolved_split_v_src = split_vocal_source_key
+        resolved_split_c_src = split_companion_source_key
+        if split_plan is not None:
+            if resolved_split_v_src is None:
+                resolved_split_v_src = split_plan.vocal_landed_key.transpose(
+                    -split_plan.vocal_semitone_shift
+                )
+            if resolved_split_c_src is None:
+                resolved_split_c_src = split_plan.instrumental_landed_key.transpose(
+                    -split_plan.instrumental_semitone_shift
+                )
 
         # Determine badge visual tier:
         # - Non-vocal instrumental clips already matched to target show OPTIMAL (no vocal warning)
@@ -391,12 +456,11 @@ class HarmonicMatchViewModel:
             if not selected_is_vocal:
                 badge_level = "optimal"
                 badge_title = (
-                    f"OPTIMAL · Instrumental Matched {landed.code} "
-                    f"({pitch.semitone_interval:+d} st)"
+                    f"OPTIMAL · Instrumental Matched {landed.code} ({musical_shift:+d} st)"
                 )
                 badge_summary = (
                     f"Instrumental {src_not.camelot} ({src_not.canonical_name}) shifted "
-                    f"{pitch.semitone_interval:+d} st \u2192 {landed_not.camelot} "
+                    f"{musical_shift:+d} st \u2192 {landed_not.camelot} "
                     f"({landed_not.canonical_name}) locked to {tgt_not.camelot}."
                 )
             else:
@@ -406,21 +470,21 @@ class HarmonicMatchViewModel:
                     badge_title = f"OPTIMAL (0..±2 st · Matched {landed.code})"
                     badge_summary = (
                         f"{src_not.camelot} ({src_not.canonical_name}) shifted "
-                        f"{pitch.semitone_interval:+d} st \u2192 {landed_not.camelot} "
+                        f"{musical_shift:+d} st \u2192 {landed_not.camelot} "
                         f"({landed_not.canonical_name}) matches {tgt_not.camelot}."
                     )
                 elif display_tier is VocalShiftTier.CAUTION:
                     badge_level = "caution"
                     badge_title = "CAUTION (±3 st · Formant Lock Mandatory)"
                     badge_summary = (
-                        f"Applied {pitch.semitone_interval:+d} st to reach {landed_not.camelot}; "
+                        f"Applied {musical_shift:+d} st to reach {landed_not.camelot}; "
                         "keep Formant Preserve locked ON to prevent vocal timbre shift."
                     )
                 else:
                     badge_level = "split"
                     badge_title = "SPLIT-TRANSPOSITION RECOMMENDED (±4..±6 st)"
                     badge_summary = (
-                        f"Applied {pitch.semitone_interval:+d} st exceeds vocal safe range; "
+                        f"Applied {musical_shift:+d} st exceeds vocal safe range; "
                         "use Split-Transposition or Compatible Zone (0..±2 st)."
                     )
         else:
@@ -496,11 +560,9 @@ class HarmonicMatchViewModel:
             master_tuning_hz=master_tuning_hz,
             source_detuning_cents=detuning_cents,
             micro_tuning_compensation_cents=comp_cents,
-            current_semitone_shift=pitch.semitone_interval,
+            current_semitone_shift=musical_shift,
             current_micro_tuning_cents=pitch.micro_tuning_cents,
-            current_applied_semitones=net_semitone_shift(
-                pitch.semitone_interval, source_tuning_hz, master_tuning_hz
-            ),
+            current_applied_semitones=pitch.net_semitones,
             current_landed_key=landed,
             current_landed_notation=landed_not,
             current_tier=cur_tier,
@@ -519,6 +581,9 @@ class HarmonicMatchViewModel:
             badge_level=badge_level,
             badge_title=badge_title,
             badge_summary=badge_summary,
+            is_unpitched=False,
+            split_vocal_source_key=resolved_split_v_src,
+            split_companion_source_key=resolved_split_c_src,
         )
 
     @classmethod
@@ -545,6 +610,17 @@ class HarmonicMatchViewModel:
                 master_tuning_hz=manifest.concert_pitch_hz,
             )
 
+        if selected_clip.stem_kind is StemKind.DRUMS:
+            return cls.compute_state(
+                None,
+                manifest.master_key,
+                selected_clip_id=selected_clip.clip_id,
+                selected_is_vocal=False,
+                selected_is_unpitched=True,
+                master_tuning_hz=manifest.concert_pitch_hz,
+                current_pitch_shift=selected_clip.pitch_shift,
+            )
+
         track = tracks_by_id.get(selected_clip.track_id)
         src_key = (
             track.key_analysis.camelot
@@ -563,6 +639,8 @@ class HarmonicMatchViewModel:
         split_solution: CamelotTranspositionSolution | None = None
         split_vocal_id = split_vocal_clip.clip_id if split_vocal_clip is not None else None
         split_comp_ids = tuple(c.clip_id for c in split_companions)
+        split_v_src_key: CamelotKey | None = None
+        split_c_src_key: CamelotKey | None = None
 
         split_already_locked = False
         if split_vocal_clip is not None and split_companions:
@@ -589,6 +667,8 @@ class HarmonicMatchViewModel:
                 else manifest.concert_pitch_hz
             )
             if v_key is not None and c_key is not None:
+                split_v_src_key = v_key
+                split_c_src_key = c_key
                 split_solution = solve_camelot_transposition(
                     v_key,
                     c_key,
@@ -597,7 +677,12 @@ class HarmonicMatchViewModel:
                     master_tuning_hz=manifest.concert_pitch_hz,
                     allow_relative_neighbor=False,
                 )
-                v_landed_now = v_key.transpose(split_vocal_clip.pitch_shift.semitone_interval)
+                v_musical = _musical_semitone_interval(
+                    split_vocal_clip.pitch_shift,
+                    v_tuning,
+                    manifest.concert_pitch_hz,
+                )
+                v_landed_now = v_key.transpose(v_musical)
                 all_comp_locked = True
                 for comp_clip in split_companions:
                     comp_t = tracks_by_id.get(comp_clip.track_id)
@@ -606,10 +691,20 @@ class HarmonicMatchViewModel:
                         if comp_t is not None and comp_t.key_analysis is not None
                         else manifest.master_key
                     )
+                    comp_tuning = (
+                        comp_t.key_analysis.tuning_frequency_hz
+                        if comp_t is not None and comp_t.key_analysis is not None
+                        else manifest.concert_pitch_hz
+                    )
                     if comp_k is None:
                         all_comp_locked = False
                         break
-                    comp_landed_now = comp_k.transpose(comp_clip.pitch_shift.semitone_interval)
+                    comp_musical = _musical_semitone_interval(
+                        comp_clip.pitch_shift,
+                        comp_tuning,
+                        manifest.concert_pitch_hz,
+                    )
+                    comp_landed_now = comp_k.transpose(comp_musical)
                     if comp_landed_now.number != v_landed_now.number:
                         all_comp_locked = False
                         break
@@ -634,6 +729,8 @@ class HarmonicMatchViewModel:
             split_vocal_clip_id=split_vocal_id,
             split_companion_clip_ids=split_comp_ids,
             split_already_locked=split_already_locked,
+            split_vocal_source_key=split_v_src_key,
+            split_companion_source_key=split_c_src_key,
         )
 
     @staticmethod
@@ -677,7 +774,7 @@ class HarmonicMatchViewModel:
             if formant_preserve is None
             else bool(formant_preserve)
         )
-        if is_vocal and abs(resolved_st) >= 3:
+        if is_vocal and (abs(semitone_interval) >= 3 or abs(resolved_st) >= 3):
             eff_formant = True
 
         new_pitch = PitchShiftSpec(
@@ -1008,6 +1105,23 @@ def _build_indexed_row(item: TrackAnalysisRecord | SourceTrackRef) -> _IndexedTr
 class TrackLibraryTableModel(QtCore.QAbstractTableModel):
     """Virtualized Qt table model over multi-thousand-track DJ libraries."""
 
+    @staticmethod
+    def _dedupe_indexed_rows(
+        records: Sequence[TrackAnalysisRecord | SourceTrackRef],
+    ) -> tuple[list[_IndexedTrackRow], dict[str, int]]:
+        rows: list[_IndexedTrackRow] = []
+        sha_to_row: dict[str, int] = {}
+        for item in records:
+            indexed = _build_indexed_row(item)
+            sha = indexed.track.audio_sha256
+            existing = sha_to_row.get(sha)
+            if existing is not None:
+                rows[existing] = indexed
+            else:
+                sha_to_row[sha] = len(rows)
+                rows.append(indexed)
+        return (rows, sha_to_row)
+
     def __init__(
         self,
         records: Sequence[TrackAnalysisRecord | SourceTrackRef] = (),
@@ -1016,10 +1130,7 @@ class TrackLibraryTableModel(QtCore.QAbstractTableModel):
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._rows: list[_IndexedTrackRow] = [_build_indexed_row(r) for r in records]
-        self._sha_to_row: dict[str, int] = {
-            row.track.audio_sha256: idx for idx, row in enumerate(self._rows)
-        }
+        self._rows, self._sha_to_row = self._dedupe_indexed_rows(records)
         self._master_key: CamelotKey | None = master_key
 
     # -- Public Data & Store Management API --
@@ -1047,10 +1158,10 @@ class TrackLibraryTableModel(QtCore.QAbstractTableModel):
 
     def set_records(self, records: Sequence[TrackAnalysisRecord | SourceTrackRef]) -> int:
         """Bulk-replace all tracks using a single model reset."""
-        indexed = [_build_indexed_row(item) for item in records]
+        indexed, sha_to_row = self._dedupe_indexed_rows(records)
         self.beginResetModel()
         self._rows = indexed
-        self._sha_to_row = {row.track.audio_sha256: idx for idx, row in enumerate(self._rows)}
+        self._sha_to_row = sha_to_row
         self.endResetModel()
         return len(self._rows)
 
@@ -1583,6 +1694,7 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
         self._entries: list[ModelCatalogEntry] = []
         self._statuses: dict[str, ModelStatusKind] = {}
         self._results: dict[str, ModelVerificationResult] = {}
+        self._verified_fingerprints: dict[str, tuple[int, int]] = {}
         self.refresh_from_manager()
 
     @property
@@ -1594,6 +1706,19 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
         self._manager = manager
         self.refresh_from_manager()
 
+    def _entry_file_fingerprint(self, model_id: str) -> tuple[int, int] | None:
+        for entry in self._entries:
+            if entry.model_id == model_id:
+                dest = self._manager.models_dir / entry.filename
+                try:
+                    if dest.is_file():
+                        st = dest.stat()
+                        return (int(st.st_size), int(st.st_mtime_ns))
+                except OSError:
+                    return None
+                return None
+        return None
+
     def refresh_from_manager(self) -> None:
         """Reload permitted entries from ``ModelManager`` using fast local disk presence only."""
         entries = list(self._manager.list_models())
@@ -1602,21 +1727,33 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
             dest = self._manager.models_dir / entry.filename
             prev_status = self._statuses.get(entry.model_id)
             prev_res = self._results.get(entry.model_id)
-            if dest.is_file():
-                if dest.stat().st_size == 0:
+            try:
+                st = dest.stat() if dest.is_file() else None
+            except OSError:
+                st = None
+            if st is not None:
+                fp = (int(st.st_size), int(st.st_mtime_ns))
+                if st.st_size == 0:
                     next_statuses[entry.model_id] = ModelStatusKind.CORRUPTED
-                elif prev_status in (ModelStatusKind.VERIFIED_OK, ModelStatusKind.CORRUPTED):
+                    self._verified_fingerprints.pop(entry.model_id, None)
+                elif (
+                    prev_status in (ModelStatusKind.VERIFIED_OK, ModelStatusKind.CORRUPTED)
+                    and self._verified_fingerprints.get(entry.model_id) == fp
+                ):
                     next_statuses[entry.model_id] = prev_status
                 else:
                     next_statuses[entry.model_id] = ModelStatusKind.INSTALLED_UNVERIFIED
+                    self._verified_fingerprints.pop(entry.model_id, None)
             elif (
                 prev_status is ModelStatusKind.CORRUPTED
                 and prev_res is not None
                 and prev_res.quarantined_path is not None
             ):
                 next_statuses[entry.model_id] = ModelStatusKind.CORRUPTED
+                self._verified_fingerprints.pop(entry.model_id, None)
             else:
                 next_statuses[entry.model_id] = ModelStatusKind.NOT_INSTALLED
+                self._verified_fingerprints.pop(entry.model_id, None)
 
         self.beginResetModel()
         self._entries = entries
@@ -1646,6 +1783,14 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
     ) -> None:
         """Update one row's SHA-256 status and emit single-row ``dataChanged``."""
         self._statuses[model_id] = status
+        if status in (ModelStatusKind.VERIFIED_OK, ModelStatusKind.CORRUPTED):
+            fp = self._entry_file_fingerprint(model_id)
+            if fp is not None:
+                self._verified_fingerprints[model_id] = fp
+            else:
+                self._verified_fingerprints.pop(model_id, None)
+        else:
+            self._verified_fingerprints.pop(model_id, None)
         if result is not None:
             self._results[model_id] = result
         row_idx = self.row_for_model_id(model_id)

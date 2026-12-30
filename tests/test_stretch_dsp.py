@@ -1507,3 +1507,33 @@ def test_dense_ramp_multichannel_and_multithreaded_gil_release() -> None:
         results = [fut.result() for fut in futures]
     for result in results:
         assert np.array_equal(result, ref)
+
+
+def test_goal2_slice_a_seed_folding_and_formant_semitone_bounds() -> None:
+    """Large 64-bit seeds fold deterministically across platforms; bad formant bounds fail."""
+    sr = 48_000
+    t = np.arange(sr // 2, dtype=np.float64) / sr
+    tone = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    for big_seed in ((1 << 40) + 12345, -1, -(1 << 62)):
+        stretcher = SignalsmithStretcher(seed=big_seed)
+        out_a = stretcher.process_constant_tempo(tone, sr, source_bpm=120.0, target_bpm=126.0)
+        out_b = stretcher.process_constant_tempo(tone, sr, source_bpm=120.0, target_bpm=126.0)
+        assert np.array_equal(out_a, out_b)
+        assert np.all(np.isfinite(out_a))
+
+    # Equal modulo 2^31-1 seeds produce bit-identical output on both LP64 and LLP64 platforms
+    mod = 2_147_483_647
+    s1 = SignalsmithStretcher(seed=42).process_constant_tempo(
+        tone, sr, source_bpm=120.0, target_bpm=126.0
+    )
+    s2 = SignalsmithStretcher(seed=42 + 7 * mod).process_constant_tempo(
+        tone, sr, source_bpm=120.0, target_bpm=126.0
+    )
+    assert np.array_equal(s1, s2)
+
+    # Out-of-range formant_semitones rejected eagerly in __init__
+    with pytest.raises(AudioProcessingError, match="formant_semitones"):
+        SignalsmithStretcher(formant_semitones=120.0)
+    with pytest.raises(AudioProcessingError, match="formant_semitones"):
+        SignalsmithStretcher(formant_semitones=-100.0)

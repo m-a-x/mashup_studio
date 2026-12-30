@@ -118,6 +118,11 @@ def _require_non_empty_str(value: str, field_name: str) -> None:
         raise ContractValidationError(f"{field_name} must be a non-empty string.")
 
 
+def _require_bool(value: bool, field_name: str) -> None:
+    if not isinstance(value, bool):
+        raise ContractValidationError(f"{field_name} must be a bool, got {type(value).__name__}.")
+
+
 def _require_int(value: int, field_name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ContractValidationError(
@@ -154,7 +159,7 @@ def _require_sample_rate(sample_rate_hz: int, field_name: str = "sample_rate_hz"
 
 def _validate_schema_version(schema_version: str) -> tuple[int, int, int]:
     _require_non_empty_str(schema_version, "schema_version")
-    match = _SEMVER_RE.fullmatch(schema_version.strip())
+    match = _SEMVER_RE.fullmatch(schema_version)
     if match is None:
         raise ContractValidationError(
             f"Invalid schema_version {schema_version!r} (expected MAJOR.MINOR.PATCH)."
@@ -424,8 +429,29 @@ class ModelCheckpointRef:
     def __post_init__(self) -> None:
         _require_non_empty_str(self.model_id, "model_id")
         _require_non_empty_str(self.filename, "filename")
+        if (
+            self.filename != self.filename.strip()
+            or self.filename in {".", ".."}
+            or "/" in self.filename
+            or "\\" in self.filename
+            or ":" in self.filename
+            or "\x00" in self.filename
+            or Path(self.filename).name != self.filename
+        ):
+            raise ContractValidationError(
+                f"filename must be a pure single basename with no path separators or traversal, "
+                f"got {self.filename!r}."
+            )
         validate_sha256(self.sha256, field_name="sha256")
         _require_non_empty_str(self.code_license, "code_license")
+        if not isinstance(self.weights_tier, ModelLicenseTier):
+            raise ContractValidationError(
+                f"weights_tier must be a ModelLicenseTier, got {self.weights_tier!r}."
+            )
+        if self.attribution is not None and not isinstance(self.attribution, str):
+            raise ContractValidationError(
+                f"attribution must be a string or None, got {type(self.attribution).__name__}."
+            )
         if self.weights_tier is ModelLicenseTier.MIT_ATTRIBUTION and (
             self.attribution is None or not self.attribution.strip()
         ):
@@ -656,6 +682,12 @@ class KeyCandidate:
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.tonic, "tonic")
+        if not isinstance(self.mode, MusicalMode):
+            raise ContractValidationError(f"mode must be a MusicalMode, got {self.mode!r}.")
+        if not isinstance(self.camelot, CamelotKey):
+            raise ContractValidationError(
+                f"camelot must be a CamelotKey, got {type(self.camelot).__name__}."
+            )
         _require_range(self.strength, "strength", low=0.0, high=1.0)
         expected = CamelotKey.from_tonic_mode(self.tonic, self.mode)
         if self.camelot != expected:
@@ -682,6 +714,16 @@ class KeyAnalysis:
     runner_up: KeyCandidate | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.primary, KeyCandidate):
+            raise ContractValidationError(
+                f"primary must be a KeyCandidate, got {type(self.primary).__name__}."
+            )
+        if not isinstance(self.profile, KeyProfile):
+            raise ContractValidationError(f"profile must be a KeyProfile, got {self.profile!r}.")
+        if self.runner_up is not None and not isinstance(self.runner_up, KeyCandidate):
+            raise ContractValidationError(
+                f"runner_up must be a KeyCandidate or None, got {type(self.runner_up).__name__}."
+            )
         _require_range(self.tuning_frequency_hz, "tuning_frequency_hz", low=400.0, high=480.0)
         _require_range(self.detuning_cents, "detuning_cents", low=-200.0, high=200.0)
         expected_cents = tuning_offset_cents(self.tuning_frequency_hz)
@@ -740,6 +782,7 @@ class BeatMarker:
         _require_int(self.bar_index, "bar_index")
         if self.bar_index < 0:
             raise ContractValidationError(f"bar_index must be >= 0, got {self.bar_index}.")
+        _require_bool(self.is_downbeat, "is_downbeat")
         if self.is_downbeat != (self.beat_in_bar == 1):
             raise ContractValidationError(
                 "is_downbeat must be True if and only if beat_in_bar == 1."
@@ -758,6 +801,7 @@ class WarpAnchor:
     def __post_init__(self) -> None:
         _require_int(self.source_frame, "source_frame")
         _require_int(self.target_frame, "target_frame")
+        _require_bool(self.pinned, "pinned")
         if self.source_frame < 0:
             raise ContractValidationError(f"source_frame must be >= 0, got {self.source_frame}.")
         if self.target_frame < 0:
@@ -765,9 +809,16 @@ class WarpAnchor:
 
 
 def _validate_monotonic_warp_anchors(anchors: tuple[WarpAnchor, ...], field_name: str) -> None:
+    raw_anchors: object = anchors
+    if isinstance(raw_anchors, (str, bytes)) or not isinstance(raw_anchors, Sequence):
+        raise ContractValidationError(f"{field_name} must be a sequence of WarpAnchor.")
     prev_source = -1
     prev_target = -1
     for idx, anchor in enumerate(anchors):
+        if not isinstance(anchor, WarpAnchor):
+            raise ContractValidationError(
+                f"{field_name}[{idx}] must be a WarpAnchor, got {type(anchor).__name__}."
+            )
         if anchor.source_frame <= prev_source:
             raise ContractValidationError(
                 f"{field_name}[{idx}].source_frame ({anchor.source_frame}) "
@@ -814,12 +865,24 @@ class BeatGrid:
                 f"got {self.first_downbeat_frame}."
             )
         _require_int(self.slip_offset_frames, "slip_offset_frames")
+        if not isinstance(self.range_preset, BpmRangePreset):
+            raise ContractValidationError(
+                f"range_preset must be a BpmRangePreset, got {self.range_preset!r}."
+            )
+        _require_bool(self.is_variable_tempo, "is_variable_tempo")
 
+        raw_beats: object = self.beats
+        if isinstance(raw_beats, (str, bytes)) or not isinstance(raw_beats, Sequence):
+            raise ContractValidationError("beats must be a sequence of BeatMarker.")
         prev_time = -1.0
         prev_frame = -1
         prev_bar = -1
         first_seen_downbeat: int | None = None
         for idx, beat in enumerate(self.beats):
+            if not isinstance(beat, BeatMarker):
+                raise ContractValidationError(
+                    f"beats[{idx}] must be a BeatMarker, got {type(beat).__name__}."
+                )
             if beat.beat_in_bar > self.beats_per_bar:
                 raise ContractValidationError(
                     f"beats[{idx}].beat_in_bar ({beat.beat_in_bar}) exceeds "
@@ -876,6 +939,8 @@ class PhraseSegment:
     snapped_to_downbeat: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.label, PhraseLabel):
+            raise ContractValidationError(f"label must be a PhraseLabel, got {self.label!r}.")
         _require_range(self.start_seconds, "start_seconds", low=0.0)
         _require_finite_float(self.end_seconds, "end_seconds")
         if self.end_seconds <= self.start_seconds:
@@ -899,6 +964,7 @@ class PhraseSegment:
                 f"end_bar ({self.end_bar}) must be >= start_bar ({self.start_bar})."
             )
         _require_range(self.confidence, "confidence", low=0.0, high=1.0)
+        _require_bool(self.snapped_to_downbeat, "snapped_to_downbeat")
 
     @property
     def duration_seconds(self) -> float:
@@ -938,12 +1004,23 @@ class StemSeparationParams:
         _require_int(self.overlap, "overlap")
         if self.overlap < 1:
             raise ContractValidationError(f"overlap must be >= 1, got {self.overlap}.")
+        _require_bool(self.two_stage_dry_vocal, "two_stage_dry_vocal")
+        _require_bool(self.phase_exact_subtraction, "phase_exact_subtraction")
+        _require_bool(self.bleed_gate_enabled, "bleed_gate_enabled")
+        raw_extra: object = self.extra_options
+        if isinstance(raw_extra, (str, bytes)) or not isinstance(raw_extra, Sequence):
+            raise ContractValidationError("extra_options must be a sequence of (key, value) pairs.")
         seen_keys: set[str] = set()
         prev_key: str | None = None
         for idx, item in enumerate(self.extra_options):
-            if len(item) != 2:
+            raw_item: object = item
+            if (
+                isinstance(raw_item, (str, bytes))
+                or not isinstance(raw_item, Sequence)
+                or len(raw_item) != 2
+            ):
                 raise ContractValidationError(f"extra_options[{idx}] must be a (key, value) pair.")
-            key, val = item
+            key, val = raw_item[0], raw_item[1]
             _require_non_empty_str(key, f"extra_options[{idx}].key")
             if not isinstance(val, str):
                 raise ContractValidationError(f"extra_options[{idx}].value must be a string.")
@@ -985,6 +1062,12 @@ class StemCacheKey:
 
     def __post_init__(self) -> None:
         validate_sha256(self.source_audio_sha256, field_name="source_audio_sha256")
+        if not isinstance(self.stem_kind, StemKind):
+            raise ContractValidationError(f"stem_kind must be a StemKind, got {self.stem_kind!r}.")
+        if not isinstance(self.params, StemSeparationParams):
+            raise ContractValidationError(
+                f"params must be a StemSeparationParams, got {type(self.params).__name__}."
+            )
         _require_int(self.cache_schema_version, "cache_schema_version")
         if self.cache_schema_version < 1:
             raise ContractValidationError(
@@ -1035,6 +1118,7 @@ class PitchShiftSpec:
                 f"got {self.semitone_interval}."
             )
         _require_range(self.micro_tuning_cents, "micro_tuning_cents", low=-100.0, high=100.0)
+        _require_bool(self.formant_preserve, "formant_preserve")
         _require_range(self.formant_base_hz, "formant_base_hz", low=0.0, high=2_000.0)
         _require_range(self.tonality_limit_hz, "tonality_limit_hz", low=100.0, high=24_000.0)
 
@@ -1065,6 +1149,14 @@ class StretchCacheKey:
     def __post_init__(self) -> None:
         validate_sha256(self.stem_cache_digest, field_name="stem_cache_digest")
         _require_sample_rate(self.sample_rate_hz)
+        if not isinstance(self.quality_mode, StretchQualityMode):
+            raise ContractValidationError(
+                f"quality_mode must be a StretchQualityMode, got {self.quality_mode!r}."
+            )
+        if not isinstance(self.pitch_shift, PitchShiftSpec):
+            raise ContractValidationError(
+                f"pitch_shift must be a PitchShiftSpec, got {type(self.pitch_shift).__name__}."
+            )
         _require_int(self.cache_schema_version, "cache_schema_version")
         if self.cache_schema_version < 1:
             raise ContractValidationError(
@@ -1171,6 +1263,10 @@ class MipmapPyramidHeader:
                 f"format_version must be >= 1, got {self.format_version}."
             )
         validate_sha256(self.source_digest, field_name="source_digest")
+        if not isinstance(self.stem_kind, StemKind):
+            raise ContractValidationError(f"stem_kind must be a StemKind, got {self.stem_kind!r}.")
+        if not isinstance(self.dtype, MipmapDType):
+            raise ContractValidationError(f"dtype must be a MipmapDType, got {self.dtype!r}.")
         _require_sample_rate(self.sample_rate_hz)
         _require_int(self.total_frames, "total_frames")
         if self.total_frames <= 0:
@@ -1195,12 +1291,21 @@ class MipmapPyramidHeader:
                 f"Crossover frequencies must satisfy 0 < low ({self.low_crossover_hz}) "
                 f"< high ({self.high_crossover_hz}) < Nyquist ({nyquist_hz})."
             )
-        if not self.levels:
+        raw_levels: object = self.levels
+        if (
+            isinstance(raw_levels, (str, bytes))
+            or not isinstance(raw_levels, Sequence)
+            or not self.levels
+        ):
             raise ContractValidationError("levels must contain at least one MipmapLevelHeader.")
 
         bytes_per_bucket = self.summary_channels * self.dtype.byte_width
         expected_offset = 0
         for idx, level in enumerate(self.levels):
+            if not isinstance(level, MipmapLevelHeader):
+                raise ContractValidationError(
+                    f"levels[{idx}] must be a MipmapLevelHeader, got {type(level).__name__}."
+                )
             if level.level_index != idx:
                 raise ContractValidationError(
                     f"levels[{idx}].level_index must be {idx}, got {level.level_index}."
@@ -1211,7 +1316,7 @@ class MipmapPyramidHeader:
                     f"levels[{idx}].frames_per_bucket must be {expected_frames}, "
                     f"got {level.frames_per_bucket}."
                 )
-            expected_buckets = math.ceil(self.total_frames / expected_frames)
+            expected_buckets = (self.total_frames + expected_frames - 1) // expected_frames
             if level.bucket_count != expected_buckets:
                 raise ContractValidationError(
                     f"levels[{idx}].bucket_count must be {expected_buckets}, "
@@ -1263,13 +1368,15 @@ class MipmapPyramidHeader:
             raise ContractValidationError(
                 f"base_bucket_frames must be a positive power of two, got {base_bucket_frames}."
             )
+        if not isinstance(dtype, MipmapDType):
+            raise ContractValidationError(f"dtype must be a MipmapDType, got {dtype!r}.")
 
         bytes_per_bucket = MIPMAP_SUMMARY_CHANNELS * dtype.byte_width
         levels: list[MipmapLevelHeader] = []
         offset = 0
         for idx in range(num_levels):
             frames_per_bucket = base_bucket_frames * (1 << idx)
-            bucket_count = math.ceil(total_frames / frames_per_bucket)
+            bucket_count = (total_frames + frames_per_bucket - 1) // frames_per_bucket
             byte_length = bucket_count * bytes_per_bucket
             levels.append(
                 MipmapLevelHeader(
@@ -1345,6 +1452,9 @@ class IsolatorSettings:
         _require_range(self.low_gain_db, "low_gain_db", low=MIN_GAIN_DB, high=MAX_GAIN_DB)
         _require_range(self.mid_gain_db, "mid_gain_db", low=MIN_GAIN_DB, high=MAX_GAIN_DB)
         _require_range(self.high_gain_db, "high_gain_db", low=MIN_GAIN_DB, high=MAX_GAIN_DB)
+        _require_bool(self.low_kill, "low_kill")
+        _require_bool(self.mid_kill, "mid_kill")
+        _require_bool(self.high_kill, "high_kill")
         _require_finite_float(self.low_crossover_hz, "low_crossover_hz")
         _require_finite_float(self.high_crossover_hz, "high_crossover_hz")
         if not (20.0 <= self.low_crossover_hz < self.high_crossover_hz <= 20_000.0):
@@ -1352,6 +1462,7 @@ class IsolatorSettings:
                 f"Isolator crossovers must satisfy 20 <= low ({self.low_crossover_hz}) "
                 f"< high ({self.high_crossover_hz}) <= 20000."
             )
+        _require_bool(self.high_pass_enabled, "high_pass_enabled")
         _require_range(self.high_pass_hz, "high_pass_hz", low=20.0, high=1_000.0)
         _require_range(self.vocal_pocket_carve_db, "vocal_pocket_carve_db", low=-12.0, high=0.0)
 
@@ -1399,6 +1510,8 @@ class CueMarker:
         _require_non_empty_str(self.cue_id, "cue_id")
         _require_non_empty_str(self.label, "label")
         _require_range(self.position_beats, "position_beats", low=0.0)
+        if not isinstance(self.kind, CueKind):
+            raise ContractValidationError(f"kind must be a CueKind, got {self.kind!r}.")
         if not isinstance(self.color_hex, str) or not _COLOR_HEX_RE.fullmatch(self.color_hex):
             raise ContractValidationError(
                 f"color_hex must be a #RRGGBB hex string, got {self.color_hex!r}."
@@ -1457,6 +1570,10 @@ class SourceTrackRef:
         _require_range(self.loudness_range_lu, "loudness_range_lu", low=0.0)
 
         if self.beat_grid is not None:
+            if not isinstance(self.beat_grid, BeatGrid):
+                raise ContractValidationError(
+                    f"beat_grid must be a BeatGrid or None, got {type(self.beat_grid).__name__}."
+                )
             if self.beat_grid.sample_rate_hz != self.sample_rate_hz:
                 raise ContractValidationError(
                     "beat_grid.sample_rate_hz must match track.sample_rate_hz."
@@ -1465,10 +1582,22 @@ class SourceTrackRef:
                 raise ContractValidationError(
                     "beat_grid.total_frames must match track.duration_frames."
                 )
+        if self.key_analysis is not None and not isinstance(self.key_analysis, KeyAnalysis):
+            raise ContractValidationError(
+                "key_analysis must be a KeyAnalysis or None, "
+                f"got {type(self.key_analysis).__name__}."
+            )
 
+        raw_phrases: object = self.phrases
+        if isinstance(raw_phrases, (str, bytes)) or not isinstance(raw_phrases, Sequence):
+            raise ContractValidationError("phrases must be a sequence of PhraseSegment.")
         prev_end = 0
         prev_end_seconds = 0.0
         for idx, phrase in enumerate(self.phrases):
+            if not isinstance(phrase, PhraseSegment):
+                raise ContractValidationError(
+                    f"phrases[{idx}] must be a PhraseSegment, got {type(phrase).__name__}."
+                )
             if phrase.start_frame < prev_end:
                 raise ContractValidationError(
                     f"phrases[{idx}] overlaps or precedes previous phrase "
@@ -1491,9 +1620,20 @@ class SourceTrackRef:
 def _validate_increasing_beats(
     points: Sequence[TempoAutomationPoint | GainEnvelopePoint | IsolatorEnvelopePoint],
     field_name: str,
+    expected_type: type[TempoAutomationPoint | GainEnvelopePoint | IsolatorEnvelopePoint],
 ) -> None:
+    raw_points: object = points
+    if isinstance(raw_points, (str, bytes)) or not isinstance(raw_points, Sequence):
+        raise ContractValidationError(
+            f"{field_name} must be a sequence of {expected_type.__name__}."
+        )
     prev = -1.0
     for idx, point in enumerate(points):
+        if not isinstance(point, expected_type):
+            raise ContractValidationError(
+                f"{field_name}[{idx}] must be a {expected_type.__name__}, "
+                f"got {type(point).__name__}."
+            )
         if point.position_beats <= prev:
             raise ContractValidationError(
                 f"{field_name}[{idx}].position_beats ({point.position_beats}) "
@@ -1525,6 +1665,8 @@ class StemClip:
     def __post_init__(self) -> None:
         _require_non_empty_str(self.clip_id, "clip_id")
         _require_non_empty_str(self.track_id, "track_id")
+        if not isinstance(self.stem_kind, StemKind):
+            raise ContractValidationError(f"stem_kind must be a StemKind, got {self.stem_kind!r}.")
         _require_int(self.source_in_frame, "source_in_frame")
         _require_int(self.source_out_frame, "source_out_frame")
         _require_int(self.timeline_offset_frames, "timeline_offset_frames")
@@ -1541,15 +1683,40 @@ class StemClip:
             raise ContractValidationError(
                 f"timeline_offset_frames must be >= 0, got {self.timeline_offset_frames}."
             )
-        _require_range(self.gain_db, "gain_db", low=MIN_GAIN_DB, high=MAX_GAIN_DB)
-        if self.stem_cache_key is not None and self.stem_cache_key.stem_kind is not self.stem_kind:
+        if not isinstance(self.pitch_shift, PitchShiftSpec):
             raise ContractValidationError(
-                f"stem_cache_key.stem_kind ({self.stem_cache_key.stem_kind.value}) "
-                f"must match clip.stem_kind ({self.stem_kind.value})."
+                f"pitch_shift must be a PitchShiftSpec, got {type(self.pitch_shift).__name__}."
             )
+        _require_range(self.gain_db, "gain_db", low=MIN_GAIN_DB, high=MAX_GAIN_DB)
+        _require_bool(self.muted, "muted")
+        _require_bool(self.solo, "solo")
+        if not isinstance(self.isolator, IsolatorSettings):
+            raise ContractValidationError(
+                f"isolator must be an IsolatorSettings, got {type(self.isolator).__name__}."
+            )
+        if self.stem_cache_key is not None:
+            if not isinstance(self.stem_cache_key, StemCacheKey):
+                raise ContractValidationError(
+                    "stem_cache_key must be a StemCacheKey or None, "
+                    f"got {type(self.stem_cache_key).__name__}."
+                )
+            if self.stem_cache_key.stem_kind is not self.stem_kind:
+                raise ContractValidationError(
+                    f"stem_cache_key.stem_kind ({self.stem_cache_key.stem_kind.value}) "
+                    f"must match clip.stem_kind ({self.stem_kind.value})."
+                )
         _validate_monotonic_warp_anchors(self.time_map, "time_map")
-        _validate_increasing_beats(self.gain_envelope, "gain_envelope")
-        _validate_increasing_beats(self.isolator_envelope, "isolator_envelope")
+        clip_span_frames = self.source_out_frame - self.source_in_frame
+        for idx, anchor in enumerate(self.time_map):
+            if anchor.source_frame > clip_span_frames:
+                raise ContractValidationError(
+                    f"time_map[{idx}].source_frame ({anchor.source_frame}) exceeds clip "
+                    f"source span ({clip_span_frames})."
+                )
+        _validate_increasing_beats(self.gain_envelope, "gain_envelope", GainEnvelopePoint)
+        _validate_increasing_beats(
+            self.isolator_envelope, "isolator_envelope", IsolatorEnvelopePoint
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1575,20 +1742,43 @@ class MashupProjectManifest:
         _require_non_empty_str(self.project_id, "project_id")
         _require_non_empty_str(self.title, "title")
         _validate_schema_version(self.schema_version)
+        if not isinstance(self.license_track, LicenseTrack):
+            raise ContractValidationError(
+                f"license_track must be a LicenseTrack, got {self.license_track!r}."
+            )
         _require_sample_rate(self.sample_rate_hz)
         _require_range(self.master_bpm, "master_bpm", low=MIN_BPM, high=MAX_BPM)
+        if self.master_key is not None and not isinstance(self.master_key, CamelotKey):
+            raise ContractValidationError(
+                f"master_key must be a CamelotKey or None, got {self.master_key!r}."
+            )
         _require_range(self.concert_pitch_hz, "concert_pitch_hz", low=400.0, high=480.0)
         _require_range(self.mixing_reference_lufs, "mixing_reference_lufs", low=-30.0, high=-6.0)
-        _validate_increasing_beats(self.tempo_automation, "tempo_automation")
+        _require_bool(self.mono_club_check, "mono_club_check")
+        _validate_increasing_beats(self.tempo_automation, "tempo_automation", TempoAutomationPoint)
 
+        raw_tracks: object = self.tracks
+        if isinstance(raw_tracks, (str, bytes)) or not isinstance(raw_tracks, Sequence):
+            raise ContractValidationError("tracks must be a sequence of SourceTrackRef.")
         tracks_by_id: dict[str, SourceTrackRef] = {}
-        for track in self.tracks:
+        for idx, track in enumerate(self.tracks):
+            if not isinstance(track, SourceTrackRef):
+                raise ContractValidationError(
+                    f"tracks[{idx}] must be a SourceTrackRef, got {type(track).__name__}."
+                )
             if track.track_id in tracks_by_id:
                 raise ContractValidationError(f"Duplicate track_id: {track.track_id!r}.")
             tracks_by_id[track.track_id] = track
 
+        raw_clips: object = self.clips
+        if isinstance(raw_clips, (str, bytes)) or not isinstance(raw_clips, Sequence):
+            raise ContractValidationError("clips must be a sequence of StemClip.")
         seen_clip_ids: set[str] = set()
-        for clip in self.clips:
+        for idx, clip in enumerate(self.clips):
+            if not isinstance(clip, StemClip):
+                raise ContractValidationError(
+                    f"clips[{idx}] must be a StemClip, got {type(clip).__name__}."
+                )
             if clip.clip_id in seen_clip_ids:
                 raise ContractValidationError(f"Duplicate clip_id: {clip.clip_id!r}.")
             seen_clip_ids.add(clip.clip_id)
@@ -1618,8 +1808,15 @@ class MashupProjectManifest:
                     f"({effective_nyquist_hz})."
                 )
 
+        raw_cues: object = self.cue_markers
+        if isinstance(raw_cues, (str, bytes)) or not isinstance(raw_cues, Sequence):
+            raise ContractValidationError("cue_markers must be a sequence of CueMarker.")
         seen_cue_ids: set[str] = set()
-        for cue in self.cue_markers:
+        for idx, cue in enumerate(self.cue_markers):
+            if not isinstance(cue, CueMarker):
+                raise ContractValidationError(
+                    f"cue_markers[{idx}] must be a CueMarker, got {type(cue).__name__}."
+                )
             if cue.cue_id in seen_cue_ids:
                 raise ContractValidationError(f"Duplicate cue_id: {cue.cue_id!r}.")
             seen_cue_ids.add(cue.cue_id)
@@ -1713,9 +1910,17 @@ class MashupProjectManifest:
 
     @classmethod
     def from_json(cls, payload: str) -> MashupProjectManifest:
-        """Parse and validate a JSON string into a MashupProjectManifest."""
+        """Parse and validate a strict RFC 8259 JSON string into a MashupProjectManifest."""
+
+        def _reject_non_rfc_constant(token: str) -> object:
+            raise ManifestSerializationError(
+                f"Non-RFC-8259 JSON constant {token!r} is not allowed in .mashup manifests."
+            )
+
         try:
-            parsed = json.loads(payload)
+            parsed = json.loads(payload, parse_constant=_reject_non_rfc_constant)
+        except ManifestSerializationError:
+            raise
         except (TypeError, json.JSONDecodeError) as err:
             raise ManifestSerializationError(f"Malformed .mashup JSON: {err}") from err
         if not isinstance(parsed, Mapping):

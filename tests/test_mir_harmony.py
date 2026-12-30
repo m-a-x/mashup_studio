@@ -1244,3 +1244,82 @@ def test_storage_v1_to_v2_migration_source_path_lufs_and_strict_camelot_filter(
         assert matched_codes == {"7A", "8A", "8B", "9A"}
         assert "7B" not in matched_codes
         assert "9B" not in matched_codes
+
+
+def test_goal2_slice_a_storage_validation_and_corrupted_schema_version(tmp_path: Path) -> None:
+    """Storage rejects bad types in update_analysis and wraps non-int schema version errors."""
+    from typing import Any
+
+    db_file = tmp_path / "hardening.sqlite3"
+    with TrackAnalysisStore(db_path=db_file) as store:
+        trk = _make_sample_track(tag="strict", bpm=128.0, camelot_code="8A")
+        store.upsert_track(trk)
+
+        bad_phrases: Any = None
+        with pytest.raises(ContractValidationError, match="phrases"):
+            store.update_analysis(trk.audio_sha256, phrases=bad_phrases)
+        bad_str_phrases: Any = "not-a-phrase-list"
+        with pytest.raises(ContractValidationError, match="phrases"):
+            store.update_analysis(trk.audio_sha256, phrases=bad_str_phrases)
+        bad_grid: Any = {"not": "a grid"}
+        with pytest.raises(ContractValidationError, match="beat_grid"):
+            store.update_analysis(trk.audio_sha256, beat_grid=bad_grid)
+        bad_key: Any = "8A"
+        with pytest.raises(ContractValidationError, match="key_analysis"):
+            store.update_analysis(trk.audio_sha256, key_analysis=bad_key)
+
+    # Corrupt schema_migrations.version with a non-integer string and verify CacheIntegrityError
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("DROP TABLE schema_migrations;")
+        conn.execute(
+            "CREATE TABLE schema_migrations ("
+            "version TEXT, applied_at_utc TEXT NOT NULL, description TEXT NOT NULL);"
+        )
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES ('corrupted-ver', '2026-01-01', 'corrupt');"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(CacheIntegrityError, match="schema_migrations"):
+        TrackAnalysisStore(db_path=db_file)
+
+
+def test_l1_hpcp_parameter_validation_and_non_finite_fold_rejection() -> None:
+    """L-1: compute_hpcp_36 validates parameters and fold_hpcp_36_to_12 rejects NaN/Inf cleanly."""
+    import warnings
+
+    sr = 48_000
+    t = np.arange(sr // 4, dtype=np.float64) / float(sr)
+    tone = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    # Invalid compute_hpcp_36 parameters raise ContractValidationError
+    with pytest.raises(ContractValidationError, match="min_freq_hz"):
+        compute_hpcp_36(tone, sr, min_freq_hz=0.0)
+    with pytest.raises(ContractValidationError, match="max_freq_hz"):
+        compute_hpcp_36(tone, sr, max_freq_hz=-100.0)
+    with pytest.raises(ContractValidationError, match="window_semitones"):
+        compute_hpcp_36(tone, sr, window_semitones=0.0)
+    with pytest.raises(ContractValidationError, match="window_semitones"):
+        compute_hpcp_36(tone, sr, window_semitones=True)
+    with pytest.raises(ContractValidationError, match="num_harmonics"):
+        compute_hpcp_36(tone, sr, num_harmonics=0)
+    with pytest.raises(ContractValidationError, match="num_harmonics"):
+        compute_hpcp_36(tone, sr, num_harmonics=True)
+    with pytest.raises(ContractValidationError, match="harmonic_decay"):
+        compute_hpcp_36(tone, sr, harmonic_decay=0.0)
+    with pytest.raises(ContractValidationError, match="harmonic_decay"):
+        compute_hpcp_36(tone, sr, harmonic_decay=1.2)
+    with pytest.raises(ContractValidationError, match="harmonic_decay"):
+        compute_hpcp_36(tone, sr, harmonic_decay=float("nan"))
+
+    # Non-finite 36-bin HPCP vectors raise AudioProcessingError with zero RuntimeWarning
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_hpcp = np.ones(36, dtype=np.float64)
+        bad_hpcp[5] = bad_val
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(AudioProcessingError, match="NaN or Inf"):
+                fold_hpcp_36_to_12(bad_hpcp)

@@ -189,9 +189,11 @@ class SignalsmithStretcher:
             isinstance(formant_semitones, bool)
             or not isinstance(formant_semitones, (int, float))
             or not math.isfinite(formant_semitones)
+            or not (-96.0 <= float(formant_semitones) <= 96.0)
         ):
             raise AudioProcessingError(
-                f"formant_semitones must be a finite number, got {formant_semitones!r}."
+                f"formant_semitones must be a finite number in [-96.0, 96.0], "
+                f"got {formant_semitones!r}."
             )
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise AudioProcessingError(f"seed must be an integer, got {seed!r}.")

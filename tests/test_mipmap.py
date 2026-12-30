@@ -1623,3 +1623,283 @@ def test_background_mipmap_worker_downmixes_6ch_wav_and_decodes_m4a_via_ffmpeg(
             ) as mm_m4a:
                 assert mm_m4a.header.total_frames > 0
                 assert float(np.max(mm_m4a.level_view(0)[:, MIPMAP_CHANNEL_MAX])) > 0.05
+
+
+# ---------------------------------------------------------------------------
+# 10. Goal 2 Slice C Forensic Remediation Regression Tests (C7, C9, M5-M7, L8)
+# ---------------------------------------------------------------------------
+
+
+def test_c7_midstream_soundfile_error_raises_instead_of_double_feeding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C7: Mid-stream SoundFile decode error after >=1 block raises AudioProcessingError."""
+    import mashup_studio.mipmap as mipmap_mod
+
+    sr = 48_000
+    wav_path = tmp_path / "corrupt_midstream.wav"
+    sf.write(wav_path, _sine(440.0, 2_048, sr, amplitude=0.5), sr, subtype="FLOAT")
+
+    real_sf_cls = sf.SoundFile
+    decode_fallback_called = False
+
+    class _MidstreamFailSoundFile:
+        def __init__(self, path: str, mode: str = "r") -> None:
+            self._inner = real_sf_cls(path, mode=mode)
+            self.samplerate = self._inner.samplerate
+            self.channels = self._inner.channels
+            self.frames = self._inner.frames
+
+        def __enter__(self) -> _MidstreamFailSoundFile:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
+        def blocks(
+            self,
+            blocksize: int = 1024,
+            dtype: str = "float32",
+            always_2d: bool = True,
+        ) -> object:
+            it = self._inner.blocks(
+                blocksize=blocksize,
+                dtype="float32" if dtype == "float32" else "float64",
+                always_2d=always_2d,
+            )
+            yield next(it)
+            raise RuntimeError("simulated mid-stream libsndfile corrupt frame")
+
+    def _fail_if_fallback(*_args: object, **_kwargs: object) -> object:
+        nonlocal decode_fallback_called
+        decode_fallback_called = True
+        raise AssertionError("decode_audio_file fallback must NOT run after partial feed")
+
+    monkeypatch.setattr(sf, "SoundFile", _MidstreamFailSoundFile)
+    monkeypatch.setattr(mipmap_mod, "decode_audio_file", _fail_if_fallback)
+
+    acc = StreamingBesselRgbAccumulator(sample_rate_hz=sr)
+    with pytest.raises(AudioProcessingError, match="Mid-stream"):
+        mipmap_mod._stream_source_into_accumulator(
+            wav_path,
+            source_format=MipmapSourceFormat.SOUNDFILE,
+            sample_rate_hz=sr,
+            raw_channels=2,
+            chunk_frames=512,
+            accumulator=acc,
+            progress_callback=lambda _p, _t: None,
+        )
+    assert decode_fallback_called is False
+    assert acc.total_frames == 512
+
+
+def test_c9_l8_untrusted_msmp_recursion_overflow_and_fstat_truncation(tmp_path: Path) -> None:
+    """C9 & L8: Crafted .msmp headers with deep nesting or >=1024 levels fail safely."""
+    import json
+
+    from mashup_studio.contracts import MIPMAP_FORMAT_VERSION
+    from mashup_studio.mipmap import (
+        _MAGIC_BYTES,
+        _PREAMBLE_STRUCT,
+        _PREAMBLE_TOTAL_SIZE,
+        _align_up,
+    )
+
+    def _pack_msmp(header_bytes: bytes, payload: bytes = b"") -> Path:
+        json_len = len(header_bytes)
+        payload_offset = _align_up(_PREAMBLE_TOTAL_SIZE + json_len, MIPMAP_PAYLOAD_ALIGNMENT)
+        padding = b"\x00" * (payload_offset - (_PREAMBLE_TOTAL_SIZE + json_len))
+        preamble_prefix = _PREAMBLE_STRUCT.pack(
+            _MAGIC_BYTES,
+            MIPMAP_FORMAT_VERSION,
+            0,
+            payload_offset,
+            len(payload),
+            json_len,
+            0,
+        )
+        digest = hashlib.sha256(preamble_prefix + header_bytes + padding).digest()
+        out = tmp_path / f"crafted_{hashlib.sha256(header_bytes).hexdigest()[:8]}.msmp"
+        out.write_bytes(preamble_prefix + digest + header_bytes + padding + payload)
+        return out
+
+    # 1. Deeply nested JSON -> RecursionError converted to CacheIntegrityError
+    nested = (b"[" * 10_000) + (b"]" * 10_000)
+    p_nested = _pack_msmp(nested)
+    with pytest.raises(CacheIntegrityError, match="Corrupted mipmap JSON"):
+        read_mipmap_header(p_nested)
+
+    # 2. >= 1024 levels -> OverflowError / cap converted to CacheIntegrityError
+    huge_levels = [
+        {
+            "level_index": i,
+            "frames_per_bucket": 64,
+            "bucket_count": 1,
+            "byte_offset": i * 24,
+            "byte_length": 24,
+        }
+        for i in range(1_050)
+    ]
+    raw_1050 = json.dumps(
+        {
+            "format_version": MIPMAP_FORMAT_VERSION,
+            "source_digest": SAMPLE_SHA_A,
+            "stem_kind": StemKind.FULL_MIX.value,
+            "sample_rate_hz": 48_000,
+            "total_frames": 64,
+            "base_bucket_frames": 64,
+            "summary_channels": MIPMAP_SUMMARY_CHANNELS,
+            "dtype": MipmapDType.FLOAT32.value,
+            "low_crossover_hz": MIPMAP_BAND_LOW_CROSSOVER_HZ,
+            "high_crossover_hz": MIPMAP_BAND_HIGH_CROSSOVER_HZ,
+            "levels": huge_levels,
+            "payload_sha256": hashlib.sha256(b"").hexdigest(),
+        }
+    ).encode("utf-8")
+    p_1050 = _pack_msmp(raw_1050)
+    with pytest.raises(CacheIntegrityError):
+        read_mipmap_header(p_1050)
+
+    # 3. Excessive total_frames (> 2^50) rejected as CacheIntegrityError
+    raw_huge_frames = json.dumps(
+        {
+            "format_version": MIPMAP_FORMAT_VERSION,
+            "source_digest": SAMPLE_SHA_A,
+            "stem_kind": StemKind.FULL_MIX.value,
+            "sample_rate_hz": 48_000,
+            "total_frames": 1 << 60,
+            "base_bucket_frames": 64,
+            "summary_channels": MIPMAP_SUMMARY_CHANNELS,
+            "dtype": MipmapDType.FLOAT32.value,
+            "low_crossover_hz": MIPMAP_BAND_LOW_CROSSOVER_HZ,
+            "high_crossover_hz": MIPMAP_BAND_HIGH_CROSSOVER_HZ,
+            "levels": [
+                {
+                    "level_index": 0,
+                    "frames_per_bucket": 64,
+                    "bucket_count": 1,
+                    "byte_offset": 0,
+                    "byte_length": 24,
+                }
+            ],
+            "payload_sha256": hashlib.sha256(b"\x00" * 24).hexdigest(),
+        }
+    ).encode("utf-8")
+    p_huge = _pack_msmp(raw_huge_frames, payload=b"\x00" * 24)
+    with pytest.raises(CacheIntegrityError):
+        read_mipmap_header(p_huge)
+
+    # 4. L8: Truncated file caught via fstat inside open file descriptor
+    builder = BesselRgbMipmapBuilder()
+    valid_path = tmp_path / "valid_for_trunc.msmp"
+    builder.build_to_file(
+        _sine(440.0, 1_024, 48_000),
+        valid_path,
+        source_digest=SAMPLE_SHA_A,
+        stem_kind=StemKind.FULL_MIX,
+        sample_rate_hz=48_000,
+    )
+    trunc_path = tmp_path / "truncated.msmp"
+    trunc_path.write_bytes(valid_path.read_bytes()[:-16])
+    with pytest.raises(CacheIntegrityError, match="truncated"):
+        read_mipmap_header(trunc_path)
+
+
+def test_m5_m6_m7_quota_lock_prewrite_check_and_job_handle_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5, M6, M7: Windows lock stays 1 B, pre-write quota preserves cache, proc handles closed."""
+    import importlib
+    import types
+
+    import mashup_studio.mipmap as mipmap_mod
+
+    # M5: Simulated Windows msvcrt branch does NOT append extra NUL bytes across repeated locks
+    real_import = importlib.import_module
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=0,
+        locking=lambda _fd, _mode, _nbytes: None,
+    )
+
+    def _win_import(name: str, package: str | None = None) -> object:
+        if name == "fcntl":
+            raise ImportError("simulated Windows without fcntl")
+        if name == "msvcrt":
+            return fake_msvcrt
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _win_import)
+    lock_root = tmp_path / "win_quota_lock"
+    for _ in range(5):
+        with mipmap_mod._cross_process_quota_lock(lock_root):
+            pass
+    assert (lock_root / ".quota.lock").stat().st_size == 1
+    monkeypatch.setattr(importlib, "import_module", real_import)
+
+    # M6: Oversized put() and put_from_accumulator() fail BEFORE overwriting existing cache file
+    sr = 48_000
+    builder = BesselRgbMipmapBuilder()
+    small_hdr, small_pay = builder.build_pyramid(
+        _sine(440.0, 256, sr),
+        source_digest=SAMPLE_SHA_A,
+        stem_kind=StemKind.FULL_MIX,
+        sample_rate_hz=sr,
+    )
+    large_hdr, large_pay = builder.build_pyramid(
+        _sine(440.0, 65_536, sr),
+        source_digest=SAMPLE_SHA_A,
+        stem_kind=StemKind.FULL_MIX,
+        sample_rate_hz=sr,
+    )
+    key = MipmapCacheKey(
+        source_digest=SAMPLE_SHA_A,
+        stem_kind=StemKind.FULL_MIX,
+        sample_rate_hz=sr,
+        dtype=MipmapDType.FLOAT32,
+    )
+    cache_dir = tmp_path / "quota_preserve"
+    large_store = MipmapCacheStore(mipmaps_dir=cache_dir, cache_quota_bytes=10 * 1024 * 1024)
+    stored_path = large_store.put(key, small_hdr, small_pay)
+    original_bytes = stored_path.read_bytes()
+
+    tight_quota = len(original_bytes) + 64
+    tight_store = MipmapCacheStore(mipmaps_dir=cache_dir, cache_quota_bytes=tight_quota)
+    with pytest.raises(AudioProcessingError, match="exceeds configured cache_quota_bytes"):
+        tight_store.put(key, large_hdr, large_pay)
+    # Existing cached artifact must remain 100% intact!
+    assert stored_path.read_bytes() == original_bytes
+
+    acc_big = builder.create_accumulator(sample_rate_hz=sr)
+    acc_big.feed(_sine(440.0, 65_536, sr))
+    with pytest.raises(AudioProcessingError, match="exceeds configured cache_quota_bytes"):
+        tight_store.put_from_accumulator(key, acc_big)
+    assert stored_path.read_bytes() == original_bytes
+
+    # M7: Finished MipmapJob releases _process, _parent_conn, and _watcher_thread
+    wav_path = tmp_path / "job_cleanup.wav"
+    sf.write(wav_path, _sine(880.0, 4_096, sr), sr, subtype="FLOAT")
+    with MipmapWorkerPool(max_workers=1) as pool:
+        job = pool.submit(
+            source_path=wav_path,
+            source_digest=SAMPLE_SHA_B,
+            stem_kind=StemKind.VOCALS,
+            sample_rate_hz=sr,
+            mipmaps_dir=tmp_path / "pool_cache",
+        )
+        res = job.result(timeout=30.0)
+        assert res.header.total_frames == 4_096
+        # Wait briefly for watcher thread's finally cleanup block to release references
+        deadline = time.monotonic() + 2.0
+        while (
+            job._process is not None
+            or job._parent_conn is not None
+            or job._watcher_thread is not None
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert job._process is None
+        assert job._parent_conn is None
+        assert job._watcher_thread is None

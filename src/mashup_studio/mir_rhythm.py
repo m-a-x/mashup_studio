@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import importlib
+import json
 import math
 import shutil
 import subprocess
@@ -45,6 +46,10 @@ from mashup_studio.contracts import (
     ModelCheckpointRef,
     ModelLicenseTier,
     validate_sha256,
+)
+from mashup_studio.model_manager import (
+    validate_model_identifier,
+    validate_track_b_model,
 )
 
 if TYPE_CHECKING:
@@ -417,7 +422,8 @@ def resample_audio(
 
     arr_f64 = arr.astype(np.float64, copy=False)
     if max(up, down) <= _MAX_POLYPHASE_FACTOR:
-        resampled = resample_poly(arr_f64, up, down, axis=0)
+        padtype = "line" if arr_f64.shape[0] > 1 else "mean"
+        resampled = resample_poly(arr_f64, up, down, axis=0, padtype=padtype)
     else:
         target_frames = max(1, round(arr.shape[0] * dst_sr / src_sr))
         resampled = resample(arr_f64, target_frames, axis=0)
@@ -434,44 +440,160 @@ def _downmix_multichannel_to_stereo(audio: NDArray[np.float32]) -> NDArray[np.fl
     if channels <= 2:
         return audio
     arr_f64 = audio.astype(np.float64, copy=False)
-    if channels == 6:
+    inv_sqrt2 = math.sqrt(0.5)
+    if channels == 3:
+        # 3.0 layout: L(0), R(1), C(2)
+        norm = 1.0 / (1.0 + inv_sqrt2)
+        left = (arr_f64[:, 0] + inv_sqrt2 * arr_f64[:, 2]) * norm
+        right = (arr_f64[:, 1] + inv_sqrt2 * arr_f64[:, 2]) * norm
+    elif channels == 4:
+        # Quad layout: L(0), R(1), Ls(2), Rs(3)
+        norm = 1.0 / (1.0 + inv_sqrt2)
+        left = (arr_f64[:, 0] + inv_sqrt2 * arr_f64[:, 2]) * norm
+        right = (arr_f64[:, 1] + inv_sqrt2 * arr_f64[:, 3]) * norm
+    elif channels == 5:
+        # ITU-R BS.775 5.0 layout: L(0), R(1), C(2), Ls(3), Rs(4)
+        norm = 1.0 / (1.0 + math.sqrt(2.0))
+        left = (arr_f64[:, 0] + inv_sqrt2 * arr_f64[:, 2] + inv_sqrt2 * arr_f64[:, 3]) * norm
+        right = (arr_f64[:, 1] + inv_sqrt2 * arr_f64[:, 2] + inv_sqrt2 * arr_f64[:, 4]) * norm
+    elif channels == 6:
         # ITU-R BS.775 5.1 layout: L(0), R(1), C(2), LFE(3), Ls(4), Rs(5)
-        inv_sqrt2 = math.sqrt(0.5)
         norm = 1.0 / (1.0 + math.sqrt(2.0))
         left = (arr_f64[:, 0] + inv_sqrt2 * arr_f64[:, 2] + inv_sqrt2 * arr_f64[:, 4]) * norm
         right = (arr_f64[:, 1] + inv_sqrt2 * arr_f64[:, 2] + inv_sqrt2 * arr_f64[:, 5]) * norm
+    elif channels == 7:
+        # 6.1 layout: FL(0), FR(1), FC(2), LFE(3), BC(4), SL(5), SR(6)
+        norm = 1.0 / (1.0 + 2.0 * inv_sqrt2 + 0.5)
+        left = (
+            arr_f64[:, 0]
+            + inv_sqrt2 * arr_f64[:, 2]
+            + 0.5 * arr_f64[:, 4]
+            + inv_sqrt2 * arr_f64[:, 5]
+        ) * norm
+        right = (
+            arr_f64[:, 1]
+            + inv_sqrt2 * arr_f64[:, 2]
+            + 0.5 * arr_f64[:, 4]
+            + inv_sqrt2 * arr_f64[:, 6]
+        ) * norm
+    elif channels == 8:
+        # 7.1 layout: FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), SL(6), SR(7)
+        norm = 1.0 / (1.0 + 3.0 * inv_sqrt2)
+        left = (
+            arr_f64[:, 0]
+            + inv_sqrt2 * arr_f64[:, 2]
+            + inv_sqrt2 * arr_f64[:, 4]
+            + inv_sqrt2 * arr_f64[:, 6]
+        ) * norm
+        right = (
+            arr_f64[:, 1]
+            + inv_sqrt2 * arr_f64[:, 2]
+            + inv_sqrt2 * arr_f64[:, 5]
+            + inv_sqrt2 * arr_f64[:, 7]
+        ) * norm
     else:
-        left = np.mean(arr_f64[:, 0::2], axis=1)
-        right = np.mean(arr_f64[:, 1::2], axis=1)
+        # Generic >8ch fallback: pair even/odd channels, sharing any trailing odd channel equally
+        even_count = channels - (channels % 2)
+        left_sum = np.sum(arr_f64[:, 0:even_count:2], axis=1)
+        right_sum = np.sum(arr_f64[:, 1:even_count:2], axis=1)
+        weight_total = float(even_count // 2)
+        if channels % 2 == 1:
+            left_sum = left_sum + inv_sqrt2 * arr_f64[:, -1]
+            right_sum = right_sum + inv_sqrt2 * arr_f64[:, -1]
+            weight_total += inv_sqrt2
+        left = left_sum / weight_total
+        right = right_sum / weight_total
     stereo = np.stack((left, right), axis=1)
     return np.ascontiguousarray(stereo, dtype=np.float32)
+
+
+def _probe_audio_stream_with_ffprobe(
+    resolved_path: Path,
+) -> tuple[int, int, str] | None:
+    """Probe native (sample_rate, channels, codec_name) via LGPL ffprobe safely."""
+    ffprobe_bin = find_bundled_executable("ffprobe") or shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=sample_rate,channels,codec_name",
+        "-of",
+        "json",
+        f"file:{resolved_path}",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30.0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    streams = parsed.get("streams") if isinstance(parsed, dict) else None
+    if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+        return None
+    stream0 = streams[0]
+    try:
+        native_sr = int(stream0["sample_rate"])
+        native_ch = int(stream0["channels"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if native_sr <= 0 or native_ch <= 0:
+        return None
+    codec_name = str(stream0.get("codec_name") or "FFMPEG").upper()
+    return (native_sr, native_ch, codec_name)
 
 
 def _decode_with_ffmpeg(
     file_path: Path,
     *,
     target_sample_rate_hz: int,
-) -> tuple[NDArray[np.float32], int, str, str] | None:
-    """Decode formats unsupported by libsndfile (e.g. M4A/AAC/ALAC/MP4) via LGPL ffmpeg."""
+) -> tuple[tuple[NDArray[np.float32], int, str, str] | None, str | None]:
+    """Decode formats unsupported by libsndfile (e.g. M4A/AAC/ALAC/MP4) via LGPL ffmpeg.
+
+    Uses ``-protocol_whitelist file`` with ``file:<resolved_path>`` to prevent protocol
+    injection on paths containing colons (e.g. ``12:30_mix.m4a``), probes native sample
+    rate and channel count via ``ffprobe`` so source metadata stays accurate, and returns
+    explicit stderr/timeout diagnostics when decoding fails.
+    """
     ffmpeg_bin = find_bundled_executable("ffmpeg") or shutil.which("ffmpeg")
     if not ffmpeg_bin:
-        return None
+        return None, "LGPL ffmpeg executable not found"
+
+    resolved_path = file_path.resolve()
+    probed = _probe_audio_stream_with_ffprobe(resolved_path)
+    if probed is not None:
+        decode_sr, decode_ch, codec_subtype = probed
+    else:
+        decode_sr, decode_ch, codec_subtype = target_sample_rate_hz, 2, "FFMPEG_F32LE"
+
     cmd = [
         ffmpeg_bin,
         "-v",
         "error",
         "-nostdin",
+        "-protocol_whitelist",
+        "file",
         "-i",
-        str(file_path),
+        f"file:{resolved_path}",
         "-map",
         "0:a:0",
         "-vn",
         "-sn",
         "-dn",
         "-ac",
-        "2",
+        str(decode_ch),
         "-ar",
-        str(target_sample_rate_hz),
+        str(decode_sr),
         "-f",
         "f32le",
         "pipe:1",
@@ -483,18 +605,28 @@ def _decode_with_ffmpeg(
             check=False,
             timeout=120.0,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0 or not proc.stdout:
-        return None
+    except subprocess.TimeoutExpired:
+        return None, "ffmpeg decode timed out after 120s"
+    except (OSError, subprocess.SubprocessError) as err:
+        return None, f"ffmpeg invocation failed: {err}"
+
+    if proc.returncode != 0:
+        stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+        detail = stderr_text or f"exit code {proc.returncode}"
+        return None, f"ffmpeg exited with code {proc.returncode}: {detail}"
+
     raw_bytes = proc.stdout
-    usable_bytes = len(raw_bytes) - (len(raw_bytes) % 8)
+    frame_bytes = decode_ch * 4
+    usable_bytes = len(raw_bytes) - (len(raw_bytes) % frame_bytes)
     if usable_bytes <= 0:
-        return None
-    samples = np.frombuffer(raw_bytes[:usable_bytes], dtype="<f4").reshape(-1, 2).copy()
+        stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+        detail = f" ({stderr_text})" if stderr_text else ""
+        return None, f"ffmpeg produced zero audio samples{detail}"
+
+    samples = np.frombuffer(raw_bytes[:usable_bytes], dtype="<f4").reshape(-1, decode_ch).copy()
     audio = np.ascontiguousarray(samples, dtype=np.float32)
     fmt = file_path.suffix.lstrip(".").upper() or "FFMPEG"
-    return (audio, target_sample_rate_hz, fmt, "FFMPEG_F32LE")
+    return (audio, decode_sr, fmt, codec_subtype), None
 
 
 def decode_audio_file(
@@ -544,9 +676,12 @@ def decode_audio_file(
     except AudioProcessingError:
         raise
     except (soundfile.LibsndfileError, OSError, RuntimeError, ValueError) as err:
-        ff_decoded = _decode_with_ffmpeg(file_path, target_sample_rate_hz=target_sr)
+        ff_decoded, ff_error = _decode_with_ffmpeg(file_path, target_sample_rate_hz=target_sr)
         if ff_decoded is None:
-            raise AudioProcessingError(f"Failed to decode audio file {file_path}: {err}") from err
+            detail = f"; ffmpeg fallback failed: {ff_error}" if ff_error else ""
+            raise AudioProcessingError(
+                f"Failed to decode audio file {file_path}: {err}{detail}"
+            ) from err
         raw_audio, source_sr, source_format, source_subtype = ff_decoded
 
     if raw_audio is None:
@@ -663,11 +798,16 @@ def extract_beat_this_log_mel(
     src_sr = _require_positive_int(sample_rate_hz, "sample_rate_hz")
     arr = _validate_audio_array(audio)
 
-    mono_f32: NDArray[np.float32]
+    mono_f64: NDArray[np.float64]
     if arr.ndim == 2:
-        mono_f32 = np.ascontiguousarray(np.mean(arr, axis=1, dtype=np.float64), dtype=np.float32)
+        mono_f64 = np.mean(arr, axis=1, dtype=np.float64)
     else:
-        mono_f32 = arr
+        mono_f64 = arr.astype(np.float64, copy=False)
+
+    # Remove DC offset BEFORE resampling so polyphase boundary filters never see a DC step
+    if mono_f64.shape[0] > 0:
+        mono_f64 = mono_f64 - float(np.mean(mono_f64))
+    mono_f32 = np.ascontiguousarray(mono_f64, dtype=np.float32)
 
     mono_22k = (
         mono_f32
@@ -675,6 +815,8 @@ def extract_beat_this_log_mel(
         else resample_audio(mono_f32, src_sr, BEAT_THIS_SAMPLE_RATE_HZ)
     )
     signal = mono_22k.astype(np.float64, copy=False)
+    if signal.shape[0] > 0:
+        signal = signal - float(np.mean(signal))
 
     pad = BEAT_THIS_N_FFT // 2
     if signal.shape[0] > pad:
@@ -1032,6 +1174,18 @@ def _estimate_tempo_and_variability(beat_times: Sequence[float]) -> tuple[float,
     return nominal_bpm, is_variable
 
 
+def _validate_beats_per_bar(beats_per_bar: int) -> int:
+    if isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, int):
+        raise ContractValidationError(
+            f"beats_per_bar must be an integer, got {type(beats_per_bar).__name__}."
+        )
+    if not (1 <= beats_per_bar <= 16):
+        raise ContractValidationError(
+            f"beats_per_bar must be between 1 and 16, got {beats_per_bar}."
+        )
+    return beats_per_bar
+
+
 def _assign_metrical_markers(
     sample_frames: Sequence[int],
     confidences: Sequence[float],
@@ -1042,6 +1196,7 @@ def _assign_metrical_markers(
     downbeat_indices: Sequence[int],
 ) -> tuple[tuple[BeatMarker, ...], int]:
     """Build strictly valid BeatMarker tuple and first_downbeat_frame for BeatGrid."""
+    beats_per_bar = _validate_beats_per_bar(beats_per_bar)
     if not sample_frames:
         return (), 0
 
@@ -1083,6 +1238,13 @@ def _assign_metrical_markers(
     if not remapped_dbs:
         remapped_dbs = list(range(0, count, beats_per_bar))
 
+    # Backfill full pre-Bar-1 bars whenever >= beats_per_bar pickup beats precede the first
+    # downbeat so every bar has valid 1..beats_per_bar numbering with zero duplicate beat_in_bar.
+    if remapped_dbs[0] >= beats_per_bar:
+        first_orig_db = remapped_dbs[0]
+        backfilled = list(range(first_orig_db % beats_per_bar, first_orig_db, beats_per_bar))
+        remapped_dbs = backfilled + remapped_dbs
+
     first_db_idx = remapped_dbs[0]
     db_set = set(remapped_dbs)
     first_downbeat_frame = cleaned_frames[first_db_idx]
@@ -1094,9 +1256,7 @@ def _assign_metrical_markers(
     for idx, (frame, conf) in enumerate(zip(cleaned_frames, cleaned_confs, strict=True)):
         if idx < first_db_idx:
             distance_to_bar1 = first_db_idx - idx
-            beat_in_bar = (
-                beats_per_bar - distance_to_bar1 + 1 if distance_to_bar1 < beats_per_bar else 2
-            )
+            beat_in_bar = beats_per_bar - distance_to_bar1 + 1
             bar_index = 0
             is_downbeat = False
         elif idx == first_db_idx:
@@ -1268,7 +1428,8 @@ def _transform_beat_grid_unchecked(
             new_frames.append(frame)
             new_confs.append(interp_conf)
 
-    downbeat_indices = tuple(range(new_anchor_pos, len(new_frames), grid.beats_per_bar))
+    first_pre_db = new_anchor_pos % grid.beats_per_bar
+    downbeat_indices = tuple(range(first_pre_db, len(new_frames), grid.beats_per_bar))
     markers, first_db_frame = _assign_metrical_markers(
         new_frames,
         new_confs,
@@ -1359,6 +1520,9 @@ def build_beat_grid_from_events(
         raise ContractValidationError(f"total_frames must be > 0, got {total_frames!r}.")
     if not isinstance(preset, BpmRangePreset):
         raise ContractValidationError(f"preset must be a BpmRangePreset, got {preset!r}.")
+    validated_bpb: int | None = (
+        None if beats_per_bar is None else _validate_beats_per_bar(beats_per_bar)
+    )
 
     if not events.beat_times_seconds:
         default_bpm, _ = fold_bpm_to_preset(_DEFAULT_FALLBACK_BPM, preset)
@@ -1367,7 +1531,7 @@ def build_beat_grid_from_events(
             total_frames=total_frames,
             nominal_bpm=default_bpm,
             beats=(),
-            beats_per_bar=4 if beats_per_bar is None else beats_per_bar,
+            beats_per_bar=4 if validated_bpb is None else validated_bpb,
             first_downbeat_frame=0,
             slip_offset_frames=0,
             range_preset=preset,
@@ -1403,7 +1567,7 @@ def build_beat_grid_from_events(
             total_frames=total_frames,
             nominal_bpm=default_bpm,
             beats=(),
-            beats_per_bar=4 if beats_per_bar is None else beats_per_bar,
+            beats_per_bar=4 if validated_bpb is None else validated_bpb,
             first_downbeat_frame=0,
             slip_offset_frames=0,
             range_preset=preset,
@@ -1411,9 +1575,7 @@ def build_beat_grid_from_events(
         )
 
     remapped_dbs = sorted({old_to_new[i] for i in events.downbeat_indices if i in old_to_new})
-    resolved_bpb = (
-        _infer_beats_per_bar(remapped_dbs) if beats_per_bar is None else int(beats_per_bar)
-    )
+    resolved_bpb = _infer_beats_per_bar(remapped_dbs) if validated_bpb is None else validated_bpb
     raw_bpm, is_variable_tempo = _estimate_tempo_and_variability(in_bounds_times)
     folded_bpm, octave_shift = fold_bpm_to_preset(raw_bpm, preset)
 
@@ -1587,6 +1749,17 @@ def _build_onnx_session_options(
     return options
 
 
+def _validate_track_b_model_path(model_path: Path | str) -> None:
+    if not isinstance(model_path, (Path, str)) or not str(model_path).strip():
+        raise ContractValidationError("model_path must be a non-empty Path or str.")
+    path_obj = Path(model_path)
+    anchor = path_obj.anchor
+    for part in path_obj.parts:
+        if not part or part == anchor:
+            continue
+        validate_model_identifier(part)
+
+
 def create_onnx_inference_session(
     model_path: Path | str,
     *,
@@ -1595,6 +1768,8 @@ def create_onnx_inference_session(
     allow_cpu_fallback: bool = True,
     expected_sha256: str | None = None,
     checkpoint: ModelCheckpointRef | None = None,
+    allow_gpl_external_data: bool = False,
+    allow_unstated_verify: bool = False,
     session_factory: Callable[..., object] | None = None,
     available_providers: Sequence[str] | None = None,
 ) -> OnnxSessionHandle:
@@ -1606,7 +1781,12 @@ def create_onnx_inference_session(
     when ``allow_cpu_fallback=True``).
     """
     if checkpoint is not None:
-        checkpoint.assert_track_b_allowed()
+        validate_track_b_model(
+            checkpoint,
+            allow_gpl_external_data=allow_gpl_external_data,
+            allow_unstated_verify=allow_unstated_verify,
+        )
+    _validate_track_b_model_path(model_path)
 
     path_obj = Path(model_path)
     if not path_obj.is_file():
@@ -1897,6 +2077,8 @@ class BeatThisTracker:
         model_path: Path | str | None = None,
         models_dir: Path | None = None,
         checkpoint: ModelCheckpointRef | None = None,
+        allow_gpl_external_data: bool = False,
+        allow_unstated_verify: bool = False,
         verify_sha256: bool = False,
         prefer_gpu: bool | None = None,
         preferred_providers: Sequence[str] | None = None,
@@ -1927,12 +2109,18 @@ class BeatThisTracker:
         _require_positive_int(peak_window_frames, "peak_window_frames")
 
         resolved_checkpoint = BEAT_THIS_CHECKPOINTS[variant] if checkpoint is None else checkpoint
-        # Enforce Licensing Track B compliance on every checkpoint descriptor
-        resolved_checkpoint.assert_track_b_allowed()
+        # Enforce full Licensing Track B compliance (non-commercial families, code_license, tiers)
+        validate_track_b_model(
+            resolved_checkpoint,
+            allow_gpl_external_data=allow_gpl_external_data,
+            allow_unstated_verify=allow_unstated_verify,
+        )
 
         self._variant = variant
         self._requested_backend = backend
         self._checkpoint = resolved_checkpoint
+        self._allow_gpl_external_data = bool(allow_gpl_external_data)
+        self._allow_unstated_verify = bool(allow_unstated_verify)
         self._model_spec = BEAT_THIS_MODEL_SPECS[variant]
         self._verify_sha256 = bool(verify_sha256)
         self._prefer_gpu = (variant is BeatThisVariant.FINAL0) if prefer_gpu is None else prefer_gpu
@@ -1962,6 +2150,8 @@ class BeatThisTracker:
             candidate = Path(models_dir) / self._checkpoint.filename
             if candidate.is_file():
                 self._model_path = candidate
+        if self._model_path is not None:
+            _validate_track_b_model_path(self._model_path)
 
         self._onnx_handle: OnnxSessionHandle | None = None
         self._torch_device: str | None = None
@@ -2073,6 +2263,8 @@ class BeatThisTracker:
             allow_cpu_fallback=self._allow_cpu_fallback,
             expected_sha256=expected_digest,
             checkpoint=self._checkpoint,
+            allow_gpl_external_data=self._allow_gpl_external_data,
+            allow_unstated_verify=self._allow_unstated_verify,
             session_factory=self._session_factory,
             available_providers=self._available_providers,
         )

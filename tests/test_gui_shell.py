@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 import os
 import subprocess
 import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -123,7 +125,6 @@ from mashup_studio.timeline_wgpu import create_wgpu_device
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from pathlib import Path
 
     import wgpu
 
@@ -3821,11 +3822,17 @@ class TestProductionAuditRegressions:
             # P2-2: Playback clamps & stops cleanly at project end
             end_frame = win._project_end_frame(win.manifest)
             assert end_frame > 0
-            win.set_playhead_frame(end_frame + 1000)
+            win.set_playhead_frame(max(0, end_frame - 10))
             win.start_playback()
+            win._playback_anchor_frame = end_frame + 1000
             win._on_playhead_tick()
-            assert win.is_playing is False
+            assert not win.is_playing
             assert win.timeline_widget.state.playhead_frame == end_frame
+            # H7: Starting playback when stopped at project_end restarts cleanly from 0
+            win.start_playback()
+            assert bool(win.is_playing) is True
+            assert win.timeline_widget.state.playhead_frame == 0
+            win.stop_playback()
 
             # P1-10 & P1-3 & P1-15: ExportMashupDialog .stem advisory, edited BPM, snapshot safety
             unsep_trk = SourceTrackRef(
@@ -4509,3 +4516,1663 @@ def test_apply_separated_stems_preserves_gain_db_and_dialog_layout_polish(
         win_split.dispose()
         win_split.close()
         qt_app.processEvents()
+
+
+class TestGoal1PremierUxInstruments:
+    """Comprehensive verification of Goal 1 premier studio UX widgets and workflows."""
+
+    def test_camelot_wheel_isolator_curve_tap_tempo_and_bipolar_sliders(
+        self,
+        main_window: MashupMainWindow,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+    ) -> None:
+        from mashup_studio.gui_widgets import (
+            BipolarDbSlider,
+            CamelotWheelWidget,
+            IsolatorCurveWidget,
+            TapTempoTracker,
+        )
+
+        # 1. TapTempoTracker outlier-resistant BPM calculation
+        tracker = TapTempoTracker(timeout_s=2.0)
+        assert tracker.tap(10.0) is None
+        assert tracker.tap(10.5) == pytest.approx(120.0, abs=0.1)
+        assert tracker.tap(11.0) == pytest.approx(120.0, abs=0.1)
+        assert tracker.tap(11.5) == pytest.approx(120.0, abs=0.1)
+        # Outlier tap gets rejected cleanly when >= 4 intervals exist
+        bpm_est = tracker.tap(12.8)
+        assert bpm_est is not None
+        assert 118.0 <= bpm_est <= 122.0
+
+        # 2. Load demo workspace and verify CamelotWheelWidget direct transposition & master key
+        main_window.load_demo_showcase(tmp_path / "demo_g1")
+        main_window.resize(1440, 900)
+        main_window.show()
+        qt_app.processEvents()
+
+        wheel = main_window.harmonic_badge.camelot_wheel
+        assert isinstance(wheel, CamelotWheelWidget)
+        # Demo selected clip is clip-vox-lead (2A); clicking 7A should transpose by -1 st
+        wheel.key_clicked.emit(CamelotKey(7, CamelotRing.A))
+        qt_app.processEvents()
+        vox_clip = main_window.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_clip is not None
+        assert vox_clip.pitch_shift.semitone_interval == -1
+
+        # Shift+Click wheel emits master_key_clicked -> updates project master key
+        wheel.master_key_clicked.emit(CamelotKey(9, CamelotRing.A))
+        qt_app.processEvents()
+        assert main_window.manifest.master_key == CamelotKey(9, CamelotRing.A)
+
+        # 3. IsolatorCurveWidget mathematical response & BipolarDbSlider kill dimming
+        td = main_window.transport_dock
+        assert isinstance(td.low_slider, BipolarDbSlider)
+        assert isinstance(td.isolator_curve, IsolatorCurveWidget)
+        assert td.isolator_curve.isVisible() is True
+
+        flat_iso = IsolatorSettings()
+        assert IsolatorCurveWidget.evaluate_response_db(1000.0, flat_iso) == pytest.approx(
+            0.0, abs=0.1
+        )
+        hpf_iso = IsolatorSettings(high_pass_enabled=True, high_pass_hz=100.0)
+        assert IsolatorCurveWidget.evaluate_response_db(30.0, hpf_iso) < -20.0
+        kill_iso = IsolatorSettings(low_kill=True)
+        assert IsolatorCurveWidget.evaluate_response_db(60.0, kill_iso) < -25.0
+        carve_iso = IsolatorSettings(vocal_pocket_carve_db=-6.0)
+        assert IsolatorCurveWidget.evaluate_response_db(1850.0, carve_iso) < -4.5
+
+        td.low_kill_button.setChecked(True)
+        qt_app.processEvents()
+        assert td.low_slider.is_killed is True
+        td.reset_eq_button.click()
+        qt_app.processEvents()
+        assert td.low_slider.is_killed is False
+
+    def test_command_palette_focus_mode_loop_wrap_cues_and_edge_trim(
+        self,
+        main_window: MashupMainWindow,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+    ) -> None:
+        main_window.load_demo_showcase(tmp_path / "demo_g1_cmd")
+        main_window.resize(1440, 900)
+        main_window.show()
+        qt_app.processEvents()
+
+        # 1. Command Palette fuzzy filtering + dynamic phrase & cue jump commands + execution
+        pal = main_window.create_command_palette_dialog()
+        try:
+            all_ids = pal.visible_command_ids()
+            assert "transport.play" in all_ids
+            assert any(cid.startswith("jump.phrase.") for cid in all_ids)
+            assert any(cid.startswith("jump.cue.") for cid in all_ids)
+
+            pal.search_edit.setText("bass swap")
+            qt_app.processEvents()
+            assert pal.visible_command_ids()[0] == "isolator.bass_swap"
+            assert pal.execute_selected() is True
+            assert pal.executed_command_id == "isolator.bass_swap"
+        finally:
+            pal.close()
+            pal.deleteLater()
+            qt_app.processEvents()
+
+        vox_clip = main_window.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_clip is not None
+        assert vox_clip.isolator.low_kill is True
+
+        # 2. Timeline Focus Mode hides & restores Track Library and Harmonic docks cleanly
+        assert main_window.is_focus_mode is False
+        assert main_window.toggle_focus_mode() is True
+        assert main_window.library_dock.isVisible() is False
+        assert main_window.harmonic_dock.isVisible() is False
+        assert main_window.toggle_focus_mode() is False
+        assert main_window.library_dock.isVisible() is True
+        assert main_window.harmonic_dock.isVisible() is True
+
+        # 3. Drop hot cue at playhead + CueMarkersDialog auto-add from phrases
+        sr = main_window.manifest.sample_rate_hz
+        main_window.set_playhead_frame(round(sr * 2.5))
+        cues_before = len(main_window.manifest.cue_markers)
+        dropped = main_window.drop_cue_at_playhead("Bridge In")
+        assert dropped is not None
+        assert len(main_window.manifest.cue_markers) == cues_before + 1
+
+        cue_dlg = main_window.create_cue_markers_dialog()
+        try:
+            added_n = cue_dlg.add_cues_from_phrases()
+            assert added_n >= 1
+        finally:
+            cue_dlg.close()
+            cue_dlg.deleteLater()
+            qt_app.processEvents()
+
+        # 4. Loop region playback wrap-around
+        main_window.timeline_widget.set_loop_region(sr * 2, sr * 4, enabled=True)
+        assert main_window.transport_dock.loop_button.isChecked() is True
+        main_window._is_playing = True
+        main_window._playback_anchor_frame = sr * 4 + 100
+        main_window._playback_anchor_mono = time.monotonic() - 0.01
+        main_window._on_playhead_tick()
+        assert main_window.timeline_widget.state.playhead_frame == sr * 2
+        main_window._is_playing = False
+
+        # 5. Non-destructive Left/Right Clip Edge Trimming + Undo restoration
+        ctrl = main_window.timeline_widget.controller
+        drums_clip = main_window.timeline_widget.state.clip_by_id("clip-inst-drums")
+        assert drums_clip is not None
+        orig_in = drums_clip.source_in_frame
+        orig_out = drums_clip.source_out_frame
+        orig_off = drums_clip.timeline_offset_frames
+
+        trimmed_in, _ = ctrl.trim_clip_in(
+            "clip-inst-drums", orig_off + sr, fine_nudge=True, record_undo=True
+        )
+        assert trimmed_in.source_in_frame == orig_in + sr
+        assert trimmed_in.timeline_offset_frames == orig_off + sr
+
+        trimmed_out, _ = ctrl.trim_clip_out(
+            "clip-inst-drums", orig_off + orig_out - sr, fine_nudge=True, record_undo=True
+        )
+        assert trimmed_out.source_out_frame == orig_out - sr
+
+        assert main_window.timeline_widget.undo() is True
+        assert main_window.timeline_widget.undo() is True
+        restored = main_window.timeline_widget.state.clip_by_id("clip-inst-drums")
+        assert restored is not None
+        assert restored.source_in_frame == orig_in
+        assert restored.source_out_frame == orig_out
+        assert restored.timeline_offset_frames == orig_off
+
+        # 6. Track Library ±8% BPM quick-filter & Clear button
+        lib = main_window.library_dock
+        total_rows = lib.model.rowCount()
+        lib.bpm_window_button.setChecked(True)
+        qt_app.processEvents()
+        assert lib.clear_filters_button.isVisible() is True
+        assert lib.proxy_model.rowCount() < total_rows
+        lib.clear_filters_button.click()
+        qt_app.processEvents()
+        assert lib.proxy_model.rowCount() == total_rows
+        assert lib.clear_filters_button.isVisible() is False
+
+        # 7. Minimap bar viewport pan & zoom range signals sync cleanly
+        mm_bar = main_window.timeline_workspace.minimap_bar
+        mm_bar.viewport_range_requested.emit(float(sr * 2), float(sr * 10))
+        qt_app.processEvents()
+        assert main_window.timeline_widget.state.viewport.start_frame == pytest.approx(
+            float(sr * 2), abs=200.0
+        )
+        mm_bar.zoom_fit_requested.emit()
+        qt_app.processEvents()
+        assert main_window.timeline_widget.state.viewport.start_frame == pytest.approx(0.0)
+
+
+class TestGoal2SliceCForensicRemediations:
+    """Deterministic regressions for all Slice C defects (C5, C6, C8, H1-H14, M8-M14, L1-L10)."""
+
+    def test_c5_c6_c8_critical_stem_relink_and_tempo_origin_regressions(
+        self,
+        main_window: MashupMainWindow,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """C5: mismatched temp WAV SHA; C6: longer relink BeatGrid; C8: source_origin > 0."""
+        from mashup_studio.gui_main import _compose_time_map_with_tempo_automation
+
+        sr = DEFAULT_SAMPLE_RATE_HZ
+        # C5: Separating a demo/memory-only track where stem_cache_key SHA != track.audio_sha256
+        #     must NOT crash with ContractValidationError and must set stem_cache_key=None.
+        main_window.load_demo_showcase(tmp_path / "demo_c5")
+        inst_trk = main_window.timeline_widget.state.track_by_id("track-inst")
+        assert inst_trk is not None
+        temp_wav_sha = _sha("temp-staged-wav-different-digest")
+        assert temp_wav_sha != inst_trk.audio_sha256
+        n_demo = inst_trk.duration_frames
+        dummy_stem = np.zeros((n_demo, 2), dtype=np.float32)
+        c5_params = StemSeparationParams(
+            model_id="demo-sep",
+            model_sha256=_sha("model-c5"),
+            sample_rate_hz=sr,
+        )
+        mismatched_keys = {
+            StemKind.VOCALS: StemCacheKey(
+                source_audio_sha256=temp_wav_sha,
+                stem_kind=StemKind.VOCALS,
+                params=c5_params,
+            ),
+            StemKind.INSTRUMENTAL: StemCacheKey(
+                source_audio_sha256=temp_wav_sha,
+                stem_kind=StemKind.INSTRUMENTAL,
+                params=c5_params,
+            ),
+        }
+        created = main_window._apply_separated_stems_to_track(
+            "track-inst",
+            {StemKind.VOCALS: dummy_stem, StemKind.INSTRUMENTAL: dummy_stem},
+            "demo-sep",
+            stem_cache_keys=mismatched_keys,
+        )
+        assert len(created) == 2
+        assert all(c.stem_cache_key is None for c in created)
+
+        # C6: relink_track_audio() with a longer WAV on a beat-analyzed track updates
+        #     beat_grid.total_frames instead of crashing with ContractValidationError!
+        short_frames = sr // 2
+        long_frames = sr
+        grid_short = _make_beat_grid(short_frames, bpm=120.0, sr=sr)
+        trk_relink = SourceTrackRef(
+            track_id="trk-relink-c6",
+            audio_sha256=_sha("relink-orig"),
+            original_filename="orig_short.wav",
+            duration_frames=short_frames,
+            sample_rate_hz=sr,
+            beat_grid=grid_short,
+        )
+        clip_relink = StemClip(
+            clip_id="clip-relink-c6",
+            track_id="trk-relink-c6",
+            stem_kind=StemKind.FULL_MIX,
+            source_out_frame=short_frames,
+        )
+        m_c6 = MashupProjectManifest(
+            project_id="proj-c6",
+            title="Relink Longer",
+            sample_rate_hz=sr,
+            tracks=(trk_relink,),
+            clips=(clip_relink,),
+        )
+        main_window.timeline_widget.set_manifest(m_c6, reset_undo=True, record_undo=False)
+        longer_wav = tmp_path / "longer_relink.wav"
+        t_long = np.arange(long_frames, dtype=np.float64) / float(sr)
+        sig_long = np.column_stack(
+            [
+                (0.3 * np.sin(2.0 * np.pi * 440.0 * t_long)).astype(np.float32),
+                (0.3 * np.sin(2.0 * np.pi * 440.0 * t_long)).astype(np.float32),
+            ]
+        )
+        soundfile.write(str(longer_wav), sig_long, sr, subtype="FLOAT")
+        ok_relink = main_window.relink_track_audio("trk-relink-c6", longer_wav)
+        assert ok_relink is True
+        relinked_trk = main_window.timeline_widget.state.track_by_id("trk-relink-c6")
+        assert relinked_trk is not None
+        assert relinked_trk.duration_frames == long_frames
+        assert relinked_trk.beat_grid is not None
+        assert relinked_trk.beat_grid.total_frames == long_frames
+
+        # C8: _compose_time_map_with_tempo_automation on source_origin > 0 preserves source_origin!
+        clip_c8 = StemClip(
+            clip_id="clip-c8",
+            track_id="trk-relink-c6",
+            stem_kind=StemKind.VOCALS,
+            source_in_frame=0,
+            source_out_frame=48_000,
+            timeline_offset_frames=0,
+            time_map=(
+                WarpAnchor(10_000, 0, pinned=True),
+                WarpAnchor(48_000, 38_000, pinned=True),
+            ),
+        )
+        tempo_auto = (
+            TempoAutomationPoint(position_beats=0.0, bpm=120.0),
+            TempoAutomationPoint(position_beats=2.0, bpm=150.0),
+        )
+        composed_map = _compose_time_map_with_tempo_automation(
+            48_000,
+            clip=clip_c8,
+            base_map=clip_c8.time_map,
+            source_bpm=120.0,
+            sample_rate_hz=sr,
+            master_bpm=120.0,
+            tempo_automation=tempo_auto,
+        )
+        assert len(composed_map) >= 2
+        assert composed_map[0].source_frame == 10_000
+        assert composed_map[0].target_frame == 0
+        # Verify zero 10,000x compression spikes between adjacent anchors
+        for a0, a1 in itertools.pairwise(composed_map):
+            ratio = (a1.source_frame - a0.source_frame) / float(a1.target_frame - a0.target_frame)
+            assert 0.5 <= ratio <= 2.0
+        qt_app.processEvents()
+
+    def test_h1_h2_m13_drums_unpitched_micro_tuning_and_split_wheel_arcs(
+        self,
+        main_window: MashupMainWindow,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """H1: DRUMS unpitched; H2: >100c micro-tuning carry; M13: split source keys."""
+        sr = DEFAULT_SAMPLE_RATE_HZ
+        main_window.load_demo_showcase(tmp_path / "demo_h1")
+        main_window.resize(1440, 900)
+        main_window.show()
+        qt_app.processEvents()
+
+        # H1: Select DRUMS clip -> UNPITCHED · DRUMS, controls disabled, wheel click ignored!
+        main_window.timeline_widget.controller.set_selected_clip("clip-inst-drums")
+        main_window.timeline_widget.clip_selected.emit("clip-inst-drums")
+        qt_app.processEvents()
+        badge = main_window.harmonic_badge
+        assert badge.badge_state is not None
+        assert badge.badge_state.is_unpitched is True
+        assert "UNPITCHED" in badge.badge_state.badge_title.upper()
+        assert badge.semitone_spin.isEnabled() is False
+        assert badge.apply_compatible_button.isEnabled() is False
+        assert badge.apply_exact_button.isEnabled() is False
+
+        # Wheel click & apply_clip_pitch_shift on DRUMS must refuse non-zero transposition!
+        badge.camelot_wheel.key_clicked.emit(CamelotKey(9, CamelotRing.A))
+        qt_app.processEvents()
+        assert main_window.apply_clip_pitch_shift("clip-inst-drums", 2, None, "Test") is False
+        drums_clip = main_window.timeline_widget.state.clip_by_id("clip-inst-drums")
+        assert drums_clip is not None
+        assert drums_clip.pitch_shift.semitone_interval == 0
+
+        # H1: find_split_targets must NEVER choose DRUMS as vocal_clip
+        trk_d = SourceTrackRef(
+            track_id="trk-d",
+            audio_sha256=_sha("h1-d"),
+            original_filename="drums.wav",
+            duration_frames=sr,
+            sample_rate_hz=sr,
+            key_analysis=_make_key("8A"),
+        )
+        trk_m = SourceTrackRef(
+            track_id="trk-m",
+            audio_sha256=_sha("h1-m"),
+            original_filename="mel.wav",
+            duration_frames=sr,
+            sample_rate_hz=sr,
+            key_analysis=_make_key("2A"),
+        )
+        m_drums_only = MashupProjectManifest(
+            project_id="proj-h1-d",
+            title="Drums Split Guard",
+            sample_rate_hz=sr,
+            master_key=CamelotKey(8, CamelotRing.A),
+            tracks=(trk_d, trk_m),
+            clips=(
+                StemClip("c-drums", "trk-d", StemKind.DRUMS, sr),
+                StemClip("c-mix", "trk-m", StemKind.FULL_MIX, sr),
+            ),
+        )
+        vox_target, companions = HarmonicMatchViewModel.find_split_targets(
+            m_drums_only, selected_clip_id="c-drums"
+        )
+        assert vox_target is None or vox_target.stem_kind is not StemKind.DRUMS
+        assert all(c.stem_kind is not StemKind.DRUMS for c in companions)
+
+        # H2: Extreme micro-tuning (405.0 Hz -> 440.0 Hz, +143.5c) must NOT double-count!
+        semi_405, micro_405 = decompose_semitone_and_micro_tuning(0, 405.0, 440.0)
+        assert semi_405 == 1
+        assert abs(micro_405 - 43.51) < 1.0
+        pitch_405 = PitchShiftSpec(
+            semitone_interval=semi_405,
+            micro_tuning_cents=micro_405,
+            formant_preserve=True,
+        )
+        st_405 = HarmonicMatchViewModel.compute_state(
+            source_key=CamelotKey(8, CamelotRing.A),
+            target_key=CamelotKey(8, CamelotRing.A),
+            source_tuning_hz=405.0,
+            master_tuning_hz=440.0,
+            current_pitch_shift=pitch_405,
+            selected_is_vocal=True,
+        )
+        assert st_405.current_semitone_shift == 0
+        assert st_405.current_landed_key == CamelotKey(8, CamelotRing.A)
+        assert st_405.is_currently_compatible is True
+        assert st_405.current_applied_semitones == pytest.approx(pitch_405.net_semitones, abs=1e-4)
+        assert st_405.current_applied_semitones < 1.6  # Definitely NOT double-counted ~2.435!
+
+        # M13: Selecting the instrumental clip populates distinct split vocal/companion source keys
+        main_window.timeline_widget.controller.set_selected_clip("clip-inst-other")
+        main_window.timeline_widget.clip_selected.emit("clip-inst-other")
+        qt_app.processEvents()
+        inst_badge = main_window.harmonic_badge.badge_state
+        assert inst_badge is not None
+        assert inst_badge.split_plan is not None
+        assert inst_badge.split_vocal_source_key == CamelotKey(2, CamelotRing.A)
+        assert inst_badge.split_companion_source_key == CamelotKey(8, CamelotRing.A)
+        pm = main_window.harmonic_badge.camelot_wheel.grab()
+        assert pm.width() > 0
+        assert pm.height() > 0
+
+    def test_h4_h5_h7_h8_h9_h10_widgets_loop_mixer_and_meter_regressions(
+        self,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """H4 palette click, H5 slider cancel, H7 live loop, H8 reset, H9 trim, H10 meter."""
+        from mashup_studio.gui_widgets import (
+            BipolarDbSlider,
+            CommandPaletteItem,
+            StereoLevelMeterWidget,
+            StudioCommandPaletteDialog,
+        )
+        from mashup_studio.timeline_state import TimelineInteractionMode
+
+        adapter, device = wgpu_device
+        sr = DEFAULT_SAMPLE_RATE_HZ
+
+        # H4: StudioCommandPaletteDialog executes once on click+activate & ignores disabled rows!
+        calls: list[str] = []
+        pal = StudioCommandPaletteDialog(
+            commands=(
+                CommandPaletteItem(
+                    command_id="cmd.enabled",
+                    title="Enabled Action",
+                    category="Test",
+                    callback=lambda: calls.append("enabled"),
+                    enabled=True,
+                ),
+                CommandPaletteItem(
+                    command_id="cmd.disabled",
+                    title="Disabled Action",
+                    category="Test",
+                    callback=lambda: calls.append("disabled"),
+                    enabled=False,
+                ),
+            )
+        )
+        try:
+            # Clicking disabled row (row 1) while row 0 is current MUST execute NOTHING!
+            pal._list_widget.setCurrentRow(0)
+            disabled_item = pal._list_widget.item(1)
+            assert disabled_item is not None
+            assert pal.execute_item(disabled_item) is False
+            assert calls == []
+
+            # Clicking enabled row then firing itemActivated executes ONCE only!
+            enabled_item = pal._list_widget.item(0)
+            assert enabled_item is not None
+            pal._list_widget.itemClicked.emit(enabled_item)
+            pal._list_widget.itemActivated.emit(enabled_item)
+            assert calls == ["enabled"]
+        finally:
+            pal.close()
+            pal.deleteLater()
+            qt_app.processEvents()
+
+        # H5: BipolarDbSlider Shift+drag takes focus & cancel_fine_drag stops further updates
+        slider = BipolarDbSlider(QtCore.Qt.Orientation.Horizontal)
+        slider.setRange(-240, 60)
+        slider.setValue(0)
+        slider.resize(200, 24)
+        slider.show()
+        qt_app.processEvents()
+        try:
+            pt0 = QtCore.QPointF(100.0, 12.0)
+            slider.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    pt0,
+                    pt0,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            assert slider.isSliderDown()
+            anchor_before = slider._fine_anchor_x
+            assert anchor_before is not None
+            slider.cancel_fine_drag()
+            assert not slider.isSliderDown()
+            assert slider._fine_anchor_x is None
+            val_before = slider.value()
+            pt1 = QtCore.QPointF(160.0, 12.0)
+            slider.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    pt1,
+                    pt1,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            assert slider.value() == val_before
+        finally:
+            slider.close()
+            slider.deleteLater()
+            qt_app.processEvents()
+
+        # H10: StereoLevelMeterWidget rejects NaN/Inf without latching clip LED
+        meter = StereoLevelMeterWidget()
+        try:
+            meter.set_levels(float("nan"), float("inf"))
+            assert meter._left_level == 0.0
+            assert meter._right_level == 0.0
+            assert not meter.is_clipped
+        finally:
+            meter.close()
+            meter.deleteLater()
+
+        # H7, H8, H9, H10 on MashupMainWindow with real MashupMixer
+        provider = _TmpDirectoryProvider(tmp_path / "h7_root")
+        with MashupMixer(sample_rate_hz=sr) as live_mixer:
+            win = MashupMainWindow(
+                directory_provider=provider,
+                mixer=live_mixer,
+                no_audio=True,
+                device=device,
+                adapter=adapter,
+            )
+            try:
+                win.load_demo_showcase(tmp_path / "demo_h7")
+                proj_end = win._project_end_frame(win.manifest)
+                assert proj_end > sr * 4
+
+                # H7a: Loop end > project_end wraps at project_end instead of stopping!
+                win.timeline_widget.set_loop_region(sr, proj_end + sr * 4, enabled=True)
+                win._is_playing = True
+                win._playback_anchor_frame = proj_end + 100
+                win._playback_anchor_mono = time.monotonic() - 0.01
+                win._on_playhead_tick()
+                assert win.is_playing is True
+                assert win.timeline_widget.state.playhead_frame == sr
+                win._is_playing = False
+
+                # H7b: Live mixer loop wrap does NOT re-seek while stats.playhead_frame >= loop_end
+                seek_calls: list[int] = []
+                orig_seek = live_mixer.seek
+
+                def _spy_seek(frame: int) -> None:
+                    seek_calls.append(int(frame))
+                    orig_seek(frame)
+
+                monkeypatch.setattr(live_mixer, "seek", _spy_seek)
+
+                class _FakeStats:
+                    def __init__(self, ph: int) -> None:
+                        self.playhead_frame = ph
+                        self.vocal_presence = 0.0
+
+                fake_stats = _FakeStats(sr * 3 + 50)
+                monkeypatch.setattr(type(live_mixer), "stats", property(lambda _s: fake_stats))
+                win.timeline_widget.set_loop_region(sr, sr * 3, enabled=True)
+                win._is_playing = True
+                win._mixer_stream_active = True
+                win._on_playhead_tick()
+                win._on_playhead_tick()
+                win._on_playhead_tick()
+                # Only ONE seek emitted until stats.playhead_frame actually catches up!
+                assert seek_calls == [sr]
+                fake_stats.playhead_frame = sr + 200
+                win._on_playhead_tick()
+                assert win._pending_loop_seek_target is None
+                win._is_playing = False
+                win._mixer_stream_active = False
+                monkeypatch.undo()
+
+                # H8: new_project(), open_project(), and load_demo_showcase() reset loop & toast
+                win.timeline_widget.set_loop_region(sr, sr * 3, enabled=True)
+                win.timeline_workspace.toast_overlay.show_toast("Looping")
+                win.new_project()
+                assert win.timeline_widget.state.loop_enabled is False
+                assert win.timeline_widget.state.loop_start_frame == 0
+                assert win.timeline_widget.state.loop_end_frame == 0
+
+                win.load_demo_showcase(tmp_path / "demo_h8_2")
+                win.timeline_widget.set_loop_region(sr, sr * 3, enabled=True)
+                saved_p = tmp_path / "saved_h8.mashup"
+                assert win.save_project(saved_p) is True
+                assert win.open_project(saved_p) is True
+                assert win.timeline_widget.state.loop_enabled is False
+
+                win.timeline_widget.set_loop_region(sr, sr * 3, enabled=True)
+                win.load_demo_showcase(tmp_path / "demo_h8_3")
+                assert win.timeline_widget.state.loop_enabled is False
+
+                # H9: Defer mixer lane rebuild during DRAGGING_CLIP_OUT; flush on drag_finished!
+                rem_calls: list[str] = []
+                orig_rem = live_mixer.remove_lane
+
+                def _spy_rem(lid: str) -> None:
+                    rem_calls.append(lid)
+                    orig_rem(lid)
+
+                monkeypatch.setattr(live_mixer, "remove_lane", _spy_rem)
+                drums = win.timeline_widget.state.clip_by_id("clip-inst-drums")
+                assert drums is not None
+                win.timeline_widget.state.interaction_mode = (
+                    TimelineInteractionMode.DRAGGING_CLIP_OUT
+                )
+                win.timeline_widget.controller.trim_clip_out(
+                    "clip-inst-drums",
+                    drums.timeline_offset_frames + drums.source_out_frame - sr,
+                    fine_nudge=True,
+                    record_undo=False,
+                )
+                win._sync_mixer_from_manifest(win.manifest)
+                assert "clip-inst-drums" not in rem_calls
+                win.timeline_widget.state.interaction_mode = TimelineInteractionMode.IDLE
+                win.timeline_widget.drag_finished.emit()
+                qt_app.processEvents()
+                assert "clip-inst-drums" in rem_calls
+
+                # H9b: register_track_stem_audio clears stale lane in mixer
+                rem_calls.clear()
+                new_audio = np.full((drums.source_out_frame, 2), 0.1, dtype=np.float32)
+                win.register_track_stem_audio(drums.track_id, drums.stem_kind, new_audio)
+                assert "clip-inst-drums" in rem_calls
+                monkeypatch.undo()
+
+                # H10: _update_live_level_meter on warped vocal clip with leading silence -> finite!
+                trk_v = SourceTrackRef(
+                    track_id="trk-v-lead",
+                    audio_sha256=_sha("v-lead"),
+                    original_filename="v_lead.wav",
+                    duration_frames=sr * 2,
+                    sample_rate_hz=sr,
+                )
+                clip_v = StemClip(
+                    clip_id="clip-v-lead",
+                    track_id="trk-v-lead",
+                    stem_kind=StemKind.VOCALS,
+                    source_in_frame=0,
+                    source_out_frame=sr,
+                    timeline_offset_frames=0,
+                    time_map=(
+                        WarpAnchor(0, 20_000, pinned=True),
+                        WarpAnchor(sr, sr + 20_000, pinned=True),
+                    ),
+                )
+                m_v = MashupProjectManifest(
+                    project_id="proj-h10",
+                    title="Leading Silence Vocal",
+                    sample_rate_hz=sr,
+                    tracks=(trk_v,),
+                    clips=(clip_v,),
+                )
+                win.timeline_widget.set_manifest(m_v, reset_undo=True, record_undo=False)
+                vox_buf = np.full((sr, 2), 0.5, dtype=np.float32)
+                win.register_clip_audio("clip-v-lead", vox_buf)
+                # Playhead at 5_000 and 19_900 (inside leading silence -> negative v_src!)
+                for test_f in (5_000, 19_900):
+                    win._update_live_level_meter(test_f)
+                    assert math.isfinite(win.transport_dock._level_meter._left_level)
+                    assert win.transport_dock._level_meter._left_level == 0.0
+                    assert win.transport_dock._level_meter.is_clipped is False
+            finally:
+                win.dispose()
+                win.close()
+                qt_app.processEvents()
+
+    def test_h11_h12_h13_h14_m8_to_m14_l1_to_l10_shell_regressions(
+        self,
+        qt_app: QtWidgets.QApplication,
+        tmp_path: Path,
+        wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """H11-H14, M8-M14, L1-L2, L4, L7, L9-L10 comprehensive shell regressions."""
+        import threading
+
+        from mashup_studio.contracts import CueKind, CueMarker, MipmapDType
+        from mashup_studio.gui_models import ModelCatalogTableModel
+        from mashup_studio.gui_widgets import (
+            CamelotBadgeDelegate,
+            IsolatorCurveWidget,
+            TapTempoTracker,
+        )
+        from mashup_studio.mipmap import MipmapCacheKey, MipmapCacheStore
+
+        adapter, device = wgpu_device
+        sr48 = 48_000
+        sr44 = 44_100
+
+        # L1: TapTempoTracker rejects NaN/Inf without wedging
+        tapper = TapTempoTracker(timeout_s=2.0)
+        assert tapper.tap(float("nan")) is None
+        assert tapper.tap(float("inf")) is None
+        assert tapper.tap(10.0) is None
+        assert tapper.tap(10.5) == pytest.approx(120.0, abs=0.2)
+
+        # L2: IsolatorCurveWidget renders cleanly with custom crossovers
+        curve = IsolatorCurveWidget()
+        try:
+            curve.set_isolator(IsolatorSettings(low_crossover_hz=180.0, high_crossover_hz=4200.0))
+            pm_curve = curve.grab()
+            assert pm_curve.width() > 0
+            assert pm_curve.height() > 0
+        finally:
+            curve.close()
+            curve.deleteLater()
+
+        # L4: CamelotBadgeDelegate on tiny 4x4 rect paints without negative geometry
+        delegate = CamelotBadgeDelegate()
+        img = QtGui.QImage(16, 16, QtGui.QImage.Format.Format_ARGB32)
+        painter = QtGui.QPainter(img)
+        try:
+            opt = QtWidgets.QStyleOptionViewItem()
+            opt.rect = QtCore.QRect(0, 0, 4, 4)
+            delegate.paint(painter, opt, QtCore.QModelIndex())
+        finally:
+            painter.end()
+
+        # L7: MIME RecursionError, duplicate SHA dedupe, & ModelCatalog fingerprint invalidation
+        assert decode_track_mime_payload((b"[" * 10_000) + (b"]" * 10_000)) == ()
+
+        rec_a1 = SourceTrackRef(
+            track_id="t-dup-1",
+            audio_sha256=_sha("dup-sha"),
+            original_filename="dup1.wav",
+            duration_frames=sr48,
+            sample_rate_hz=sr48,
+        )
+        rec_a2 = replace(rec_a1, track_id="t-dup-2", original_filename="dup2.wav")
+        tbl_model = TrackLibraryTableModel([rec_a1, rec_a2])
+        assert tbl_model.rowCount() == 1
+        assert (
+            tbl_model.data(tbl_model.index(0, 0), QtCore.Qt.ItemDataRole.DisplayRole) == "dup2.wav"
+        )
+
+        prov_l7 = _TmpDirectoryProvider(tmp_path / "l7_root")
+        mm_l7 = ModelManager(layout=prov_l7.resolve())
+        custom_l7 = tmp_path / "custom_l7.onnx"
+        custom_l7.write_bytes(b"original-onnx-v1")
+        inst_l7 = mm_l7.install_custom_onnx(custom_l7)
+        cat_model = ModelCatalogTableModel(mm_l7)
+        cat_model.mark_model_status(inst_l7.model_id, ModelStatusKind.VERIFIED_OK)
+        assert cat_model.status_for_model(inst_l7.model_id) is ModelStatusKind.VERIFIED_OK
+        # Modify installed file on disk -> refresh_from_manager must demote VERIFIED_OK!
+        (mm_l7.models_dir / inst_l7.entry.filename).write_bytes(b"modified-onnx-v2-different-size!")
+        cat_model.refresh_from_manager()
+        assert cat_model.status_for_model(inst_l7.model_id) is ModelStatusKind.INSTALLED_UNVERIFIED
+
+        # M10: Offline DSP hard-zero at <= -95.9 dB (parity with _rt_audio.cpp)
+        from mashup_studio.gui_main import _db_to_linear_gain
+
+        assert _db_to_linear_gain(-96.0) == 0.0
+        assert _db_to_linear_gain(-95.9) == 0.0
+        assert _db_to_linear_gain(0.0) == pytest.approx(1.0)
+        tone = np.full((2048, 2), 0.5, dtype=np.float32)
+        clip_iso_zero = StemClip(
+            clip_id="c-m10-iso",
+            track_id="t-m10",
+            stem_kind=StemKind.OTHER,
+            source_out_frame=2048,
+            isolator=IsolatorSettings(low_gain_db=-96.0, mid_gain_db=-96.0, high_gain_db=-96.0),
+        )
+        zeroed_iso = _apply_offline_clip_dsp(
+            tone, clip_iso_zero, sample_rate_hz=sr48, master_bpm=120.0
+        )
+        assert float(np.max(np.abs(zeroed_iso))) == 0.0
+
+        # H11, H12, H13, H14, M8, M9, M11, M12, M14, L9, L10 on MashupMainWindow
+        provider = _TmpDirectoryProvider(tmp_path / "h11_root")
+        with MashupMixer(sample_rate_hz=sr44) as mixer44:
+            win = MashupMainWindow(
+                manifest=MashupProjectManifest(
+                    project_id="proj-441-h11",
+                    title="44.1k Project",
+                    sample_rate_hz=sr44,
+                    master_bpm=120.0,
+                ),
+                directory_provider=provider,
+                mixer=mixer44,
+                no_audio=True,
+                device=device,
+                adapter=adapter,
+            )
+            try:
+                # H11: Adding a 48 kHz library track to a 44.1 kHz project resamples cleanly!
+                wav48 = tmp_path / "lib_48k.wav"
+                t48 = np.arange(sr48, dtype=np.float64) / float(sr48)
+                sig48 = np.column_stack(
+                    [
+                        (0.3 * np.sin(2.0 * np.pi * 440.0 * t48)).astype(np.float32),
+                        (0.3 * np.sin(2.0 * np.pi * 440.0 * t48)).astype(np.float32),
+                    ]
+                )
+                soundfile.write(str(wav48), sig48, sr48, subtype="FLOAT")
+                sha48 = hashlib.sha256(wav48.read_bytes()).hexdigest()
+                trk48 = SourceTrackRef(
+                    track_id="trk-48k",
+                    audio_sha256=sha48,
+                    original_filename="lib_48k.wav",
+                    duration_frames=sr48,
+                    sample_rate_hz=sr48,
+                    beat_grid=_make_beat_grid(sr48, bpm=120.0, sr=sr48),
+                    source_path=str(wav48),
+                )
+                clip_added = win.add_track_to_timeline(trk48)
+                added_trk = win.timeline_widget.state.track_by_id(clip_added.track_id)
+                assert added_trk is not None
+                assert added_trk.sample_rate_hz == sr44
+                assert abs(added_trk.duration_frames - sr44) <= 16
+                assert clip_added.source_out_frame == added_trk.duration_frames
+                assert clip_added.clip_id in mixer44.lane_ids
+
+                # H12: MipmapCacheStore separates 44.1k vs 48k keys and auto-rebuilds corrupt .msmp!
+                mm_dir = win._resolve_mipmap_cache_dir()
+                store = MipmapCacheStore(mipmaps_dir=mm_dir)
+                k44 = MipmapCacheKey(
+                    source_digest=added_trk.audio_sha256,
+                    stem_kind=StemKind.FULL_MIX,
+                    sample_rate_hz=sr44,
+                    dtype=MipmapDType.FLOAT32,
+                )
+                k48 = MipmapCacheKey(
+                    source_digest=added_trk.audio_sha256,
+                    stem_kind=StemKind.FULL_MIX,
+                    sample_rate_hz=sr48,
+                    dtype=MipmapDType.FLOAT32,
+                )
+                assert store.resolve_path(k44) != store.resolve_path(k48)
+                p44 = store.resolve_path(k44)
+                assert p44.is_file()
+                # Corrupt on-disk .msmp -> _try_bind_cached_mipmap returns None and rebuild works!
+                p44.write_bytes(b"CORRUPT_HEADER_DATA")
+                assert win._try_bind_cached_mipmap(added_trk, StemKind.FULL_MIX) is None
+                rebuilt = win._build_and_bind_track_mipmap(
+                    added_trk,
+                    StemKind.FULL_MIX,
+                    np.zeros((added_trk.duration_frames, 2), dtype=np.float32),
+                )
+                assert rebuilt is not None
+                assert rebuilt.header.sample_rate_hz == sr44
+
+                # H13: import_audio_files_async snapshots BeatThis path on GUI thread (not worker!)
+                gui_tid = threading.get_ident()
+                manager_access_tids: list[int] = []
+                orig_list_models = win.model_manager.list_models
+
+                def _spy_list_models(
+                    *, task: ModelTask | None = None
+                ) -> tuple[ModelCatalogEntry, ...]:
+                    manager_access_tids.append(threading.get_ident())
+                    return orig_list_models(task=task)
+
+                monkeypatch.setattr(win.model_manager, "list_models", _spy_list_models)
+                assert win.import_audio_files_async([wav48], zoom_to_fit=False) is True
+                deadline = time.monotonic() + 10.0
+                while win._active_import_handles and time.monotonic() < deadline:
+                    qt_app.processEvents()
+                    time.sleep(0.01)
+                qt_app.processEvents()
+                assert all(tid == gui_tid for tid in manager_access_tids)
+                monkeypatch.undo()
+
+                # H14: drop_cue_at_playhead, create_cue_markers_dialog phrase presets, & Jump-to-Cue
+                #      all agree under tempo_automation!
+                tempo_auto = (
+                    TempoAutomationPoint(position_beats=0.0, bpm=120.0),
+                    TempoAutomationPoint(position_beats=4.0, bpm=180.0),
+                )
+                # Beat 8 = 2.0s (at 120) + 1.3333s (at 180) = 3.3333s = round(sr44 * 10 / 3)
+                beat8_frame = round(sr44 * (10.0 / 3.0))
+                trk_h14 = SourceTrackRef(
+                    track_id="trk-h14",
+                    audio_sha256=_sha("h14-tempo"),
+                    original_filename="h14.wav",
+                    duration_frames=sr44 * 8,
+                    sample_rate_hz=sr44,
+                    phrases=(
+                        PhraseSegment(
+                            label=PhraseLabel.CHORUS,
+                            start_seconds=beat8_frame / float(sr44),
+                            end_seconds=6.0,
+                            start_frame=beat8_frame,
+                            end_frame=sr44 * 6,
+                            start_bar=2,
+                            end_bar=4,
+                        ),
+                    ),
+                )
+                m_h14 = MashupProjectManifest(
+                    project_id="proj-h14",
+                    title="Tempo Cues",
+                    sample_rate_hz=sr44,
+                    master_bpm=120.0,
+                    tracks=(trk_h14,),
+                    clips=(StemClip("c-h14", "trk-h14", StemKind.FULL_MIX, sr44 * 8),),
+                    tempo_automation=tempo_auto,
+                    cue_markers=(
+                        CueMarker(
+                            cue_id="cue-b8",
+                            label="Beat8",
+                            position_beats=8.0,
+                            kind=CueKind.HOT_CUE,
+                        ),
+                    ),
+                )
+                win.timeline_widget.set_manifest(m_h14, reset_undo=True, record_undo=False)
+                cue_dlg_h14 = win.create_cue_markers_dialog()
+                try:
+                    assert len(cue_dlg_h14._phrase_presets) == 1
+                    assert cue_dlg_h14._phrase_presets[0][1] == pytest.approx(8.0, abs=0.05)
+                finally:
+                    cue_dlg_h14.close()
+                    cue_dlg_h14.deleteLater()
+                pal_items = win.build_command_palette_items()
+                jump_b8 = next(it for it in pal_items if it.command_id == "jump.cue.cue-b8")
+                jump_b8.callback()
+                assert abs(win.timeline_widget.state.playhead_frame - beat8_frame) <= 4
+
+                # L10: Command palette callbacks read live manifest (not stale open-time closure!)
+                mono_cmd = next(it for it in pal_items if it.command_id == "transport.mono")
+                assert not win.manifest.mono_club_check
+                # Mutate manifest AFTER building palette items
+                win.set_mono_club_check(True)
+                assert bool(win.manifest.mono_club_check) is True
+                mono_cmd.callback()
+                assert not win.manifest.mono_club_check
+
+                # L9: Phrase loop request does NOT double-seek the mixer!
+                seek_log: list[int] = []
+                orig_seek44 = mixer44.seek
+
+                def _spy_seek44(frame: int) -> None:
+                    seek_log.append(int(frame))
+                    orig_seek44(frame)
+
+                monkeypatch.setattr(mixer44, "seek", _spy_seek44)
+                win._on_phrase_loop_requested(sr44, sr44 * 3)
+                assert seek_log == []
+                monkeypatch.undo()
+
+                # M8: Bare Tab on timeline toggles Focus Mode; Tab in QLineEdit does NOT!
+                win.resize(1440, 900)
+                win.show()
+                qt_app.processEvents()
+                win.timeline_widget.setFocus()
+                qt_app.processEvents()
+                assert not win.is_focus_mode
+                tab_ev = QtGui.QKeyEvent(
+                    QtCore.QEvent.Type.KeyPress,
+                    QtCore.Qt.Key.Key_Tab,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+                QtWidgets.QApplication.sendEvent(win.timeline_widget, tab_ev)
+                assert bool(win.is_focus_mode) is True
+                # Tab when focused on library search_edit must NOT toggle Focus Mode
+                monkeypatch.setattr(
+                    QtWidgets.QApplication, "focusWidget", lambda: win.library_dock.search_edit
+                )
+                tab_ev2 = QtGui.QKeyEvent(
+                    QtCore.QEvent.Type.KeyPress,
+                    QtCore.Qt.Key.Key_Tab,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+                QtWidgets.QApplication.sendEvent(win, tab_ev2)
+                assert bool(win.is_focus_mode) is True
+                monkeypatch.undo()
+                win.toggle_focus_mode()  # Restore normal docks
+
+                # M12: Repeated load_demo_showcase_interactive() cleans up prior demo temp dir!
+                win.load_demo_showcase_interactive()
+                first_demo_dir = win._demo_temp_dir
+                assert first_demo_dir is not None
+                first_path = Path(first_demo_dir.name)
+                assert first_path.is_dir()
+                win.load_demo_showcase_interactive()
+                assert not first_path.exists()
+
+                # M9: StemSeparationDialog stages temp WAV off the GUI thread!
+                onnx_m9 = tmp_path / "m9_async_stage.onnx"
+                onnx_m9.write_bytes(_build_minimal_time_mid_side_onnx_bytes())
+                inst_m9 = win.model_manager.install_custom_onnx(
+                    onnx_m9,
+                    task=ModelTask.VOCAL_SEPARATION,
+                    output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+                )
+                sep_m9 = win.create_stem_separation_dialog("track-inst")
+                assert sep_m9 is not None
+                stage_tids: list[int] = []
+                orig_stage = sep_m9._ensure_source_wav_path
+
+                def _spy_stage() -> Path:
+                    stage_tids.append(threading.get_ident())
+                    return orig_stage()
+
+                monkeypatch.setattr(sep_m9, "_ensure_source_wav_path", _spy_stage)
+                try:
+                    for idx in range(sep_m9.model_combo.count()):
+                        ent = sep_m9.model_combo.itemData(idx)
+                        if ent is not None and ent.model_id == inst_m9.model_id:
+                            sep_m9.model_combo.setCurrentIndex(idx)
+                            break
+                    assert sep_m9.start_separation() is True
+                    # Immediately after start_separation(), GUI thread did NOT write temp WAV!
+                    deadline = time.monotonic() + 20.0
+                    while sep_m9.is_running and time.monotonic() < deadline:
+                        qt_app.processEvents()
+                        time.sleep(0.02)
+                    qt_app.processEvents()
+                    assert len(stage_tids) == 1
+                    assert stage_tids[0] != gui_tid
+                finally:
+                    sep_m9.close()
+                    sep_m9.deleteLater()
+                    qt_app.processEvents()
+                monkeypatch.undo()
+
+                # M11, M14: StemSeparationDialog guards deleted C++ dialog & stale project_gen!
+                sep_dlg = win.create_stem_separation_dialog("track-inst")
+                assert sep_dlg is not None
+                try:
+                    # M14: Switch project -> stale separation_completed must NOT mutate new project
+                    win.new_project(title="Fresh After Sep")
+                    sep_dlg.separation_completed.emit(
+                        "track-inst",
+                        {StemKind.VOCALS: np.zeros((1024, 2), dtype=np.float32)},
+                        "stale-model",
+                    )
+                    qt_app.processEvents()
+                    assert win.manifest.title == "Fresh After Sep"
+                    assert win.manifest.clips == ()
+
+                    # M11: Alive flag drops to False when dialog is destroyed
+                    alive_ref = sep_dlg._alive_flag
+                    assert alive_ref[0] is True
+                finally:
+                    sep_dlg.close()
+                    sep_dlg.deleteLater()
+                    qt_app.processEvents()
+                    qt_app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+                    qt_app.processEvents()
+                assert alive_ref[0] is False
+            finally:
+                # M12: dispose() clears _bound_mipmaps & _track_source_paths
+                win.dispose()
+                assert len(win._bound_mipmaps) == 0
+                assert len(win._track_source_paths) == 0
+                win.close()
+                qt_app.processEvents()
+
+
+def test_pass2_h1_h2_h4_m1_l5_gui_main_regressions(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    tmp_path: Path,
+) -> None:
+    """Pass-2 H1, H2, H4 (dock), M1, L5 regressions in gui_main.py."""
+    from types import SimpleNamespace
+
+    from mashup_studio.gui_main import _resample_track_metadata_to_sample_rate
+
+    _adapter, device = wgpu_device
+
+    # H1-a: _resample_track_metadata_to_sample_rate handles bumped first downbeat cleanly
+    # At 48k -> 44.1k (scale=0.91875): round(6*scale)=6 and round(7*scale)=6 -> downbeat bumps to 7!
+    bumped_grid = BeatGrid(
+        sample_rate_hz=48_000,
+        total_frames=48_000,
+        nominal_bpm=120.0,
+        beats=(
+            BeatMarker(6.0 / 48_000.0, 6, 4, 0, False, 0.9),
+            BeatMarker(7.0 / 48_000.0, 7, 1, 1, True, 0.95),
+        ),
+        beats_per_bar=4,
+        first_downbeat_frame=7,
+    )
+    trk_bumped = SourceTrackRef(
+        track_id="trk-h1-bump",
+        audio_sha256=_sha("h1-bump"),
+        original_filename="bump.wav",
+        duration_frames=48_000,
+        sample_rate_hz=48_000,
+        beat_grid=bumped_grid,
+    )
+    res_bumped = _resample_track_metadata_to_sample_rate(trk_bumped, 44_100)
+    assert res_bumped.beat_grid is not None
+    assert res_bumped.beat_grid.sample_rate_hz == 44_100
+    assert res_bumped.beat_grid.first_downbeat_frame == 7
+    assert res_bumped.beat_grid.beats[1].sample_frame == 7
+
+    # H1-b: _resample_track_metadata_to_sample_rate preserves BeatGrid when beats=()
+    empty_grid = BeatGrid(
+        sample_rate_hz=48_000,
+        total_frames=48_000,
+        nominal_bpm=126.0,
+        beats=(),
+        beats_per_bar=4,
+        first_downbeat_frame=1000,
+    )
+    trk_empty_bg = SourceTrackRef(
+        track_id="trk-h1-empty",
+        audio_sha256=_sha("h1-empty"),
+        original_filename="empty_bg.wav",
+        duration_frames=48_000,
+        sample_rate_hz=48_000,
+        beat_grid=empty_grid,
+    )
+    res_empty = _resample_track_metadata_to_sample_rate(trk_empty_bg, 44_100)
+    assert res_empty.beat_grid is not None
+    assert res_empty.beat_grid.beats == ()
+    assert res_empty.beat_grid.sample_rate_hz == 44_100
+    assert res_empty.beat_grid.total_frames == res_empty.duration_frames
+
+    # Build a real window to verify H2, H4 (dock), M1, and L5 end-to-end
+    sr44 = 44_100
+    sr48 = 48_000
+    provider = _TmpDirectoryProvider(tmp_path / "pass2_shell")
+    layout = provider.resolve()
+    layout.data_dir.mkdir(parents=True, exist_ok=True)
+    layout.cache_dir.mkdir(parents=True, exist_ok=True)
+    layout.config_dir.mkdir(parents=True, exist_ok=True)
+
+    with TrackAnalysisStore(directory_provider=provider) as store:
+        model_mgr = ModelManager(directory_provider=provider)
+        win = MashupMainWindow(
+            manifest=MashupProjectManifest(
+                project_id="p-pass2", title="Pass2", sample_rate_hz=sr44
+            ),
+            store=store,
+            model_manager=model_mgr,
+            directory_provider=provider,
+            device=device,
+            adapter=_adapter,
+            no_audio=True,
+        )
+        try:
+            # H2-a: predecoded_stereo path shrinks existing track & clamps sibling clips!
+            short44_wav = tmp_path / "h2_short44.wav"
+            short44_n = sr44 // 2  # 22_050 frames (< 48_000)
+            sig44 = np.zeros((short44_n, 2), dtype=np.float32)
+            soundfile.write(str(short44_wav), sig44, sr44, subtype="FLOAT")
+
+            trk_h2a = SourceTrackRef(
+                track_id="trk-h2a",
+                audio_sha256=_sha("h2a"),
+                original_filename="h2a.wav",
+                duration_frames=sr48,
+                sample_rate_hz=sr48,
+                source_path=str(short44_wav),
+            )
+            sibling_h2a = StemClip(
+                clip_id="clip-h2a-sib",
+                track_id="trk-h2a",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=0,
+                source_out_frame=sr48,
+                time_map=(WarpAnchor(0, 0), WarpAnchor(sr48, sr48)),
+            )
+            m_h2a = MashupProjectManifest(
+                project_id="p-h2a",
+                title="H2 Predecode",
+                sample_rate_hz=sr44,
+                tracks=(trk_h2a,),
+                clips=(sibling_h2a,),
+            )
+            win.timeline_widget.set_manifest(m_h2a, reset_undo=True, record_undo=False)
+            added_h2a = win.add_track_to_timeline(trk_h2a, stem_kind=StemKind.VOCALS)
+            assert added_h2a.source_out_frame == short44_n
+            cur_trk_h2a = win.timeline_widget.state.track_by_id("trk-h2a")
+            cur_sib_h2a = win.timeline_widget.state.clip_by_id("clip-h2a-sib")
+            assert cur_trk_h2a is not None
+            assert cur_trk_h2a.duration_frames == short44_n
+            assert cur_sib_h2a is not None
+            assert cur_sib_h2a.source_out_frame == short44_n
+            assert cur_sib_h2a.time_map == ()
+
+            # H2-b: post-add disk rehydration path shrinks existing track & clamps sibling clips!
+            short48_wav = tmp_path / "h2_short48.wav"
+            short48_n = sr48 // 2  # 24_000 frames (< 48_000)
+            sig48 = np.zeros((short48_n, 2), dtype=np.float32)
+            soundfile.write(str(short48_wav), sig48, sr48, subtype="FLOAT")
+
+            trk_h2b = SourceTrackRef(
+                track_id="trk-h2b",
+                audio_sha256=_sha("h2b"),
+                original_filename="h2b.wav",
+                duration_frames=sr48,
+                sample_rate_hz=sr48,
+                source_path=str(short48_wav),
+            )
+            sibling_h2b = StemClip(
+                clip_id="clip-h2b-sib",
+                track_id="trk-h2b",
+                stem_kind=StemKind.FULL_MIX,
+                source_in_frame=0,
+                source_out_frame=sr48,
+                time_map=(WarpAnchor(0, 0), WarpAnchor(sr48, sr48)),
+            )
+            m_h2b = MashupProjectManifest(
+                project_id="p-h2b",
+                title="H2 Rehydrate",
+                sample_rate_hz=sr48,
+                tracks=(trk_h2b,),
+                clips=(sibling_h2b,),
+            )
+            win.timeline_widget.set_manifest(m_h2b, reset_undo=True, record_undo=False)
+            added_h2b = win.add_track_to_timeline(trk_h2b, stem_kind=StemKind.VOCALS)
+            assert added_h2b.source_out_frame == short48_n
+            cur_trk_h2b = win.timeline_widget.state.track_by_id("trk-h2b")
+            cur_sib_h2b = win.timeline_widget.state.clip_by_id("clip-h2b-sib")
+            assert cur_trk_h2b is not None
+            assert cur_trk_h2b.duration_frames == short48_n
+            assert cur_sib_h2b is not None
+            assert cur_sib_h2b.source_out_frame == short48_n
+            assert cur_sib_h2b.time_map == ()
+
+            # H4 (dock): focusOut on BipolarDbSlider commits open dock undo transaction cleanly!
+            def _in_txn() -> bool:
+                return win.timeline_widget.controller.undo_stack.in_transaction
+
+            win.timeline_widget.controller.set_selected_clip(added_h2b.clip_id)
+            win.timeline_widget.clip_selected.emit(added_h2b.clip_id)
+            qt_app.processEvents()
+            low_sl = win.transport_dock.low_slider
+            pt0 = QtCore.QPointF(40.0, 10.0)
+            low_sl.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    pt0,
+                    pt0,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            assert win.transport_dock.has_active_slider_transaction() is True
+            assert _in_txn() is True
+            low_sl.focusOutEvent(QtGui.QFocusEvent(QtCore.QEvent.Type.FocusOut))
+            qt_app.processEvents()
+            assert win.transport_dock.has_active_slider_transaction() is False
+            assert _in_txn() is False
+
+            # Explicit Escape on dock slider still rolls back without committing!
+            undo_before_esc = win.timeline_widget.controller.undo_stack.undo_count
+            low_sl.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    pt0,
+                    pt0,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            low_sl.setValue(-40)
+            qt_app.processEvents()
+            assert win.transport_dock.has_active_slider_transaction() is True
+            assert _in_txn() is True
+            esc_ev = QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+            QtWidgets.QApplication.sendEvent(low_sl, esc_ev)
+            qt_app.processEvents()
+            assert win.transport_dock.has_active_slider_transaction() is False
+            assert _in_txn() is False
+            assert win.timeline_widget.controller.undo_stack.undo_count == undo_before_esc
+            cur_h2b_after_esc = win.timeline_widget.state.clip_by_id(added_h2b.clip_id)
+            assert cur_h2b_after_esc is not None
+            assert cur_h2b_after_esc.isolator.low_gain_db == pytest.approx(0.0)
+
+            # M1: relink_track_audio to a SHORTER WAV shrinks duration_frames, beat_grid & phrases!
+            long_n = sr48 * 2  # 96_000
+            short_relink_n = sr48 // 2  # 24_000
+            grid_long = _make_beat_grid(long_n, bpm=120.0, sr=sr48)
+            phrases_long = (
+                PhraseSegment(
+                    label=PhraseLabel.INTRO,
+                    start_seconds=0.0,
+                    end_seconds=1.0,
+                    start_frame=0,
+                    end_frame=sr48,
+                    start_bar=0,
+                    end_bar=1,
+                ),
+                PhraseSegment(
+                    label=PhraseLabel.CHORUS,
+                    start_seconds=1.0,
+                    end_seconds=2.0,
+                    start_frame=sr48,
+                    end_frame=long_n,
+                    start_bar=1,
+                    end_bar=2,
+                ),
+            )
+            trk_m1 = SourceTrackRef(
+                track_id="trk-m1-shrink",
+                audio_sha256=_sha("m1-orig"),
+                original_filename="long.wav",
+                duration_frames=long_n,
+                sample_rate_hz=sr48,
+                beat_grid=grid_long,
+                phrases=phrases_long,
+            )
+            clip_m1 = StemClip("clip-m1", "trk-m1-shrink", StemKind.FULL_MIX, long_n)
+            m_m1 = MashupProjectManifest(
+                project_id="p-m1",
+                title="Relink Shrink M1",
+                sample_rate_hz=sr48,
+                tracks=(trk_m1,),
+                clips=(clip_m1,),
+            )
+            win.timeline_widget.set_manifest(m_m1, reset_undo=True, record_undo=False)
+            assert win.relink_track_audio("trk-m1-shrink", short48_wav) is True
+            relinked = win.timeline_widget.state.track_by_id("trk-m1-shrink")
+            relinked_clip = win.timeline_widget.state.clip_by_id("clip-m1")
+            assert relinked is not None
+            assert relinked.duration_frames == short_relink_n
+            assert relinked.beat_grid is not None
+            assert relinked.beat_grid.total_frames == short_relink_n
+            assert all(b.sample_frame < short_relink_n for b in relinked.beat_grid.beats)
+            assert len(relinked.phrases) == 1
+            assert relinked.phrases[0].end_frame == short_relink_n
+            assert relinked_clip is not None
+            assert relinked_clip.source_out_frame == short_relink_n
+
+            # L5: _on_audio_device_selected clears pending loop seek & prefers pending_target
+            def _pending_seek() -> tuple[int | None, int | None]:
+                return (win._pending_loop_seek_target, win._pending_loop_seek_end)
+
+            win._pending_loop_seek_target = 12_000
+            win._pending_loop_seek_end = 48_000
+            fake_mixer = SimpleNamespace(
+                is_closed=False,
+                stats=SimpleNamespace(playhead_frame=49_500),
+                stop_audio_stream=lambda: None,
+                stop_feeder=lambda: None,
+            )
+            orig_mixer = win._mixer
+            orig_active = win._mixer_stream_active
+            try:
+                win._mixer = cast("MashupMixer", fake_mixer)
+                win._mixer_stream_active = True
+                win._selected_audio_device_index = 0
+                win._on_audio_device_selected(1)
+                assert _pending_seek() == (None, None)
+                assert win._playback_anchor_frame == 12_000
+            finally:
+                win._mixer = orig_mixer
+                win._mixer_stream_active = orig_active
+        finally:
+            win.dispose()
+            win.close()
+            qt_app.processEvents()
+
+
+def test_pass3_high1_high2_medium1_shell_mid_drag_commits_and_slider_clip_switch(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+    tmp_path: Path,
+) -> None:
+    """Pass-3 HIGH-1, HIGH-2, MEDIUM-1: Mid-drag edits, non-Shift Escape, & Shift clip switch."""
+    from mashup_studio.gui_widgets import BipolarDbSlider
+    from mashup_studio.timeline_state import TimelineInteractionMode
+
+    adapter, device = wgpu_device
+    sr = DEFAULT_SAMPLE_RATE_HZ
+    frames = sr * 4
+    provider = _TmpDirectoryProvider(tmp_path / "pass3_shell")
+    layout = provider.resolve()
+    layout.data_dir.mkdir(parents=True, exist_ok=True)
+    layout.cache_dir.mkdir(parents=True, exist_ok=True)
+    layout.config_dir.mkdir(parents=True, exist_ok=True)
+
+    trk_a = SourceTrackRef(
+        track_id="trk-p3-a",
+        audio_sha256=_sha("p3-a"),
+        original_filename="clip_a.wav",
+        duration_frames=frames,
+        sample_rate_hz=sr,
+    )
+    trk_b = SourceTrackRef(
+        track_id="trk-p3-b",
+        audio_sha256=_sha("p3-b"),
+        original_filename="clip_b.wav",
+        duration_frames=frames,
+        sample_rate_hz=sr,
+    )
+    clip_a = StemClip(
+        clip_id="clip-p3-a",
+        track_id="trk-p3-a",
+        stem_kind=StemKind.FULL_MIX,
+        source_out_frame=frames,
+        isolator=IsolatorSettings(low_gain_db=-6.0),
+    )
+    clip_b = StemClip(
+        clip_id="clip-p3-b",
+        track_id="trk-p3-b",
+        stem_kind=StemKind.VOCALS,
+        source_out_frame=frames,
+        isolator=IsolatorSettings(low_gain_db=3.0),
+    )
+    manifest = MashupProjectManifest(
+        project_id="proj-p3",
+        title="Pass3 Shell",
+        sample_rate_hz=sr,
+        master_bpm=124.0,
+        tracks=(trk_a, trk_b),
+        clips=(clip_a, clip_b),
+    )
+
+    with TrackAnalysisStore(directory_provider=provider) as store:
+        model_mgr = ModelManager(directory_provider=provider)
+        win = MashupMainWindow(
+            manifest=manifest,
+            store=store,
+            model_manager=model_mgr,
+            directory_provider=provider,
+            device=device,
+            adapter=adapter,
+            no_audio=True,
+        )
+        win.resize(1280, 760)
+        win.show()
+        qt_app.processEvents()
+        try:
+            tw = win.timeline_widget
+            td = win.transport_dock
+            low_sl = td.low_slider
+            assert isinstance(low_sl, BipolarDbSlider)
+
+            def _mode() -> TimelineInteractionMode:
+                return tw.state.interaction_mode
+
+            def _owns_txn() -> bool:
+                return tw._drag_owns_transaction
+
+            def _fine_anchor() -> float | None:
+                return low_sl._fine_anchor_x
+
+            # 1. HIGH-1: _commit_manifest_edit & _apply_separated_stems_to_track mid-drag
+            tl_layout = tw.state.compute_layout()
+            vp = tw.state.viewport
+            lane0 = tl_layout.lanes[0]
+            drag_pt = QtCore.QPointF(
+                vp.frame_to_x(float(frames // 2)),
+                lane0.y + lane0.height * 0.5,
+            )
+            tw.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    drag_pt,
+                    drag_pt,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+            assert _owns_txn() is True
+            assert tw.controller.undo_stack.in_transaction is True
+
+            win._commit_manifest_edit(
+                replace(win.manifest, master_bpm=130.0),
+                "Set master BPM (130.0)",
+            )
+            assert _mode() is TimelineInteractionMode.IDLE
+            assert tw._active_drag_button is None
+            assert _owns_txn() is False
+            assert tw.controller.undo_stack.can_undo is True
+            assert tw.controller.undo_stack.undo_description == "Set master BPM (130.0)"
+
+            # Start another clip drag and apply separated stems mid-drag
+            tw.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    drag_pt,
+                    drag_pt,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert _mode() is TimelineInteractionMode.DRAGGING_CLIP
+            stems_payload = {
+                StemKind.VOCALS: np.zeros((frames, 2), dtype=np.float32),
+                StemKind.INSTRUMENTAL: np.zeros((frames, 2), dtype=np.float32),
+            }
+            created = win._apply_separated_stems_to_track("trk-p3-a", stems_payload, "test-sep")
+            assert len(created) == 2
+            assert _mode() is TimelineInteractionMode.IDLE
+            assert tw._active_drag_button is None
+            assert _owns_txn() is False
+            assert tw.controller.undo_stack.can_undo is True
+            assert (tw.controller.undo_stack.undo_description or "").startswith("Separate stems")
+            assert tw.undo() is True
+            assert tw.state.clip_by_id("clip-p3-a") is not None
+
+            # 2. HIGH-2: Non-Shift handle drag + Escape in TransportIsolatorDock prevents
+            #    subsequent mouseMoveEvent from moving slider or recording spurious undo edits
+            tw.controller.set_selected_clip("clip-p3-b")
+            tw.clip_selected.emit("clip-p3-b")
+            qt_app.processEvents()
+            assert low_sl.value() == 30  # +3.0 dB
+
+            opt = QtWidgets.QStyleOptionSlider()
+            low_sl.initStyleOption(opt)
+            hrect = low_sl.style().subControlRect(
+                QtWidgets.QStyle.ComplexControl.CC_Slider,
+                opt,
+                QtWidgets.QStyle.SubControl.SC_SliderHandle,
+                low_sl,
+            )
+            hpt = QtCore.QPointF(hrect.center())
+            undo_before_esc = tw.controller.undo_stack.undo_count
+            low_sl.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    hpt,
+                    hpt,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            assert low_sl.isSliderDown() is True
+            assert td.has_active_slider_transaction() is True
+            move_pt = QtCore.QPointF(hpt.x() - 35.0, hpt.y())
+            low_sl.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    move_pt,
+                    move_pt,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            qt_app.processEvents()
+            c_b_mid = tw.state.clip_by_id("clip-p3-b")
+            assert c_b_mid is not None
+            assert c_b_mid.isolator.low_gain_db != pytest.approx(3.0)
+
+            esc_ev = QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+            QtWidgets.QApplication.sendEvent(low_sl, esc_ev)
+            qt_app.processEvents()
+            assert low_sl.isSliderDown() is False
+            assert td.has_active_slider_transaction() is False
+            assert tw.controller.undo_stack.undo_count == undo_before_esc
+            c_b_reverted = tw.state.clip_by_id("clip-p3-b")
+            assert c_b_reverted is not None
+            assert c_b_reverted.isolator.low_gain_db == pytest.approx(3.0)
+
+            # Subsequent mouseMoveEvent with LeftButton held must NOT move slider or record undo!
+            stale_pt = QtCore.QPointF(hpt.x() - 50.0, hpt.y())
+            low_sl.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    stale_pt,
+                    stale_pt,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            qt_app.processEvents()
+            c_b_after_stale = tw.state.clip_by_id("clip-p3-b")
+            assert c_b_after_stale is not None
+            assert c_b_after_stale.isolator.low_gain_db == pytest.approx(3.0)
+            assert tw.controller.undo_stack.undo_count == undo_before_esc
+
+            # 3. MEDIUM-1: Switching selected clip mid-Shift-drag cancels fine-drag cleanly
+            #    without jumping clip_B to clip_A's value!
+            tw.controller.set_selected_clip("clip-p3-a")
+            tw.clip_selected.emit("clip-p3-a")
+            qt_app.processEvents()
+            assert low_sl.value() == -60  # -6.0 dB
+
+            shift_pt0 = QtCore.QPointF(40.0, 10.0)
+            low_sl.mousePressEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    shift_pt0,
+                    shift_pt0,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            assert low_sl.isSliderDown() is True
+            assert _fine_anchor() is not None
+            shift_pt1 = QtCore.QPointF(60.0, 10.0)
+            low_sl.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    shift_pt1,
+                    shift_pt1,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            qt_app.processEvents()
+            c_a_dragged = tw.state.clip_by_id("clip-p3-a")
+            assert c_a_dragged is not None
+            assert c_a_dragged.isolator.low_gain_db == pytest.approx(-5.0)
+
+            # Switch to clip_B mid-Shift-drag (no mouseReleaseEvent!)
+            tw.controller.set_selected_clip("clip-p3-b")
+            tw.clip_selected.emit("clip-p3-b")
+            qt_app.processEvents()
+            assert low_sl.isSliderDown() is False
+            assert _fine_anchor() is None
+            assert low_sl.value() == 30  # +3.0 dB (clip_B's own value)
+
+            # Continued Shift mouseMoveEvent must NOT jump clip_B toward clip_A's anchor (-6.0 dB)!
+            shift_pt2 = QtCore.QPointF(70.0, 10.0)
+            low_sl.mouseMoveEvent(
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseMove,
+                    shift_pt2,
+                    shift_pt2,
+                    QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                )
+            )
+            qt_app.processEvents()
+            c_b_final = tw.state.clip_by_id("clip-p3-b")
+            assert c_b_final is not None
+            assert c_b_final.isolator.low_gain_db == pytest.approx(3.0)
+            assert low_sl.value() == 30
+        finally:
+            win.dispose()
+            win.close()
+            qt_app.processEvents()

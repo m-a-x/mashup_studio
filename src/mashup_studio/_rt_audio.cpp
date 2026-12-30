@@ -230,6 +230,9 @@ std::tuple<float, float, bool, bool> probe_denormal_flush(float subnormal_value)
 
 #if MASHUP_RT_HAS_SSE_MXCSR
     const unsigned int before_mxcsr = _mm_getcsr();
+#elif defined(__aarch64__)
+    std::uint64_t before_fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(before_fpcr));
 #endif
     {
         ScopedDenormalFlush guard;
@@ -246,6 +249,10 @@ std::tuple<float, float, bool, bool> probe_denormal_flush(float subnormal_value)
     }
 #if MASHUP_RT_HAS_SSE_MXCSR
     restored = (_mm_getcsr() == before_mxcsr);
+#elif defined(__aarch64__)
+    std::uint64_t after_fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(after_fpcr));
+    restored = (after_fpcr == before_fpcr);
 #endif
     return std::make_tuple(ftz_out, daz_out, flags_active, restored);
 }
@@ -259,6 +266,9 @@ std::tuple<double, double, bool, bool> probe_denormal_flush_double(double subnor
 
 #if MASHUP_RT_HAS_SSE_MXCSR
     const unsigned int before_mxcsr = _mm_getcsr();
+#elif defined(__aarch64__)
+    std::uint64_t before_fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(before_fpcr));
 #endif
     {
         ScopedDenormalFlush guard;
@@ -275,6 +285,10 @@ std::tuple<double, double, bool, bool> probe_denormal_flush_double(double subnor
     }
 #if MASHUP_RT_HAS_SSE_MXCSR
     restored = (_mm_getcsr() == before_mxcsr);
+#elif defined(__aarch64__)
+    std::uint64_t after_fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(after_fpcr));
+    restored = (after_fpcr == before_fpcr);
 #endif
     return std::make_tuple(ftz_out, daz_out, flags_active, restored);
 }
@@ -450,13 +464,16 @@ public:
     }
 
     AudioOutputArray pop(std::size_t max_frames) {
-        auto out = std::make_unique<float[]>(max_frames * kStereoChannels);
+        const std::size_t capped = std::min<std::size_t>(
+            max_frames, static_cast<std::size_t>(ring_.capacity)
+        );
+        auto out = std::make_unique<float[]>(capped * kStereoChannels);
         std::size_t got = 0;
         {
             nb::gil_scoped_release release;
-            got = ring_.read_frames(out.get(), max_frames);
+            got = ring_.read_frames(out.get(), capped);
         }
-        if (got < max_frames) {
+        if (got < capped) {
             auto trimmed = std::make_unique<float[]>(got * kStereoChannels);
             if (got > 0) {
                 std::memcpy(trimmed.get(), out.get(), got * kStereoChannels * sizeof(float));
@@ -943,62 +960,123 @@ int host_api_priority(PaHostApiTypeId type) noexcept {
 #endif
 }
 
+struct HostApiRecord {
+    int index{0};
+    int type_id{0};
+    std::string name;
+    int device_count{0};
+    int default_output_device{-1};
+    bool is_default{false};
+    int low_latency_priority{0};
+};
+
+struct AudioDeviceRecord {
+    int index{0};
+    std::string name;
+    int host_api_index{0};
+    std::string host_api_name;
+    int host_api_type_id{0};
+    int low_latency_priority{0};
+    int max_input_channels{0};
+    int max_output_channels{0};
+    double default_low_output_latency{0.0};
+    double default_high_output_latency{0.0};
+    double default_sample_rate{0.0};
+    bool is_default_output{false};
+};
+
 std::vector<nb::dict> list_host_apis_py() {
-    PortAudioSession session;
-    std::vector<nb::dict> result;
-    const PaHostApiIndex count = Pa_GetHostApiCount();
-    if (count <= 0) {
-        return result;
-    }
-    const PaHostApiIndex default_api = Pa_GetDefaultHostApi();
-    result.reserve(static_cast<std::size_t>(count));
-    for (PaHostApiIndex idx = 0; idx < count; ++idx) {
-        const PaHostApiInfo* info = Pa_GetHostApiInfo(idx);
-        if (info == nullptr) {
-            continue;
+    std::vector<HostApiRecord> records;
+    {
+        nb::gil_scoped_release release;
+        PortAudioSession session;
+        const PaHostApiIndex count = Pa_GetHostApiCount();
+        if (count > 0) {
+            const PaHostApiIndex default_api = Pa_GetDefaultHostApi();
+            records.reserve(static_cast<std::size_t>(count));
+            for (PaHostApiIndex idx = 0; idx < count; ++idx) {
+                const PaHostApiInfo* info = Pa_GetHostApiInfo(idx);
+                if (info == nullptr) {
+                    continue;
+                }
+                HostApiRecord rec;
+                rec.index = static_cast<int>(idx);
+                rec.type_id = static_cast<int>(info->type);
+                rec.name = info->name ? info->name : "";
+                rec.device_count = info->deviceCount;
+                rec.default_output_device = static_cast<int>(info->defaultOutputDevice);
+                rec.is_default = (idx == default_api);
+                rec.low_latency_priority = host_api_priority(info->type);
+                records.push_back(std::move(rec));
+            }
         }
+    }
+
+    std::vector<nb::dict> result;
+    result.reserve(records.size());
+    for (const auto& rec : records) {
         nb::dict item;
-        item["index"] = static_cast<int>(idx);
-        item["type_id"] = static_cast<int>(info->type);
-        item["name"] = std::string(info->name ? info->name : "");
-        item["device_count"] = info->deviceCount;
-        item["default_output_device"] = static_cast<int>(info->defaultOutputDevice);
-        item["is_default"] = (idx == default_api);
-        item["low_latency_priority"] = host_api_priority(info->type);
+        item["index"] = rec.index;
+        item["type_id"] = rec.type_id;
+        item["name"] = rec.name;
+        item["device_count"] = rec.device_count;
+        item["default_output_device"] = rec.default_output_device;
+        item["is_default"] = rec.is_default;
+        item["low_latency_priority"] = rec.low_latency_priority;
         result.push_back(std::move(item));
     }
     return result;
 }
 
 std::vector<nb::dict> list_audio_devices_py() {
-    PortAudioSession session;
-    std::vector<nb::dict> result;
-    const PaDeviceIndex count = Pa_GetDeviceCount();
-    if (count <= 0) {
-        return result;
-    }
-    const PaDeviceIndex default_out = Pa_GetDefaultOutputDevice();
-    result.reserve(static_cast<std::size_t>(count));
-    for (PaDeviceIndex idx = 0; idx < count; ++idx) {
-        const PaDeviceInfo* info = Pa_GetDeviceInfo(idx);
-        if (info == nullptr) {
-            continue;
+    std::vector<AudioDeviceRecord> records;
+    {
+        nb::gil_scoped_release release;
+        PortAudioSession session;
+        const PaDeviceIndex count = Pa_GetDeviceCount();
+        if (count > 0) {
+            const PaDeviceIndex default_out = Pa_GetDefaultOutputDevice();
+            records.reserve(static_cast<std::size_t>(count));
+            for (PaDeviceIndex idx = 0; idx < count; ++idx) {
+                const PaDeviceInfo* info = Pa_GetDeviceInfo(idx);
+                if (info == nullptr) {
+                    continue;
+                }
+                const PaHostApiInfo* api_info = Pa_GetHostApiInfo(info->hostApi);
+                AudioDeviceRecord rec;
+                rec.index = static_cast<int>(idx);
+                rec.name = info->name ? info->name : "";
+                rec.host_api_index = static_cast<int>(info->hostApi);
+                rec.host_api_name = (api_info && api_info->name) ? api_info->name : "";
+                rec.host_api_type_id = api_info ? static_cast<int>(api_info->type) : 0;
+                rec.low_latency_priority = api_info ? host_api_priority(api_info->type) : 0;
+                rec.max_input_channels = info->maxInputChannels;
+                rec.max_output_channels = info->maxOutputChannels;
+                rec.default_low_output_latency = info->defaultLowOutputLatency;
+                rec.default_high_output_latency = info->defaultHighOutputLatency;
+                rec.default_sample_rate = info->defaultSampleRate;
+                rec.is_default_output = (idx == default_out);
+                records.push_back(std::move(rec));
+            }
         }
-        const PaHostApiInfo* api_info = Pa_GetHostApiInfo(info->hostApi);
+    }
+
+    std::vector<nb::dict> result;
+    result.reserve(records.size());
+    for (const auto& rec : records) {
         nb::dict item;
-        item["index"] = static_cast<int>(idx);
-        item["name"] = std::string(info->name ? info->name : "");
-        item["host_api_index"] = static_cast<int>(info->hostApi);
-        item["host_api_name"] =
-            std::string((api_info && api_info->name) ? api_info->name : "");
-        item["host_api_type_id"] = api_info ? static_cast<int>(api_info->type) : 0;
-        item["low_latency_priority"] = api_info ? host_api_priority(api_info->type) : 0;
-        item["max_input_channels"] = info->maxInputChannels;
-        item["max_output_channels"] = info->maxOutputChannels;
-        item["default_low_output_latency"] = info->defaultLowOutputLatency;
-        item["default_high_output_latency"] = info->defaultHighOutputLatency;
-        item["default_sample_rate"] = info->defaultSampleRate;
-        item["is_default_output"] = (idx == default_out);
+        item["index"] = rec.index;
+        item["name"] = rec.name;
+        item["host_api_index"] = rec.host_api_index;
+        item["host_api_name"] = rec.host_api_name;
+        item["host_api_type_id"] = rec.host_api_type_id;
+        item["low_latency_priority"] = rec.low_latency_priority;
+        item["max_input_channels"] = rec.max_input_channels;
+        item["max_output_channels"] = rec.max_output_channels;
+        item["default_low_output_latency"] = rec.default_low_output_latency;
+        item["default_high_output_latency"] = rec.default_high_output_latency;
+        item["default_sample_rate"] = rec.default_sample_rate;
+        item["is_default_output"] = rec.is_default_output;
         result.push_back(std::move(item));
     }
     return result;
@@ -1056,35 +1134,47 @@ public:
 
         // Pre-allocate all lane ring buffers and initialize DSP states BEFORE any stream runs.
         lanes_ = std::make_unique<LaneSlot[]>(static_cast<std::size_t>(max_lanes_));
-        for (int i = 0; i < max_lanes_; ++i) {
-            LaneSlot& slot = lanes_[i];
-            for (int r = 0; r < kRingsPerLane; ++r) {
-                slot.rings[r].init(ring_buffer_frames_);
-                slot.ring_in_retired[r] = false;
+        try {
+            for (int i = 0; i < max_lanes_; ++i) {
+                LaneSlot& slot = lanes_[i];
+                for (int r = 0; r < kRingsPerLane; ++r) {
+                    slot.rings[r].init(ring_buffer_frames_);
+                    slot.ring_in_retired[r] = false;
+                }
+                slot.swap_crossfade_total = smooth_samples_;
+                slot.lane_gain_smoother.configure(smooth_samples_, 0.0);
+                slot.hpf_mix_smoother.configure(smooth_samples_, 0.0);
+                slot.low_gain_smoother.configure(smooth_samples_, 1.0);
+                slot.mid_gain_smoother.configure(smooth_samples_, 1.0);
+                slot.high_gain_smoother.configure(smooth_samples_, 1.0);
+                slot.pocket_carve_db_smoother.configure(smooth_samples_, 0.0);
+                slot.pocket_carve.configure(static_cast<double>(sample_rate_hz_));
+                slot.isolator.update_if_changed(static_cast<double>(sample_rate_hz_), 246.0, 2500.0);
+                slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), 100.0);
+
+                auto* initial_src = new RingSourceView{0, 0, 0, 0, false};
+                slot.active_source.store(initial_src, std::memory_order_release);
+                slot.consumer_busy_mask.store(1u, std::memory_order_release);
             }
-            slot.swap_crossfade_total = smooth_samples_;
-            slot.lane_gain_smoother.configure(smooth_samples_, 0.0);
-            slot.hpf_mix_smoother.configure(smooth_samples_, 0.0);
-            slot.low_gain_smoother.configure(smooth_samples_, 1.0);
-            slot.mid_gain_smoother.configure(smooth_samples_, 1.0);
-            slot.high_gain_smoother.configure(smooth_samples_, 1.0);
-            slot.pocket_carve_db_smoother.configure(smooth_samples_, 0.0);
-            slot.pocket_carve.configure(static_cast<double>(sample_rate_hz_));
-            slot.isolator.update_if_changed(static_cast<double>(sample_rate_hz_), 246.0, 2500.0);
-            slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), 100.0);
 
-            auto* initial_src = new RingSourceView{0, 0, 0, 0, false};
-            slot.active_source.store(initial_src, std::memory_order_release);
-            slot.consumer_busy_mask.store(1u, std::memory_order_release);
+            master_gain_smoother_.configure(smooth_samples_, 0.0);
+            mono_blend_smoother_.configure(smooth_samples_, 0.0);
+
+            auto* initial_snap = new MixControlSnapshot();
+            initial_snap->snapshot_id = 1;
+            staged_snapshot_ = *initial_snap;
+            control_snapshot_.store(initial_snap, std::memory_order_release);
+        } catch (...) {
+            for (int i = 0; i < max_lanes_; ++i) {
+                const RingSourceView* cur_src =
+                    lanes_[i].active_source.exchange(nullptr, std::memory_order_acq_rel);
+                delete cur_src;
+            }
+            const MixControlSnapshot* cur_snap =
+                control_snapshot_.exchange(nullptr, std::memory_order_acq_rel);
+            delete cur_snap;
+            throw;
         }
-
-        master_gain_smoother_.configure(smooth_samples_, 0.0);
-        mono_blend_smoother_.configure(smooth_samples_, 0.0);
-
-        auto* initial_snap = new MixControlSnapshot();
-        initial_snap->snapshot_id = 1;
-        staged_snapshot_ = *initial_snap;
-        control_snapshot_.store(initial_snap, std::memory_order_release);
     }
 
     ~RealtimeMixerEngine() {
@@ -1591,7 +1681,10 @@ public:
             throw std::runtime_error("An audio or headless stream is already active.");
         }
 
-        capture_ring_.reset_idle();
+        {
+            std::lock_guard<std::mutex> cap_lock(capture_read_mutex_);
+            capture_ring_.reset_idle();
+        }
         headless_stop_requested_.store(false, std::memory_order_release);
         headless_running_.store(true, std::memory_order_release);
 
@@ -1650,13 +1743,17 @@ public:
     }
 
     AudioOutputArray read_headless_capture(std::size_t max_frames) {
-        auto out = std::make_unique<float[]>(max_frames * kStereoChannels);
+        const std::size_t capped = std::min<std::size_t>(
+            max_frames, static_cast<std::size_t>(capture_ring_.capacity)
+        );
+        auto out = std::make_unique<float[]>(capped * kStereoChannels);
         std::size_t got = 0;
         {
             nb::gil_scoped_release release;
-            got = capture_ring_.read_frames(out.get(), max_frames);
+            std::lock_guard<std::mutex> cap_lock(capture_read_mutex_);
+            got = capture_ring_.read_frames(out.get(), capped);
         }
-        if (got < max_frames) {
+        if (got < capped) {
             auto trimmed = std::make_unique<float[]>(got * kStereoChannels);
             if (got > 0) {
                 std::memcpy(trimmed.get(), out.get(), got * kStereoChannels * sizeof(float));
@@ -1920,11 +2017,15 @@ private:
         std::uint32_t frames,
         bool consume_audio,
         bool is_new_lane,
-        bool suppress_underrun = false
+        bool deactivating = false
     ) noexcept {
+        const bool suppress_underrun = deactivating;
         bool stale_for_current_seek = false;
 
-        if (src != nullptr && src->source_generation > 0) {
+        // While deactivating (7.5 ms fade-out tail), NEVER adopt a newly published
+        // active_source on this slot (e.g. from a recycled slot's prefill swap before
+        // lane_generation increments): drain only the already-adopted ring(s).
+        if (!deactivating && src != nullptr && src->source_generation > 0) {
             if (src->seek_generation > audio_seek_generation_) {
                 // Source belongs to a newer seek snapshot not yet adopted by render_slice_rt;
                 // defer adopting it until the next callback picks up that seek snapshot.
@@ -1988,7 +2089,7 @@ private:
                     completed_ring_swaps_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-        } else if (src != nullptr && is_new_lane) {
+        } else if (!deactivating && src != nullptr && is_new_lane) {
             slot.consumer_primary_ring = src->ring_idx;
             slot.consumer_fadeout_ring = -1;
             slot.swap_crossfade_remaining = 0;
@@ -2001,7 +2102,9 @@ private:
             );
         }
 
-        if (!consume_audio || stale_for_current_seek) {
+        if (!consume_audio || stale_for_current_seek
+            || slot.consumer_primary_ring < 0
+            || slot.consumer_primary_ring >= kRingsPerLane) {
             std::memset(
                 scratch_lane_in_.data(),
                 0,
@@ -2570,6 +2673,7 @@ private:
     PaStream* pa_stream_{nullptr};
 
     // Native C++ headless driver thread & pre-allocated capture ring
+    mutable std::mutex capture_read_mutex_;
     SpscRingBuffer capture_ring_;
     std::atomic<bool> headless_running_{false};
     std::atomic<bool> headless_stop_requested_{false};

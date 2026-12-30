@@ -64,7 +64,11 @@ from mashup_studio.model_manager import (
     compute_streaming_sha256,
     validate_track_b_model,
 )
-from mashup_studio.stem_post import apply_wiener_bleed_gate, extract_dry_lead_vocal
+from mashup_studio.stem_post import (
+    apply_wiener_bleed_gate,
+    extract_dry_lead_vocal,
+    validate_track_b_model_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
@@ -91,6 +95,8 @@ DEFAULT_STFT_N_FFT: Final[int] = 2_048
 DEFAULT_STFT_HOP_LENGTH: Final[int] = 512
 DEFAULT_POOL_WORKERS: Final[int] = 2
 DEFAULT_CANCEL_GRACE_SECONDS: Final[float] = 1.0
+DEFAULT_TEARDOWN_JOIN_SECONDS: Final[float] = 5.0
+_FINITE_CHECK_CHUNK_FRAMES: Final[int] = 262_144
 
 
 class OverlapMode(IntEnum):
@@ -238,9 +244,10 @@ class SeparationEngineConfig:
         if self.n_fft % 2 != 0:
             raise ContractValidationError(f"n_fft must be even, got {self.n_fft}.")
         _require_positive_int(self.hop_length, "hop_length")
-        if self.hop_length > self.n_fft:
+        if self.hop_length > self.n_fft // 2:
             raise ContractValidationError(
-                f"hop_length ({self.hop_length}) must be <= n_fft ({self.n_fft})."
+                f"hop_length ({self.hop_length}) must be <= n_fft // 2 ({self.n_fft // 2}) "
+                "for Hann COLA overlap-add."
             )
         if (
             isinstance(self.compensate, bool)
@@ -251,6 +258,10 @@ class SeparationEngineConfig:
             raise ContractValidationError(
                 f"compensate must be a positive finite float, got {self.compensate!r}."
             )
+        if self.karaoke_model_path is not None:
+            validate_track_b_model_path(self.karaoke_model_path)
+        if self.dereverb_model_path is not None:
+            validate_track_b_model_path(self.dereverb_model_path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,14 +511,55 @@ class DiskStemCacheStore:
             raise ContractValidationError(f"key must be a StemCacheKey, got {type(key).__name__}.")
         return self._cache_dir / key.relative_cache_path(".f32")
 
+    @staticmethod
+    def _is_finite_memmap(
+        mm: np.memmap[tuple[int, ...], np.dtype[np.float32]],
+    ) -> bool:
+        """Verify all float32 samples are finite via bounded-memory chunk scans."""
+        total_frames = int(mm.shape[0])
+        for pos in range(0, total_frames, _FINITE_CHECK_CHUNK_FRAMES):
+            if not bool(np.all(np.isfinite(mm[pos : pos + _FINITE_CHECK_CHUNK_FRAMES]))):
+                return False
+        return True
+
+    @staticmethod
+    def _close_memmap(mm: np.memmap[tuple[int, ...], np.dtype[np.float32]]) -> None:
+        mm_handle = getattr(mm, "_mmap", None)
+        close_fn = getattr(mm_handle, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(OSError, BufferError, ValueError):
+                close_fn()
+
     def contains(self, key: StemCacheKey) -> bool:
-        """Return True if a structurally valid cached stem file exists for ``key``."""
+        """Return True if a structurally valid, finite cached stem file exists for ``key``."""
         path = self.resolve_path(key)
         if not path.is_file():
             return False
-        size = path.stat().st_size
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return False
         frame_bytes = self._channels * 4
-        return size > 0 and (size % frame_bytes) == 0
+        if size <= 0 or (size % frame_bytes) != 0:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            return False
+        try:
+            mm = open_stem_memmap(path, channels=self._channels)
+        except CacheIntegrityError:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            return False
+        try:
+            is_finite = self._is_finite_memmap(mm)
+        finally:
+            self._close_memmap(mm)
+            del mm
+        if not is_finite:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            return False
+        return True
 
     def total_cache_bytes(self) -> int:
         """Return total disk footprint in bytes of all cached ``.f32`` stems."""
@@ -584,16 +636,49 @@ class DiskStemCacheStore:
         with _cross_process_quota_lock(self.stems_dir):
             return self._evict_to_quota_locked(protected_paths=protected_paths)
 
-    def put_stem(self, key: StemCacheKey, audio: NDArray[np.float32]) -> Path:
-        """Atomically write a 32-bit float stem file and enforce optional cache quota."""
+    def _validate_stem_audio_for_store(self, audio: NDArray[np.float32]) -> int:
+        """Validate audio array compatibility with store channel layout; return expected bytes."""
         arr = np.asarray(audio)
-        if self._channels == 1 and arr.ndim == 2 and arr.shape[1] != 1:
+        if not np.issubdtype(arr.dtype, np.floating):
             raise AudioProcessingError(
-                f"Mono DiskStemCacheStore cannot store {arr.shape[1]}-channel audio."
+                f"Expected floating-point audio array, got dtype {arr.dtype!r}."
             )
+        if arr.ndim == 1:
+            frames = int(arr.shape[0])
+        elif arr.ndim == 2:
+            frames = int(arr.shape[0])
+            if self._channels == 1 and arr.shape[1] != 1:
+                raise AudioProcessingError(
+                    f"Mono DiskStemCacheStore cannot store {arr.shape[1]}-channel audio."
+                )
+            if arr.shape[1] not in (1, 2):
+                raise AudioProcessingError(
+                    f"Expected mono or stereo audio (1 or 2 channels), got {arr.shape[1]}."
+                )
+        else:
+            raise AudioProcessingError(f"Expected 1D or 2D audio array, got {arr.ndim}D.")
+        if frames <= 0:
+            raise AudioProcessingError("Cannot write an empty audio buffer to a memmap stem file.")
+        return frames * self._channels * 4
+
+    def put_stem(
+        self,
+        key: StemCacheKey,
+        audio: NDArray[np.float32],
+        *,
+        protected_paths: frozenset[Path] = frozenset(),
+    ) -> Path:
+        """Atomically write a 32-bit float stem file and enforce optional cache quota."""
+        expected_size = self._validate_stem_audio_for_store(audio)
         path = self.resolve_path(key)
         if self._quota_bytes is None:
             return write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
+
+        if expected_size > self._quota_bytes:
+            raise AudioProcessingError(
+                f"Stem artifact {path.name} ({expected_size} bytes) exceeds configured "
+                f"cache_quota_bytes ({self._quota_bytes} bytes)."
+            )
 
         with _cross_process_quota_lock(self.stems_dir):
             written = write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
@@ -604,13 +689,86 @@ class DiskStemCacheStore:
                     f"Stem artifact {written.name} ({file_size} bytes) exceeds configured "
                     f"cache_quota_bytes ({self._quota_bytes} bytes)."
                 )
-            self._evict_to_quota_locked(protected_paths=frozenset({written}))
+            self._evict_to_quota_locked(protected_paths=protected_paths | frozenset({written}))
             return written
+
+    def put_stems(
+        self,
+        items: Mapping[StemCacheKey, NDArray[np.float32]],
+    ) -> dict[StemCacheKey, Path]:
+        """Atomically persist a multi-stem batch without evicting sibling stems in the job."""
+        if not items:
+            return {}
+
+        planned: list[tuple[StemCacheKey, Path, NDArray[np.float32], int]] = []
+        bytes_by_resolved: dict[Path, int] = {}
+        for key, audio in items.items():
+            path = self.resolve_path(key)
+            expected_size = self._validate_stem_audio_for_store(audio)
+            planned.append((key, path, audio, expected_size))
+            bytes_by_resolved[path.resolve()] = expected_size
+
+        if self._quota_bytes is None:
+            written_no_quota: dict[StemCacheKey, Path] = {}
+            newly_created_no_quota: list[Path] = []
+            try:
+                for key, path, audio, _size in planned:
+                    existed = path.is_file()
+                    written = write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
+                    written_no_quota[key] = written
+                    if not existed:
+                        newly_created_no_quota.append(written)
+                return written_no_quota
+            except BaseException:
+                for created_path in newly_created_no_quota:
+                    with contextlib.suppress(OSError):
+                        created_path.unlink(missing_ok=True)
+                raise
+
+        batch_total_bytes = sum(bytes_by_resolved.values())
+        if batch_total_bytes > self._quota_bytes:
+            raise AudioProcessingError(
+                f"Multi-stem batch ({len(bytes_by_resolved)} stems, {batch_total_bytes} bytes) "
+                f"exceeds configured cache_quota_bytes ({self._quota_bytes} bytes)."
+            )
+
+        with _cross_process_quota_lock(self.stems_dir):
+            written_by_key: dict[StemCacheKey, Path] = {}
+            newly_created: list[Path] = []
+            try:
+                for key, path, audio, _size in planned:
+                    existed = path.is_file()
+                    written = write_stem_memmap(path, audio, ensure_stereo=(self._channels == 2))
+                    written_by_key[key] = written
+                    if not existed:
+                        newly_created.append(written)
+
+                unique_paths = {p.resolve(): p for p in written_by_key.values()}
+                actual_total = sum(p.stat().st_size for p in unique_paths.values())
+                if actual_total > self._quota_bytes:
+                    raise AudioProcessingError(
+                        f"Multi-stem batch ({len(unique_paths)} stems, {actual_total} bytes) "
+                        f"exceeds configured cache_quota_bytes ({self._quota_bytes} bytes)."
+                    )
+
+                self._evict_to_quota_locked(protected_paths=frozenset(unique_paths.values()))
+                return written_by_key
+            except BaseException:
+                for created_path in newly_created:
+                    with contextlib.suppress(OSError):
+                        created_path.unlink(missing_ok=True)
+                raise
 
     def open_memmap(self, key: StemCacheKey) -> np.memmap[tuple[int, ...], np.dtype[np.float32]]:
         """Open a cached stem file via zero-copy read-only ``numpy.memmap``."""
         path = self.resolve_path(key)
         mm = open_stem_memmap(path, channels=self._channels)
+        if not self._is_finite_memmap(mm):
+            self._close_memmap(mm)
+            del mm
+            raise CacheIntegrityError(
+                f"Corrupted stem memmap {path}: file contains NaN or infinite sample values."
+            )
         with contextlib.suppress(OSError):
             os.utime(path, None)
         return mm
@@ -1118,8 +1276,11 @@ def numpy_stft(
     if n_fft % 2 != 0:
         raise ContractValidationError(f"n_fft must be even, got {n_fft}.")
     _require_positive_int(hop_length, "hop_length")
-    if hop_length > n_fft:
-        raise ContractValidationError(f"hop_length ({hop_length}) must be <= n_fft ({n_fft}).")
+    if hop_length > n_fft // 2:
+        raise ContractValidationError(
+            f"hop_length ({hop_length}) must be <= n_fft // 2 ({n_fft // 2}) "
+            "for Hann COLA overlap-add."
+        )
 
     arr = np.asarray(audio)
     if not np.issubdtype(arr.dtype, np.floating):
@@ -1140,19 +1301,26 @@ def numpy_stft(
     channels, num_samples = sig.shape
 
     if center:
-        pad = n_fft // 2
-        if num_samples > pad:
-            padded = np.pad(sig, ((0, 0), (pad, pad)), mode="reflect")
+        pad_left = n_fft // 2
+        # Guarantee the final original sample sits under full Hann COLA overlap (>= 0.5),
+        # preventing near-zero edge envelope explosion when num_samples is not a multiple of hop.
+        num_frames = 1 + math.ceil(num_samples / hop_length)
+        required_padded_len = (num_frames - 1) * hop_length + n_fft
+        pad_right = required_padded_len - (pad_left + num_samples)
+        if num_samples > max(pad_left, pad_right):
+            padded = np.pad(sig, ((0, 0), (pad_left, pad_right)), mode="reflect")
         else:
-            padded = np.pad(sig, ((0, 0), (pad, pad)), mode="constant")
+            padded = np.pad(sig, ((0, 0), (pad_left, pad_right)), mode="constant")
     else:
-        if num_samples < n_fft:
-            padded = np.pad(sig, ((0, 0), (0, n_fft - num_samples)), mode="constant")
+        if num_samples <= n_fft:
+            pad_right = n_fft - num_samples
         else:
-            padded = sig
+            rem = (num_samples - n_fft) % hop_length
+            pad_right = (hop_length - rem) % hop_length
+        padded = np.pad(sig, ((0, 0), (0, pad_right)), mode="constant") if pad_right > 0 else sig
+        padded_len = int(padded.shape[1])
+        num_frames = 1 + ((padded_len - n_fft) // hop_length)
 
-    padded_len = int(padded.shape[1])
-    num_frames = 1 + ((padded_len - n_fft) // hop_length)
     window = np.hanning(n_fft + 1)[:-1].astype(np.float64)
 
     n_freqs = (n_fft // 2) + 1
@@ -1188,8 +1356,11 @@ def numpy_istft(
     if n_fft % 2 != 0:
         raise ContractValidationError(f"n_fft must be even, got {n_fft}.")
     _require_positive_int(hop_length, "hop_length")
-    if hop_length > n_fft:
-        raise ContractValidationError(f"hop_length ({hop_length}) must be <= n_fft ({n_fft}).")
+    if hop_length > n_fft // 2:
+        raise ContractValidationError(
+            f"hop_length ({hop_length}) must be <= n_fft // 2 ({n_fft // 2}) "
+            "for Hann COLA overlap-add."
+        )
     if length is not None:
         _require_positive_int(length, "length")
 
@@ -1403,7 +1574,34 @@ class OnnxStemEngine:
         cfg_hop = self._config.hop_length
         cfg_seg = self._config.segment_frames
         if self._resolved_domain is not ModelInputDomain.STFT:
-            return (cfg_n_fft, cfg_hop, None, None, cfg_seg)
+            # Inspect static time dimension on 3D TIME-domain models: (B, C, T) or (B, T, C)
+            inputs = self._handle.session.get_inputs()
+            eff_seg = cfg_seg
+            if inputs:
+                in_shape = tuple(inputs[0].shape)
+                if len(in_shape) == 3:
+                    d1, d2 = in_shape[1], in_shape[2]
+                    d1_int = (
+                        int(d1)
+                        if isinstance(d1, int) and not isinstance(d1, bool) and d1 > 0
+                        else None
+                    )
+                    d2_int = (
+                        int(d2)
+                        if isinstance(d2, int) and not isinstance(d2, bool) and d2 > 0
+                        else None
+                    )
+                    if d2_int in (1, 2) and d1_int not in (1, 2):
+                        if d1_int is not None:
+                            eff_seg = d1_int
+                    elif d1_int in (1, 2) and d2_int not in (1, 2):
+                        if d2_int is not None:
+                            eff_seg = d2_int
+                    elif d2_int is not None and d2_int > 2:
+                        eff_seg = d2_int
+                    elif d1_int is not None and d1_int > 2:
+                        eff_seg = d1_int
+            return (cfg_n_fft, cfg_hop, None, None, eff_seg)
 
         inputs = self._handle.session.get_inputs()
         if not inputs:
@@ -1448,7 +1646,7 @@ class OnnxStemEngine:
                     hop_length = (
                         1024 if (dim_f >= 2048 and cfg_hop == DEFAULT_STFT_HOP_LENGTH) else cfg_hop
                     )
-            hop_length = min(hop_length, n_fft)
+            hop_length = min(hop_length, n_fft // 2)
 
         if dim_t is not None:
             # With center=True STFT, num_frames == 1 + (seg_len // hop_length).
@@ -2028,13 +2226,16 @@ class OnnxStemEngine:
                 total_frames=total_frames,
             )
 
+        # Preserve Stage-0 full vocal stem before post-processing modifies vocal buffers
+        raw_stage0_vocals = (
+            stitched_stems[StemKind.VOCALS]
+            if StemKind.VOCALS in stitched_stems
+            else stitched_stems.get(StemKind.LEAD_VOCALS)
+        )
+
         # Post-processing Stage 1: Two-Stage Dry Lead Acapella (Karaoke -> Dereverb)
         if two_stage_dry_vocal:
-            vocal_audio = (
-                stitched_stems[StemKind.VOCALS]
-                if StemKind.VOCALS in stitched_stems
-                else stitched_stems.get(StemKind.LEAD_VOCALS)
-            )
+            vocal_audio = raw_stage0_vocals
             if vocal_audio is None:
                 raise AudioProcessingError(
                     "two_stage_dry_vocal=True requires an extracted vocal stem "
@@ -2047,7 +2248,9 @@ class OnnxStemEngine:
                 dereverb_model_path=self._config.dereverb_model_path,
             )
             stitched_stems[StemKind.LEAD_VOCALS] = dry_result.dry_lead_vocals
-            if StemKind.VOCALS in requested or StemKind.VOCALS in stitched_stems:
+            # Do NOT overwrite StemKind.VOCALS with dry_lead_vocals when LEAD_VOCALS is also
+            # requested; keep the Stage-0 full vocal stem intact so VOCALS != LEAD_VOCALS.
+            if StemKind.VOCALS in requested and StemKind.LEAD_VOCALS not in requested:
                 stitched_stems[StemKind.VOCALS] = dry_result.dry_lead_vocals
             if StemKind.BACKING_VOCALS in requested:
                 stitched_stems[StemKind.BACKING_VOCALS] = dry_result.backing_vocals
@@ -2071,10 +2274,14 @@ class OnnxStemEngine:
                     stitched_stems[vocal_kind] = gated
 
         # Post-processing Stage 3: Re-apply phase-exact polarity-inverted subtraction
-        # AFTER two-stage dry vocal & bleed gate so requested stems sum identically to mix.
+        # AFTER two-stage dry vocal & bleed gate. When two_stage_dry_vocal=True and VOCALS
+        # is requested, subtract the full Stage-0 vocal stem so stripped backing harmonies
+        # and studio vocal reverb are NOT injected back into INSTRUMENTAL.
         if phase_exact_subtraction and StemKind.INSTRUMENTAL in requested:
             final_vocal_ref: NDArray[np.float32] | None
-            if StemKind.VOCALS in requested and StemKind.VOCALS in stitched_stems:
+            if two_stage_dry_vocal and StemKind.VOCALS in requested:
+                final_vocal_ref = raw_stage0_vocals
+            elif StemKind.VOCALS in requested and StemKind.VOCALS in stitched_stems:
                 final_vocal_ref = stitched_stems[StemKind.VOCALS]
             elif (
                 StemKind.LEAD_VOCALS in requested
@@ -2090,7 +2297,7 @@ class OnnxStemEngine:
             elif StemKind.LEAD_VOCALS in requested and StemKind.LEAD_VOCALS in stitched_stems:
                 final_vocal_ref = stitched_stems[StemKind.LEAD_VOCALS]
             else:
-                final_vocal_ref = stitched_stems.get(StemKind.VOCALS)
+                final_vocal_ref = raw_stage0_vocals
             if final_vocal_ref is not None:
                 stitched_stems[StemKind.INSTRUMENTAL] = np.ascontiguousarray(
                     stereo + (-final_vocal_ref), dtype=np.float32
@@ -2234,23 +2441,25 @@ def _separation_child_entrypoint(
             progress_callback=_report_progress,
         )
 
-        # 4. Write 32-bit float stems directly to DiskStemCacheStore
+        # 4. Write all 32-bit float stems atomically as a batch to DiskStemCacheStore
         cache_store = DiskStemCacheStore(
             cache_dir=cache_dir,
             cache_quota_bytes=payload.cache_quota_bytes,
             channels=2,
         )
-        stem_keys: dict[StemKind, StemCacheKey] = {}
-        cache_paths: dict[StemKind, Path] = {}
-        for stem_kind in payload.stems:
-            key = StemCacheKey(
+        stem_keys: dict[StemKind, StemCacheKey] = {
+            stem_kind: StemCacheKey(
                 source_audio_sha256=payload.source_audio_sha256,
                 stem_kind=stem_kind,
                 params=payload.params,
             )
-            written_path = cache_store.put_stem(key, output.stems[stem_kind])
-            stem_keys[stem_kind] = key
-            cache_paths[stem_kind] = written_path
+            for stem_kind in payload.stems
+        }
+        batch_items = {stem_keys[sk]: output.stems[sk] for sk in payload.stems}
+        written_by_key = cache_store.put_stems(batch_items)
+        cache_paths: dict[StemKind, Path] = {
+            stem_kind: written_by_key[stem_keys[stem_kind]] for stem_kind in payload.stems
+        }
 
         result = SeparationJobResult(
             job_id=payload.job_id,
@@ -2362,9 +2571,21 @@ class SeparationWorkerPool:
         self,
         *,
         max_workers: int = DEFAULT_POOL_WORKERS,
+        teardown_join_seconds: float = DEFAULT_TEARDOWN_JOIN_SECONDS,
     ) -> None:
         _require_positive_int(max_workers, "max_workers")
+        if (
+            isinstance(teardown_join_seconds, bool)
+            or not isinstance(teardown_join_seconds, (int, float))
+            or not math.isfinite(teardown_join_seconds)
+            or teardown_join_seconds <= 0.0
+        ):
+            raise ContractValidationError(
+                "teardown_join_seconds must be a positive finite float, "
+                f"got {teardown_join_seconds!r}."
+            )
         self._max_workers = max_workers
+        self._teardown_join_seconds = float(teardown_join_seconds)
         self._mp_ctx = multiprocessing.get_context("spawn")
         self._lock = threading.Lock()
         self._queued: deque[SeparationJob] = deque()
@@ -2578,7 +2799,9 @@ class SeparationWorkerPool:
             if cancelled:
                 self._terminate_process(proc, grace_seconds=grace)
             else:
-                proc.join()
+                proc.join(timeout=self._teardown_join_seconds)
+                if proc.is_alive():
+                    self._terminate_process(proc, grace_seconds=grace)
 
             if child_pid is not None and (
                 cancelled or final_error is not None or final_result is None
@@ -2747,7 +2970,8 @@ class SubprocessStemSeparator:
     def __exit__(self, *_exc_info: object) -> None:
         self.close(cancel_active=True)
 
-    def _resolve_installed_onnx_for_task(self, task: ModelTask) -> str | None:
+    def _resolve_installed_onnx_for_task(self, task: ModelTask) -> tuple[str, str] | None:
+        """Return ``(model_path, sha256)`` for the first verified ONNX model serving ``task``."""
         for entry in self._model_manager.list_models(task=task):
             if not entry.is_onnx_runtime_ready:
                 continue
@@ -2755,8 +2979,90 @@ class SubprocessStemSeparator:
                 continue
             with contextlib.suppress(CacheIntegrityError, LicenseComplianceError, KeyError):
                 verified = self._model_manager.activate_model(entry.model_id)
-                return str(verified.path)
+                return (str(verified.path), verified.sha256)
         return None
+
+    def _resolve_effective_params_and_config(
+        self,
+        installed: InstalledModel,
+        params: StemSeparationParams,
+        engine_config: SeparationEngineConfig | None,
+    ) -> tuple[StemSeparationParams, SeparationEngineConfig]:
+        """Resolve engine config and stamp resolved post-stage ONNX digests into cache params."""
+        cfg = self._engine_config if engine_config is None else engine_config
+        output_stem_order = (
+            installed.entry.output_stems
+            if (cfg.output_stem_order is None and installed.entry.output_stems)
+            else cfg.output_stem_order
+        )
+        karaoke_path = cfg.karaoke_model_path
+        dereverb_path = cfg.dereverb_model_path
+        effective_params = params
+
+        if params.two_stage_dry_vocal:
+            karaoke_sha: str | None = None
+            dereverb_sha: str | None = None
+
+            if karaoke_path is None:
+                resolved_kara = self._resolve_installed_onnx_for_task(
+                    ModelTask.KARAOKE_LEAD_BACKING
+                )
+                if resolved_kara is not None:
+                    karaoke_path, karaoke_sha = resolved_kara
+            else:
+                validate_track_b_model_path(karaoke_path)
+                karaoke_sha = compute_streaming_sha256(Path(karaoke_path))
+
+            if dereverb_path is None:
+                resolved_derev = self._resolve_installed_onnx_for_task(ModelTask.DEREVERB)
+                if resolved_derev is not None:
+                    dereverb_path, dereverb_sha = resolved_derev
+            else:
+                validate_track_b_model_path(dereverb_path)
+                dereverb_sha = compute_streaming_sha256(Path(dereverb_path))
+
+            extra_map = dict(params.extra_options)
+            extra_map["karaoke_stage"] = f"onnx:{karaoke_sha}" if karaoke_sha is not None else "dsp"
+            extra_map["dereverb_stage"] = (
+                f"onnx:{dereverb_sha}" if dereverb_sha is not None else "dsp"
+            )
+            sorted_extra = tuple(sorted(extra_map.items()))
+            if sorted_extra != params.extra_options:
+                effective_params = StemSeparationParams(
+                    model_id=params.model_id,
+                    model_sha256=params.model_sha256,
+                    sample_rate_hz=params.sample_rate_hz,
+                    overlap=params.overlap,
+                    two_stage_dry_vocal=params.two_stage_dry_vocal,
+                    phase_exact_subtraction=params.phase_exact_subtraction,
+                    bleed_gate_enabled=params.bleed_gate_enabled,
+                    extra_options=sorted_extra,
+                )
+
+        if (
+            output_stem_order != cfg.output_stem_order
+            or karaoke_path != cfg.karaoke_model_path
+            or dereverb_path != cfg.dereverb_model_path
+        ):
+            cfg = SeparationEngineConfig(
+                segment_frames=cfg.segment_frames,
+                chunk_frames=cfg.chunk_frames,
+                crossfade_frames=cfg.crossfade_frames,
+                input_domain=cfg.input_domain,
+                n_fft=cfg.n_fft,
+                hop_length=cfg.hop_length,
+                preferred_providers=cfg.preferred_providers,
+                prefer_gpu=cfg.prefer_gpu,
+                allow_cpu_fallback=cfg.allow_cpu_fallback,
+                platform_name=cfg.platform_name,
+                available_providers=cfg.available_providers,
+                output_stem_order=output_stem_order,
+                compensate=cfg.compensate,
+                karaoke_model_path=karaoke_path,
+                dereverb_model_path=dereverb_path,
+            )
+
+        return effective_params, cfg
 
     def _make_cached_job(
         self,
@@ -2834,47 +3140,13 @@ class SubprocessStemSeparator:
         stems: tuple[StemKind, ...],
         engine_config: SeparationEngineConfig | None = None,
     ) -> SeparationJob:
-        cfg = self._engine_config if engine_config is None else engine_config
-        output_stem_order = (
-            installed.entry.output_stems
-            if (cfg.output_stem_order is None and installed.entry.output_stems)
-            else cfg.output_stem_order
+        effective_params, cfg = self._resolve_effective_params_and_config(
+            installed, params, engine_config
         )
-        karaoke_path = cfg.karaoke_model_path
-        dereverb_path = cfg.dereverb_model_path
-        if params.two_stage_dry_vocal:
-            if karaoke_path is None:
-                karaoke_path = self._resolve_installed_onnx_for_task(ModelTask.KARAOKE_LEAD_BACKING)
-            if dereverb_path is None:
-                dereverb_path = self._resolve_installed_onnx_for_task(ModelTask.DEREVERB)
-
-        if (
-            output_stem_order != cfg.output_stem_order
-            or karaoke_path != cfg.karaoke_model_path
-            or dereverb_path != cfg.dereverb_model_path
-        ):
-            cfg = SeparationEngineConfig(
-                segment_frames=cfg.segment_frames,
-                chunk_frames=cfg.chunk_frames,
-                crossfade_frames=cfg.crossfade_frames,
-                input_domain=cfg.input_domain,
-                n_fft=cfg.n_fft,
-                hop_length=cfg.hop_length,
-                preferred_providers=cfg.preferred_providers,
-                prefer_gpu=cfg.prefer_gpu,
-                allow_cpu_fallback=cfg.allow_cpu_fallback,
-                platform_name=cfg.platform_name,
-                available_providers=cfg.available_providers,
-                output_stem_order=output_stem_order,
-                compensate=cfg.compensate,
-                karaoke_model_path=karaoke_path,
-                dereverb_model_path=dereverb_path,
-            )
-
         return self._pool.submit(
             source_path=source_path,
             source_audio_sha256=source_audio_sha256,
-            params=params,
+            params=effective_params,
             stems=stems,
             model_path=installed.path,
             model_checkpoint=installed.checkpoint,
@@ -2914,33 +3186,40 @@ class SubprocessStemSeparator:
                 f"checkpoint {installed.model_id!r} digest ({installed.sha256})."
             )
         deduped_stems = tuple(dict.fromkeys(stems))
+        effective_params, resolved_cfg = self._resolve_effective_params_and_config(
+            installed, params, engine_config
+        )
         if self._use_cache:
             cached_keys = {
                 stem: StemCacheKey(
                     source_audio_sha256=source_audio_sha256,
                     stem_kind=stem,
-                    params=params,
+                    params=effective_params,
                 )
                 for stem in deduped_stems
             }
             if all(self._cache_store.contains(key) for key in cached_keys.values()):
-                cfg = self._engine_config if engine_config is None else engine_config
                 return self._make_cached_job(
                     source_path=source_path,
                     source_audio_sha256=source_audio_sha256,
-                    params=params,
+                    params=effective_params,
                     stems=deduped_stems,
                     installed=installed,
                     cached_keys=cached_keys,
-                    engine_config=cfg,
+                    engine_config=resolved_cfg,
                 )
-        return self._submit_with_installed(
-            installed,
+        return self._pool.submit(
             source_path=source_path,
             source_audio_sha256=source_audio_sha256,
-            params=params,
+            params=effective_params,
             stems=deduped_stems,
-            engine_config=engine_config,
+            model_path=installed.path,
+            model_checkpoint=installed.checkpoint,
+            cache_dir=self._cache_store.cache_dir,
+            cache_quota_bytes=self._cache_store.cache_quota_bytes,
+            config=resolved_cfg,
+            allow_gpl_external_data=self._model_manager.allow_gpl_external_data,
+            allow_unstated_verify=self._model_manager.allow_unstated_verify,
         )
 
     def separate(
@@ -2967,24 +3246,33 @@ class SubprocessStemSeparator:
                 f"checkpoint {installed.model_id!r} digest ({installed.sha256})."
             )
 
+        effective_params, resolved_cfg = self._resolve_effective_params_and_config(
+            installed, params, None
+        )
         if self._use_cache:
             cached_keys = {
                 stem: StemCacheKey(
                     source_audio_sha256=source_audio_sha256,
                     stem_kind=stem,
-                    params=params,
+                    params=effective_params,
                 )
                 for stem in requested
             }
             if all(self._cache_store.contains(key) for key in cached_keys.values()):
                 return cached_keys
 
-        job = self._submit_with_installed(
-            installed,
+        job = self._pool.submit(
             source_path=source_path,
             source_audio_sha256=source_audio_sha256,
-            params=params,
+            params=effective_params,
             stems=requested,
+            model_path=installed.path,
+            model_checkpoint=installed.checkpoint,
+            cache_dir=self._cache_store.cache_dir,
+            cache_quota_bytes=self._cache_store.cache_quota_bytes,
+            config=resolved_cfg,
+            allow_gpl_external_data=self._model_manager.allow_gpl_external_data,
+            allow_unstated_verify=self._model_manager.allow_unstated_verify,
         )
         job_result = job.result()
         self._last_telemetry = job_result.telemetry
@@ -2999,6 +3287,7 @@ __all__ = [
     "DEFAULT_SEGMENT_FRAMES",
     "DEFAULT_STFT_HOP_LENGTH",
     "DEFAULT_STFT_N_FFT",
+    "DEFAULT_TEARDOWN_JOIN_SECONDS",
     "MAX_OVERLAP",
     "MIN_OVERLAP",
     "AudioChunk",

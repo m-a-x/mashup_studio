@@ -111,6 +111,9 @@ _PREAMBLE_PREFIX_SIZE: Final[int] = _PREAMBLE_STRUCT.size  # 32 bytes
 _HEADER_DIGEST_SIZE: Final[int] = 32  # Raw SHA-256 bytes
 _PREAMBLE_TOTAL_SIZE: Final[int] = _PREAMBLE_PREFIX_SIZE + _HEADER_DIGEST_SIZE  # 64 bytes
 _MAX_HEADER_BYTES: Final[int] = 1_048_576  # 1 MiB ceiling on header + alignment padding
+_MAX_MIPMAP_LEVELS: Final[int] = 64
+_MAX_TOTAL_FRAMES: Final[int] = 1 << 50
+_MAX_BASE_BUCKET_FRAMES: Final[int] = 1 << 30
 _MAGIC_BYTES: Final[bytes] = MIPMAP_HEADER_MAGIC.encode("ascii")
 _PLACEHOLDER_SHA256: Final[str] = "0" * 64
 _RGB_SILENCE_EPS: Final[float] = 1e-12
@@ -1157,17 +1160,14 @@ def _parse_header_from_file(path: Path) -> tuple[MipmapPyramidHeader, int, str]:
         raise CacheIntegrityError(f"Mipmap file does not exist: {path}")
 
     try:
-        file_size = path.stat().st_size
-    except OSError as err:
-        raise CacheIntegrityError(f"Failed to stat mipmap file {path}: {err}") from err
-
-    if file_size < _PREAMBLE_TOTAL_SIZE:
-        raise CacheIntegrityError(
-            f"Truncated mipmap file {path}: size {file_size} bytes < {_PREAMBLE_TOTAL_SIZE} bytes."
-        )
-
-    try:
         with path.open("rb") as fh:
+            file_size = os.fstat(fh.fileno()).st_size
+            if file_size < _PREAMBLE_TOTAL_SIZE:
+                raise CacheIntegrityError(
+                    f"Truncated mipmap file {path}: size {file_size} bytes < "
+                    f"{_PREAMBLE_TOTAL_SIZE} bytes."
+                )
+
             preamble = fh.read(_PREAMBLE_TOTAL_SIZE)
             if len(preamble) != _PREAMBLE_TOTAL_SIZE:
                 raise CacheIntegrityError(f"Failed to read mipmap preamble from {path}.")
@@ -1240,7 +1240,7 @@ def _parse_header_from_file(path: Path) -> tuple[MipmapPyramidHeader, int, str]:
             header_json_bytes.decode("utf-8"),
             parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as err:
         raise CacheIntegrityError(f"Corrupted mipmap JSON metadata in {path}: {err}") from err
 
     if not isinstance(raw_obj, Mapping):
@@ -1248,8 +1248,22 @@ def _parse_header_from_file(path: Path) -> tuple[MipmapPyramidHeader, int, str]:
 
     try:
         raw_levels = raw_obj["levels"]
-        if not isinstance(raw_levels, list) or not raw_levels:
-            raise CacheIntegrityError(f"Header 'levels' must be a non-empty list in {path}.")
+        if not isinstance(raw_levels, list) or not (1 <= len(raw_levels) <= _MAX_MIPMAP_LEVELS):
+            raise CacheIntegrityError(
+                f"Header 'levels' must be a list of 1..{_MAX_MIPMAP_LEVELS} items in {path}."
+            )
+
+        total_frames = _json_int(raw_obj["total_frames"], "total_frames")
+        if not (1 <= total_frames <= _MAX_TOTAL_FRAMES):
+            raise CacheIntegrityError(
+                f"Header 'total_frames' ({total_frames}) out of allowed bounds in {path}."
+            )
+        base_bucket_frames = _json_int(raw_obj["base_bucket_frames"], "base_bucket_frames")
+        if not (1 <= base_bucket_frames <= _MAX_BASE_BUCKET_FRAMES):
+            raise CacheIntegrityError(
+                f"Header 'base_bucket_frames' ({base_bucket_frames}) out of allowed bounds "
+                f"in {path}."
+            )
 
         levels: list[MipmapLevelHeader] = []
         for idx, item in enumerate(raw_levels):
@@ -1276,11 +1290,11 @@ def _parse_header_from_file(path: Path) -> tuple[MipmapPyramidHeader, int, str]:
             source_digest=_json_str(raw_obj["source_digest"], "source_digest"),
             stem_kind=StemKind(_json_str(raw_obj["stem_kind"], "stem_kind")),
             sample_rate_hz=_json_int(raw_obj["sample_rate_hz"], "sample_rate_hz"),
-            total_frames=_json_int(raw_obj["total_frames"], "total_frames"),
+            total_frames=total_frames,
             levels=tuple(levels),
             dtype=MipmapDType(_json_str(raw_obj["dtype"], "dtype")),
             summary_channels=_json_int(raw_obj["summary_channels"], "summary_channels"),
-            base_bucket_frames=_json_int(raw_obj["base_bucket_frames"], "base_bucket_frames"),
+            base_bucket_frames=base_bucket_frames,
             low_crossover_hz=_json_float(raw_obj["low_crossover_hz"], "low_crossover_hz"),
             high_crossover_hz=_json_float(raw_obj["high_crossover_hz"], "high_crossover_hz"),
             magic=_json_str(raw_obj["magic"], "magic"),
@@ -1288,7 +1302,7 @@ def _parse_header_from_file(path: Path) -> tuple[MipmapPyramidHeader, int, str]:
         )
     except CacheIntegrityError:
         raise
-    except (KeyError, ValueError, TypeError, ContractValidationError) as err:
+    except (KeyError, ValueError, TypeError, OverflowError, ContractValidationError) as err:
         raise CacheIntegrityError(f"Invalid mipmap header fields in {path}: {err}") from err
 
     if header.format_version != format_version:
@@ -1658,7 +1672,7 @@ class MemoryMappedMipmap:
 
         fpb = level.frames_per_bucket
         start_bucket = clamped_start // fpb
-        end_bucket = min(level.bucket_count, math.ceil(clamped_end / fpb))
+        end_bucket = min(level.bucket_count, (clamped_end + fpb - 1) // fpb)
         first_bucket_frame = start_bucket * fpb
         covered_end_frame = min(total_frames, end_bucket * fpb)
         view: MipmapArray = mm[base_start + start_bucket : base_start + end_bucket]
@@ -1846,7 +1860,7 @@ def _cross_process_quota_lock(mipmaps_root: Path) -> Generator[None]:
 
         msvcrt_mod = cast("_MsvcrtModuleProtocol", importlib.import_module("msvcrt"))
         with lock_path.open("a+b") as lock_fh:
-            if lock_fh.tell() == 0:
+            if os.fstat(lock_fh.fileno()).st_size == 0:
                 lock_fh.write(b"\x00")
                 lock_fh.flush()
             lock_fh.seek(0)
@@ -2011,13 +2025,28 @@ class MipmapCacheStore:
             return written
         file_size = written.stat().st_size
         if file_size > self._quota_bytes:
-            written.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                written.unlink(missing_ok=True)
             raise AudioProcessingError(
                 f"Mipmap artifact {written.name} ({file_size} bytes) exceeds configured "
                 f"cache_quota_bytes ({self._quota_bytes} bytes)."
             )
         self._evict_to_quota_locked(protected_paths=frozenset({written}))
         return written
+
+    def _assert_header_fits_quota(self, path: Path, header: MipmapPyramidHeader) -> None:
+        if self._quota_bytes is None:
+            return
+        header_block, _payload_offset = _build_header_block(
+            header,
+            payload_sha256=_PLACEHOLDER_SHA256,
+        )
+        expected_size = len(header_block) + header.total_payload_bytes
+        if expected_size > self._quota_bytes:
+            raise AudioProcessingError(
+                f"Mipmap artifact {path.name} ({expected_size} bytes) exceeds configured "
+                f"cache_quota_bytes ({self._quota_bytes} bytes)."
+            )
 
     def put(
         self,
@@ -2040,6 +2069,7 @@ class MipmapCacheStore:
             return write_mipmap_file(path, header, payload)
 
         with _cross_process_quota_lock(self._mipmaps_dir):
+            self._assert_header_fits_quota(path, header)
             written = write_mipmap_file(path, header, payload)
             return self._finalize_quota_for_written_file(written)
 
@@ -2081,6 +2111,19 @@ class MipmapCacheStore:
             return (header, path)
 
         with _cross_process_quota_lock(self._mipmaps_dir):
+            if not accumulator.is_finalized and accumulator.total_frames > 0:
+                preview_hdr = MipmapPyramidHeader.for_audio(
+                    source_digest=key.source_digest,
+                    stem_kind=key.stem_kind,
+                    sample_rate_hz=key.sample_rate_hz,
+                    total_frames=accumulator.total_frames,
+                    num_levels=key.num_levels,
+                    base_bucket_frames=key.base_bucket_frames,
+                    dtype=key.dtype,
+                    low_crossover_hz=key.low_crossover_hz,
+                    high_crossover_hz=key.high_crossover_hz,
+                )
+                self._assert_header_fits_quota(path, preview_hdr)
             header = accumulator.finalize_to_file(
                 path,
                 source_digest=key.source_digest,
@@ -2223,13 +2266,13 @@ def _stream_source_into_accumulator(
     if not source_path.is_file():
         raise AudioProcessingError(f"Source audio file does not exist: {source_path}")
 
+    processed = 0
     try:
         with sf.SoundFile(source_path, mode="r") as sound_fh:
             native_sr = int(sound_fh.samplerate)
             native_channels = int(sound_fh.channels)
             total_frames_est = max(0, int(sound_fh.frames))
             if native_channels in (1, 2) and native_sr == sample_rate_hz:
-                processed = 0
                 for block in sound_fh.blocks(
                     blocksize=chunk_frames,
                     dtype="float32",
@@ -2244,9 +2287,12 @@ def _stream_source_into_accumulator(
                 return
     except (AudioProcessingError, ContractValidationError, CacheIntegrityError):
         raise
-    except (OSError, RuntimeError, ValueError):
-        # Fall through to decode_audio_file (LGPL ffmpeg fallback for M4A/AAC/ALAC/.stem.m4a)
-        pass
+    except (OSError, RuntimeError, ValueError) as err:
+        if processed > 0:
+            raise AudioProcessingError(
+                f"Mid-stream audio decode failure in {source_path} after {processed} frames: {err}"
+            ) from err
+        # Fall through to decode_audio_file only when zero frames were fed (e.g. M4A/AAC/.stem.m4a)
 
     # Fallback path: >2ch surround downmix, resampling, or ffmpeg container decode (.m4a/.aac)
     decoded = decode_audio_file(source_path, target_sample_rate_hz=sample_rate_hz)
@@ -2688,7 +2734,11 @@ class MipmapWorkerPool:
                     child_conn.close()
                 with contextlib.suppress(OSError):
                     parent_conn.close()
+                with contextlib.suppress(OSError, ValueError):
+                    proc.close()
                 with job._lock:
+                    job._process = None
+                    job._parent_conn = None
                     job._error = AudioProcessingError(
                         f"Failed to spawn mipmap worker subprocess: {err}"
                     )
@@ -2804,6 +2854,12 @@ class MipmapWorkerPool:
             else:
                 proc.join()
 
+            exit_code: int | None = None
+            with contextlib.suppress(OSError, ValueError):
+                exit_code = proc.exitcode
+            with contextlib.suppress(OSError, ValueError):
+                proc.close()
+
             if child_pid is not None and (
                 cancelled or final_error is not None or final_result is None
             ):
@@ -2819,11 +2875,13 @@ class MipmapWorkerPool:
                     job._error = final_error
                     job._state = MipmapJobState.FAILED
                 else:
-                    exit_code = proc.exitcode
                     job._error = AudioProcessingError(
                         f"Mipmap worker subprocess exited unexpectedly (exitcode={exit_code})."
                     )
                     job._state = MipmapJobState.FAILED
+                job._process = None
+                job._parent_conn = None
+                job._watcher_thread = None
 
             with self._lock:
                 self._active.pop(job.job_id, None)

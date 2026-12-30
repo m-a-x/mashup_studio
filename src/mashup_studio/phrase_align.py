@@ -26,10 +26,11 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -45,6 +46,7 @@ from mashup_studio.contracts import (
     BeatGrid,
     CacheIntegrityError,
     ContractValidationError,
+    LicenseComplianceError,
     ModelCheckpointRef,
     PhraseLabel,
     PhraseSegment,
@@ -147,6 +149,11 @@ _PHRASE_LABEL_ALIASES: Final[Mapping[str, PhraseLabel]] = MappingProxyType(
 
 _SAFE_TRACK_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
 _EPS: Final[float] = 1e-12
+_ALLIN1_DEFAULT_DEMIX_SUBDIR: Final[str] = "htdemucs"
+_ALLIN1_STAGING_LOCK = threading.Lock()
+_ALLIN1_DEMUX_GUARD_LOCK = threading.Lock()
+_ACTIVE_STAGED_DEMIX_DIRS: dict[str, list[Path]] = {}
+_ACTIVE_DEMIX_PATCHES: dict[tuple[int, str], tuple[object, str, object, int]] = {}
 
 
 class PhraseBackend(StrEnum):
@@ -215,6 +222,7 @@ class PhraseActivations:
     fps: float = ALLIN1_FPS
     class_labels: tuple[PhraseLabel, ...] = ALLIN1_FUNCTIONAL_LABELS
     scores_are_logits: bool = True
+    labels_channels_first: bool | None = None
 
     def __post_init__(self) -> None:
         b = np.asarray(self.boundary_scores)
@@ -342,17 +350,26 @@ def load_stem_audio(
     if path.suffix.lower() == ".f32":
         byte_size = path.stat().st_size
         if memmap_channels is not None:
+            if isinstance(memmap_channels, bool) or memmap_channels not in (1, 2):
+                raise ContractValidationError(
+                    f"memmap_channels must be 1 or 2, got {memmap_channels!r}."
+                )
             channels = memmap_channels
         elif expected_frames is not None and byte_size == expected_frames * 2 * 4:
             channels = 2
         elif expected_frames is not None and byte_size == expected_frames * 1 * 4:
             channels = 1
-        elif byte_size > 0 and (byte_size % 8) == 0:
-            channels = 2
-        elif byte_size > 0 and (byte_size % 4) == 0:
+        elif byte_size <= 0 or (byte_size % 4) != 0:
+            channels = 2  # Triggers CacheIntegrityError inside open_stem_memmap
+        elif (byte_size % 8) != 0:
+            # Odd number of float32 samples cannot be interleaved stereo -> unambiguously mono.
             channels = 1
         else:
-            channels = 2  # Triggers CacheIntegrityError inside open_stem_memmap
+            raise CacheIntegrityError(
+                f"Ambiguous raw .f32 channel layout for {path} ({byte_size} bytes is "
+                "divisible by both 4 and 8 and does not disambiguate via expected_frames="
+                f"{expected_frames!r}); pass explicit memmap_channels=1 or memmap_channels=2."
+            )
 
         mm = open_stem_memmap(path, channels=channels)
         try:
@@ -489,17 +506,22 @@ def stage_allin1_demix_dir(
         mix_f32 = np.ascontiguousarray(mix_acc, dtype=np.float32)
 
         mix_inputs_dir = demix_dir / "_mix_inputs"
-        mix_inputs_dir.mkdir(parents=True, exist_ok=True)
-        mix_dst = mix_inputs_dir / f"{track_name}.wav"
-        mix_tmp = mix_inputs_dir / f".{mix_dst.name}.{os.getpid()}.{threading.get_ident()}.tmp.wav"
-        try:
-            soundfile.write(str(mix_tmp), mix_f32, sample_rate_hz, format="WAV", subtype="FLOAT")
-            os.replace(mix_tmp, mix_dst)
-        except (soundfile.LibsndfileError, OSError, ValueError) as err:
-            mix_tmp.unlink(missing_ok=True)
-            raise AudioProcessingError(
-                f"Failed to materialize allin1 mix audio {mix_dst}: {err}"
-            ) from err
+        with _ALLIN1_STAGING_LOCK:
+            mix_inputs_dir.mkdir(parents=True, exist_ok=True)
+            mix_dst = mix_inputs_dir / f"{track_name}.wav"
+            mix_tmp = (
+                mix_inputs_dir / f".{mix_dst.name}.{os.getpid()}.{threading.get_ident()}.tmp.wav"
+            )
+            try:
+                soundfile.write(
+                    str(mix_tmp), mix_f32, sample_rate_hz, format="WAV", subtype="FLOAT"
+                )
+                os.replace(mix_tmp, mix_dst)
+            except (soundfile.LibsndfileError, OSError, ValueError) as err:
+                mix_tmp.unlink(missing_ok=True)
+                raise AudioProcessingError(
+                    f"Failed to materialize allin1 mix audio {mix_dst}: {err}"
+                ) from err
         track_audio_path = mix_dst
 
     return StagedDemixLayout(
@@ -637,7 +659,14 @@ def decode_phrase_activations(
     n_frames = int(b_raw.shape[0])
     n_classes = len(activations.class_labels)
 
-    l_tc = l_raw.T if l_raw.shape == (n_classes, n_frames) else l_raw
+    if activations.labels_channels_first is True:
+        l_tc = l_raw.T
+    elif activations.labels_channels_first is False:
+        l_tc = l_raw
+    else:
+        # Canonical layout is (T, C); only transpose (C, T) -> (T, C) when non-square.
+        is_transposed = l_raw.shape == (n_classes, n_frames) and n_frames != n_classes
+        l_tc = l_raw.T if is_transposed else l_raw
 
     if n_frames == 0:
         return (
@@ -936,7 +965,7 @@ def _build_snap_anchors(beat_grid: BeatGrid) -> tuple[_SnapAnchor, ...]:
     anchors: list[_SnapAnchor] = []
     if downbeats:
         first_db = downbeats[0]
-        if first_db.sample_frame > 0:
+        if first_db.sample_frame > 0 and first_db.time_seconds > 0.0 and first_db.bar_index > 0:
             anchors.append(
                 _SnapAnchor(frame=0, time_seconds=0.0, bar_index=0, is_real_downbeat=False)
             )
@@ -1137,7 +1166,7 @@ def snap_phrases_to_downbeats(
                 start_bar=a_start.bar_index,
                 end_bar=a_end.bar_index,
                 confidence=float(np.clip(conf, 0.0, 1.0)),
-                snapped_to_downbeat=True,
+                snapped_to_downbeat=a_start.is_real_downbeat,
             )
         )
 
@@ -1317,12 +1346,23 @@ def _run_onnx_phrase_inference(
         if l_arr.ndim == 3 and l_arr.shape[0] == 1:
             l_arr = l_arr[0]
 
+        labels_cf: bool | None = None
+        if l_idx < len(output_metas):
+            out_shape = tuple(output_metas[l_idx].shape)
+            inner_shape = out_shape[1:] if len(out_shape) == 3 else out_shape
+            if len(inner_shape) == 2:
+                if inner_shape[0] == n_classes and inner_shape[1] != n_classes:
+                    labels_cf = True
+                elif inner_shape[1] == n_classes and inner_shape[0] != n_classes:
+                    labels_cf = False
+
         return PhraseActivations(
             boundary_scores=np.ascontiguousarray(b_arr, dtype=np.float32),
             label_scores=np.ascontiguousarray(l_arr, dtype=np.float32),
             fps=ALLIN1_FPS,
             class_labels=class_labels,
             scores_are_logits=scores_are_logits,
+            labels_channels_first=labels_cf,
         )
 
     if len(raw_outputs) == 1:
@@ -1447,7 +1487,7 @@ class AllInOnePhraseSegmenter:
         allow_cpu_fallback: bool = True,
         predictor_fn: PhrasePredictorCallable | None = None,
         allin1_demix_root: Path | None = None,
-        allin1_demix_subdir: str | None = None,
+        allin1_demix_subdir: str | None = _ALLIN1_DEFAULT_DEMIX_SUBDIR,
         allin1_module: object | None = None,
         class_labels: tuple[PhraseLabel, ...] = ALLIN1_FUNCTIONAL_LABELS,
         scores_are_logits: bool = True,
@@ -1618,12 +1658,25 @@ class AllInOnePhraseSegmenter:
                 materialize_mix=True,
             )
             try:
-                return self._invoke_allin1_on_staged(analyze_fn, staged, beat_grid)
+                return self._invoke_allin1_on_staged(allin1_mod, analyze_fn, staged, beat_grid)
             finally:
-                if staged.track_audio_path is not None:
+                with _ALLIN1_STAGING_LOCK:
+                    if staged.track_audio_path is not None:
+                        with contextlib.suppress(OSError):
+                            staged.track_audio_path.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            mix_dir = staged.track_audio_path.parent
+                            if mix_dir.is_dir() and not any(mix_dir.iterdir()):
+                                mix_dir.rmdir()
+                    shutil.rmtree(staged.track_dir, ignore_errors=True)
                     with contextlib.suppress(OSError):
-                        staged.track_audio_path.unlink(missing_ok=True)
-                shutil.rmtree(staged.track_dir, ignore_errors=True)
+                        parent_dir = staged.track_dir.parent
+                        if (
+                            parent_dir != staged.demix_dir
+                            and parent_dir.is_dir()
+                            and not any(parent_dir.iterdir())
+                        ):
+                            parent_dir.rmdir()
 
         with tempfile.TemporaryDirectory(prefix="mashup_allin1_demix_") as tmp_dir:
             staged = stage_allin1_demix_dir(
@@ -1635,10 +1688,122 @@ class AllInOnePhraseSegmenter:
                 subdir=self._allin1_demix_subdir,
                 materialize_mix=True,
             )
-            return self._invoke_allin1_on_staged(analyze_fn, staged, beat_grid)
+            return self._invoke_allin1_on_staged(allin1_mod, analyze_fn, staged, beat_grid)
 
     @staticmethod
+    @contextlib.contextmanager
+    def _guard_against_demucs_execution(
+        allin1_mod: object,
+        staged: StagedDemixLayout,
+    ) -> Generator[None]:
+        """Block ``allin1.demix`` / ``demucs`` from ever downloading or executing HTDemucs.
+
+        Uses brief refcounted patching so concurrent ``segment_phrases()`` calls overlap
+        safely without serializing on the guard lock while still blocking any unstaged
+        Demucs execution.
+        """
+        expected_stems = ("bass.wav", "drums.wav", "other.wav", "vocals.wav")
+
+        def _track_b_demix_guard(
+            paths: object,
+            demix_dir: object = None,
+            *_args: object,
+            **_kwargs: object,
+        ) -> list[Path]:
+            items = (
+                list(paths)
+                if isinstance(paths, Sequence) and not isinstance(paths, (str, bytes, Path))
+                else [paths]
+            )
+            resolved_dirs: list[Path] = []
+            for item in items:
+                item_path = Path(str(item))
+                with _ALLIN1_DEMUX_GUARD_LOCK:
+                    candidate_dirs = list(_ACTIVE_STAGED_DEMIX_DIRS.get(item_path.stem, ()))
+                matched_dir: Path | None = None
+                if demix_dir is not None:
+                    with contextlib.suppress(OSError):
+                        demix_root = Path(str(demix_dir)).resolve()
+                        for cdir in reversed(candidate_dirs):
+                            if cdir.resolve().is_relative_to(demix_root) and all(
+                                (cdir / name).is_file() for name in expected_stems
+                            ):
+                                matched_dir = cdir
+                                break
+                if matched_dir is None:
+                    for cdir in reversed(candidate_dirs):
+                        if all((cdir / name).is_file() for name in expected_stems):
+                            matched_dir = cdir
+                            break
+                if matched_dir is not None:
+                    resolved_dirs.append(matched_dir)
+                else:
+                    raise LicenseComplianceError(
+                        "Blocked prohibited Demucs/HTDemucs auto-demix attempt inside allin1 "
+                        f"for {item_path.name!r}; Track B requires pre-staged stems."
+                    )
+            return resolved_dirs
+
+        acquired_keys: list[tuple[int, str]] = []
+        with _ALLIN1_DEMUX_GUARD_LOCK:
+            _ACTIVE_STAGED_DEMIX_DIRS.setdefault(staged.track_name, []).append(staged.track_dir)
+            targets: list[tuple[object, str]] = []
+            demix_attr = getattr(allin1_mod, "demix", None)
+            if callable(demix_attr):
+                targets.append((allin1_mod, "demix"))
+            elif demix_attr is not None and callable(getattr(demix_attr, "demix", None)):
+                targets.append((demix_attr, "demix"))
+            for mod_name in ("allin1.demix", "allin1.analyze"):
+                mod_obj = sys.modules.get(mod_name)
+                if mod_obj is not None and callable(getattr(mod_obj, "demix", None)):
+                    targets.append((mod_obj, "demix"))
+
+            seen_pairs: set[tuple[int, str]] = set()
+            for obj, attr_name in targets:
+                pair_key = (id(obj), attr_name)
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                existing = _ACTIVE_DEMIX_PATCHES.get(pair_key)
+                if existing is not None:
+                    e_obj, e_attr, e_orig, e_count = existing
+                    _ACTIVE_DEMIX_PATCHES[pair_key] = (e_obj, e_attr, e_orig, e_count + 1)
+                    acquired_keys.append(pair_key)
+                else:
+                    orig = getattr(obj, attr_name)
+                    try:
+                        setattr(obj, attr_name, _track_b_demix_guard)
+                        _ACTIVE_DEMIX_PATCHES[pair_key] = (obj, attr_name, orig, 1)
+                        acquired_keys.append(pair_key)
+                    except (AttributeError, TypeError):
+                        pass
+
+        try:
+            yield
+        finally:
+            with _ALLIN1_DEMUX_GUARD_LOCK:
+                active_dirs = _ACTIVE_STAGED_DEMIX_DIRS.get(staged.track_name)
+                if active_dirs is not None:
+                    with contextlib.suppress(ValueError):
+                        active_dirs.remove(staged.track_dir)
+                    if not active_dirs:
+                        _ACTIVE_STAGED_DEMIX_DIRS.pop(staged.track_name, None)
+                for pair_key in reversed(acquired_keys):
+                    entry = _ACTIVE_DEMIX_PATCHES.get(pair_key)
+                    if entry is None:
+                        continue
+                    e_obj, e_attr, e_orig, e_count = entry
+                    if e_count <= 1:
+                        _ACTIVE_DEMIX_PATCHES.pop(pair_key, None)
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(e_obj, e_attr, e_orig)
+                    else:
+                        _ACTIVE_DEMIX_PATCHES[pair_key] = (e_obj, e_attr, e_orig, e_count - 1)
+
+    @classmethod
     def _invoke_allin1_on_staged(
+        cls,
+        allin1_mod: object,
         analyze_fn: Callable[..., object],
         staged: StagedDemixLayout,
         beat_grid: BeatGrid,
@@ -1663,7 +1828,8 @@ class AllInOnePhraseSegmenter:
                 "Refusing to run allin1: materialized mix audio file is missing or mismatched."
             )
 
-        # Build kwargs compatible with allin1.analyze while strictly passing demix_dir
+        # Build kwargs compatible with allin1.analyze while strictly passing demix_dir,
+        # isolating spec_dir inside a managed temp directory (never leaking ./spec in CWD),
         # and forbidding Demucs downloads/execution.
         sig = inspect.signature(analyze_fn)
         params = sig.parameters
@@ -1675,18 +1841,27 @@ class AllInOnePhraseSegmenter:
                 "allin1.analyze must accept `demix_dir` so cached Track-B stems are consumed "
                 "without triggering Demucs."
             )
-        if "keep_byproducts" in params:
-            kwargs["keep_byproducts"] = True
         if "model" in params:
             kwargs["model"] = "harmonix-all"
 
-        try:
-            if "paths" in params:
-                raw_result = analyze_fn(paths=track_audio_path, **kwargs)
-            else:
-                raw_result = analyze_fn(track_audio_path, **kwargs)
-        except Exception as err:
-            raise AudioProcessingError(f"allin1 phrase analysis failed: {err}") from err
+        with tempfile.TemporaryDirectory(prefix="mashup_allin1_spec_") as spec_tmp_dir:
+            if "spec_dir" in params:
+                kwargs["spec_dir"] = Path(spec_tmp_dir)
+                if "keep_byproducts" in params:
+                    kwargs["keep_byproducts"] = True
+            elif "keep_byproducts" in params:
+                kwargs["keep_byproducts"] = False
+
+            try:
+                with cls._guard_against_demucs_execution(allin1_mod, staged):
+                    if "paths" in params:
+                        raw_result = analyze_fn(paths=track_audio_path, **kwargs)
+                    else:
+                        raw_result = analyze_fn(track_audio_path, **kwargs)
+            except LicenseComplianceError:
+                raise
+            except Exception as err:
+                raise AudioProcessingError(f"allin1 phrase analysis failed: {err}") from err
 
         return _extract_raw_predictions_from_allin1_result(
             raw_result,

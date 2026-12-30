@@ -129,6 +129,8 @@ class TestBuildDistPlans:
         elif target_os == "macos":
             assert "--macos-create-app-bundle" in cmd
             assert "--macos-target-arch=arm64" in cmd
+            assert "--noinclude-dlls=libreadline*.dylib" in cmd
+            assert "libreadline*.dylib" in plan["excluded_native_libs"]
             assert "packaging/macos/entitlements.plist" in plan["packaging_artifacts"]
             assert "packaging/macos/sign_and_notarize.sh" in plan["packaging_artifacts"]
 
@@ -449,3 +451,380 @@ class TestPlatformPackagingArtifacts:
         assert "com.apple.security.device.audio-input" not in readme
         assert "notarytool" in readme
         assert "Track B" in readme
+
+
+class TestGoal2SliceAPackagingHardening:
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            ("--mode=onefile",),
+            ("--mode=onefile_cached",),
+            ("--mode", "onefile"),
+        ],
+    )
+    def test_nuitka_mode_onefile_variants_are_hard_rejected(
+        self,
+        bad_args: tuple[str, ...],
+        tmp_path: Path,
+    ) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BUILD_DIST_PATH),
+                "--backend",
+                "nuitka",
+                "--dry-run",
+                *bad_args,
+                "--output-dir",
+                str(tmp_path / "dist"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert "onefile" in proc.stderr.lower()
+
+    def test_cased_pyqt_exclusions_ffmpeg_libs_and_gpl_license_audits(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mod = _load_build_dist_module()
+        plan = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.NUITKA,
+            target_platform=mod.TargetPlatform.LINUX,
+            output_dir=tmp_path / "dist",
+        )
+        # Mixed-case PyQt5/PyQt6 exclusions are emitted for case-sensitive Linux imports
+        for alias in ("PyQt", "PyQt5", "PyQt6"):
+            assert f"--nofollow-import-to={alias}" in plan.command
+
+        # Linux bundle carries FFmpeg shared libs, both libsndfile.so.1 & libsndfile.so, & portaudio
+        names = {Path(p).name for p in plan.bundled_binaries}
+        assert any(n.startswith("libavcodec.so") for n in names)
+        assert "libsndfile.so.1" in names
+        assert "libsndfile.so" in names
+        assert "libportaudio.so" in names
+
+        # Conda-meta license check catches GPL-only runtime package even with unknown name
+        conda_meta = tmp_path / "conda-meta"
+        conda_meta.mkdir()
+        (conda_meta / "some-gpl-lib-1.0.json").write_text(
+            json.dumps({"name": "some-gpl-lib", "build": "h0", "license": "GPL-3.0-only"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(mod.TrackBComplianceError, match="some-gpl-lib"):
+            mod.audit_track_b_packages(["PySide6"], conda_meta_dir=conda_meta)
+
+        # verify_ffmpeg_binary_lgpl rejects a GPL ffmpeg binary and accepts LGPL
+        fake_gpl = tmp_path / "ffmpeg_gpl"
+        fake_gpl.write_text("#!/bin/sh\necho 'configuration: --enable-gpl --enable-libx264'\n")
+        fake_gpl.chmod(0o755)
+        with pytest.raises(mod.TrackBComplianceError, match="--enable-gpl"):
+            mod.verify_ffmpeg_binary_lgpl(fake_gpl)
+
+        fake_lgpl = tmp_path / "ffmpeg_lgpl"
+        fake_lgpl.write_text("#!/bin/sh\necho 'configuration: --disable-gpl --enable-version3'\n")
+        fake_lgpl.chmod(0o755)
+        mod.verify_ffmpeg_binary_lgpl(fake_lgpl)
+
+        # main() catches post-build TrackBComplianceError from execute_build_plan and exits 3
+        def _boom(_plan: object, *, dry_run: bool = False) -> int:
+            raise mod.TrackBComplianceError("post-build violation")
+
+        monkeypatch.setattr(mod, "execute_build_plan", _boom)
+        rc = mod.main(
+            [
+                "--backend",
+                "nuitka",
+                "--dry-run",
+                "--platform",
+                "linux",
+                "--output-dir",
+                str(tmp_path / "dist"),
+            ]
+        )
+        assert rc == 3
+
+    def test_macos_sign_script_handles_trailing_slash_nested_bundles_and_ditto(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        script_text = SIGN_SCRIPT_PATH.read_text(encoding="utf-8")
+        assert 'ditto "$APP_BUNDLE"' in script_text
+
+        fake_app = tmp_path / "Mashup Studio.app"
+        helper_app = (
+            fake_app
+            / "Contents"
+            / "Frameworks"
+            / "QtWebEngineCore.framework"
+            / "Helpers"
+            / "QtWebEngineProcess.app"
+        )
+        plugin_bundle = fake_app / "Contents" / "PlugIns" / "audio.bundle"
+        helper_app.mkdir(parents=True)
+        plugin_bundle.mkdir(parents=True)
+
+        fake_dmg = tmp_path / "MashupStudio-arm64.dmg"
+        dry = subprocess.run(
+            [
+                "bash",
+                str(SIGN_SCRIPT_PATH),
+                "--dry-run",
+                f"{fake_app}/",  # trailing slash!
+                str(fake_dmg),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry.returncode == 0, dry.stderr
+        assert "QtWebEngineProcess.app" in dry.stdout
+        assert "audio.bundle" in dry.stdout
+        # Nested helper .app must be signed BEFORE its enclosing .framework and outer .app
+        idx_helper = dry.stdout.index("QtWebEngineProcess.app")
+        idx_fw = dry.stdout.index("QtWebEngineCore.framework\n")
+        assert idx_helper < idx_fw
+
+    def test_pass2_spdx_boolean_license_parser_and_macos_otool_tracing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mod = _load_build_dist_module()
+
+        # Pass-2 #1: GPLv2/GPLv3/AGPLv3 and compound AND/OR/exception precedence
+        for bad_lic in (
+            "GPLv3",
+            "GPLv2",
+            "GPLv2+",
+            "AGPLv3",
+            "GPL-3.0-only AND (MIT OR Apache-2.0)",
+            "(MIT OR Apache-2.0) AND GPL-2.0-only",
+            "GPL-3.0-only AND LGPL-2.0-or-later WITH exceptions",
+        ):
+            assert mod._is_copyleft_only_license(bad_lic) is True, bad_lic
+
+        for ok_lic in (
+            "MIT",
+            "LGPL-3.0-only",
+            "LGPLv2.1",
+            "GPL-2.0-only OR FTL",
+            "AFL-2.1 OR GPL-2.0-or-later",
+            "BSD-2-Clause OR GPL-2.0-or-later",
+            "GPL-3.0-only WITH GCC-exception-3.1",
+            "(GPL-3.0-only AND MIT) OR Apache-2.0",
+        ):
+            assert mod._is_copyleft_only_license(ok_lic) is False, ok_lic
+
+        # Active conda environment must still pass with strict SPDX evaluator
+        mod.audit_track_b_packages()
+
+        # Pass-2 #7: macOS otool tracing resolves @executable_path/ and rejects external banned libs
+        env_prefix = tmp_path / "env"
+        env_bin = env_prefix / "bin"
+        env_lib = env_prefix / "lib"
+        ext_lib = tmp_path / "homebrew" / "lib"
+        env_bin.mkdir(parents=True)
+        env_lib.mkdir(parents=True)
+        ext_lib.mkdir(parents=True)
+
+        fake_ffmpeg = env_bin / "ffmpeg"
+        fake_ffmpeg.write_bytes(b"macho")
+        avcodec = env_lib / "libavcodec.61.dylib"
+        avcodec.write_bytes(b"dylib")
+        banned_x264 = ext_lib / "libx264.164.dylib"
+        banned_x264.write_bytes(b"gpl")
+
+        monkeypatch.setattr(
+            mod.shutil, "which", lambda name: "/usr/bin/otool" if name == "otool" else None
+        )
+
+        def _fake_otool_ok(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            target = Path(cmd[-1])
+            if target == fake_ffmpeg:
+                out = f"{target}:\n\t@executable_path/../lib/libavcodec.61.dylib (compat 1)\n"
+            else:
+                out = f"{target}:\n\t/usr/lib/libSystem.B.dylib (compat 1)\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", _fake_otool_ok)
+        deps = mod._trace_unix_shared_deps(
+            fake_ffmpeg, env_lib_dir=env_lib, target_platform=mod.TargetPlatform.MACOS
+        )
+        assert (avcodec, "lib") in deps
+
+        def _fake_otool_banned(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            out = f"{cmd[-1]}:\n\t{banned_x264} (compat 1)\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", _fake_otool_banned)
+        with pytest.raises(mod.TrackBComplianceError, match="libx264"):
+            mod._trace_unix_shared_deps(
+                fake_ffmpeg, env_lib_dir=env_lib, target_platform=mod.TargetPlatform.MACOS
+            )
+
+    def test_pass3_malformed_spdx_delimiters_soname_symlinks_unresolved_banned_and_macos_prune(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mod = _load_build_dist_module()
+
+        # Pass-3 #1: Malformed SPDX expressions with GPL/AGPL fail CLOSED (True)
+        for malformed_bad in (
+            "GPL-3.0-only OR",
+            "OR GPL-3.0-only",
+            "GPL-3.0-only OR ()",
+            "(GPL-3.0-only",
+            "GPL-3.0-only OR )",
+            "GPL-3.0-only OR MIT )",
+            "GPL-3.0-only OR AND MIT",
+            "(GPL-3.0-only AND )",
+            "AGPL-3.0-only OR ()",
+        ):
+            assert mod._is_copyleft_only_license(malformed_bad) is True, malformed_bad
+
+        for malformed_ok in (
+            "MIT OR",
+            "()",
+            "(",
+            "MIT OR )",
+            "GPL-3.0-only WITH GCC-exception-3.1 OR",
+        ):
+            assert mod._is_copyleft_only_license(malformed_ok) is False, malformed_ok
+
+        # Pass-3 #2: _GPL_LICENSE_RE matches GPL/AGPL tokens followed by ), ,, /, ;
+        for delim_bad in (
+            "GPL)",
+            "GPL, MIT",
+            "GPL/MIT",
+            "GPL; MIT",
+            "AGPL)",
+            "AGPL, BSD-3-Clause",
+            "AGPL/Apache-2.0",
+            "AGPL; MIT",
+            "(GPL)",
+            "MIT/GPL",
+        ):
+            assert mod._is_copyleft_only_license(delim_bad) is True, delim_bad
+
+        for delim_ok in (
+            "LGPL)",
+            "LGPL, MIT",
+            "LGPL/MIT",
+            "LGPL; MIT",
+            "MIT/LGPL",
+        ):
+            assert mod._is_copyleft_only_license(delim_ok) is False, delim_ok
+
+        # Pass-3 #3a: macOS otool @executable_path/ and @loader_path/ preserve SONAME symlinks
+        env_prefix = tmp_path / "env_mac"
+        env_bin = env_prefix / "bin"
+        env_lib = env_prefix / "lib"
+        env_bin.mkdir(parents=True)
+        env_lib.mkdir(parents=True)
+
+        fake_ffmpeg = env_bin / "ffmpeg"
+        fake_ffmpeg.write_bytes(b"macho")
+        avcodec_real = env_lib / "libavcodec.61.19.100.dylib"
+        avcodec_real.write_bytes(b"dylib-avcodec")
+        avcodec_soname = env_lib / "libavcodec.61.dylib"
+        avcodec_soname.symlink_to(avcodec_real.name)
+        avutil_real = env_lib / "libavutil.59.39.100.dylib"
+        avutil_real.write_bytes(b"dylib-avutil")
+        avutil_soname = env_lib / "libavutil.59.dylib"
+        avutil_soname.symlink_to(avutil_real.name)
+
+        monkeypatch.setattr(
+            mod.shutil, "which", lambda name: "/usr/bin/otool" if name == "otool" else None
+        )
+
+        def _fake_otool_symlinks(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            target = Path(cmd[-1])
+            if target == fake_ffmpeg:
+                out = f"{target}:\n\t@executable_path/../lib/libavcodec.61.dylib (compat 1)\n"
+            elif target.name.startswith("libavcodec"):
+                out = f"{target}:\n\t@loader_path/libavutil.59.dylib (compat 1)\n"
+            else:
+                out = f"{target}:\n\t/usr/lib/libSystem.B.dylib (compat 1)\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", _fake_otool_symlinks)
+        deps = mod._trace_unix_shared_deps(
+            fake_ffmpeg, env_lib_dir=env_lib, target_platform=mod.TargetPlatform.MACOS
+        )
+        assert (avcodec_soname, "lib") in deps
+        assert (avutil_soname, "lib") in deps
+        dep_names = {p.name for p, _ in deps}
+        assert "libavcodec.61.dylib" in dep_names
+        assert "libavutil.59.dylib" in dep_names
+        assert "libavcodec.61.19.100.dylib" not in dep_names
+        assert "libavutil.59.39.100.dylib" not in dep_names
+
+        # Pass-3 #3b: Unresolved/missing banned libs fail Track-B on macOS otool AND Linux ldd
+        def _fake_otool_missing_banned(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            out = f"{cmd[-1]}:\n\t@rpath/libx264.164.dylib (compat 1)\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", _fake_otool_missing_banned)
+        with pytest.raises(mod.TrackBComplianceError, match="libx264"):
+            mod._trace_unix_shared_deps(
+                fake_ffmpeg, env_lib_dir=env_lib, target_platform=mod.TargetPlatform.MACOS
+            )
+
+        monkeypatch.setattr(
+            mod.shutil, "which", lambda name: "/usr/bin/ldd" if name == "ldd" else None
+        )
+
+        def _fake_ldd_not_found_banned(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            out = "\tlibx264.so.164 => not found\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", _fake_ldd_not_found_banned)
+        with pytest.raises(mod.TrackBComplianceError, match="libx264"):
+            mod._trace_unix_shared_deps(
+                fake_ffmpeg, env_lib_dir=env_lib, target_platform=mod.TargetPlatform.LINUX
+            )
+
+        # Pass-3 #4: macOS prune_disallowed_bundle_files removes libreadline*.dylib + Nuitka plan
+        dist_mac = tmp_path / "dist_macos"
+        fw_dir = dist_mac / "Mashup Studio.app" / "Contents" / "Frameworks"
+        fw_dir.mkdir(parents=True)
+        rl_dylib = fw_dir / "libreadline.8.dylib"
+        rl_dylib.write_bytes(b"gpl-readline")
+        rl_link = fw_dir / "libreadline.dylib"
+        rl_link.symlink_to(rl_dylib.name)
+        ok_dylib = fw_dir / "libavcodec.61.dylib"
+        ok_dylib.write_bytes(b"lgpl-avcodec")
+
+        with pytest.raises(mod.TrackBComplianceError, match="libreadline"):
+            mod.audit_track_b_packages(["PySide6"], dist_dir=dist_mac)
+
+        pruned = mod.prune_disallowed_bundle_files(
+            dist_mac, target_platform=mod.TargetPlatform.MACOS
+        )
+        assert rl_dylib in pruned
+        assert rl_link in pruned
+        assert not rl_dylib.exists()
+        assert not rl_link.exists()
+        assert ok_dylib.is_file()
+        mod.audit_track_b_packages(["PySide6"], dist_dir=dist_mac)
+
+        mac_plan = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.NUITKA,
+            target_platform=mod.TargetPlatform.MACOS,
+            output_dir=tmp_path / "dist_mac_plan",
+        )
+        assert "--noinclude-dlls=libreadline*.dylib" in mac_plan.command
+        assert mac_plan.excluded_native_libs == ("libreadline*.dylib",)
