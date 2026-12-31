@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import multiprocessing
 
-from mashup_studio.app import ensure_stdio_streams, main
+from mashup_studio.app import configure_frozen_dll_search_paths, ensure_stdio_streams, main
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
     ensure_stdio_streams()
+    configure_frozen_dll_search_paths()
+    multiprocessing.freeze_support()
     raise SystemExit(main())

@@ -16,9 +16,11 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -110,6 +112,15 @@ BANNED_NATIVE_LIB_PREFIXES: Final[tuple[str, ...]] = (
     "libx265",
     "libessentia",
     "libreadline",
+)
+
+_BANNED_WINDOWS_DLL_PREFIXES: Final[tuple[str, ...]] = (
+    *BANNED_NATIVE_LIB_PREFIXES,
+    "rubberband",
+    "x264",
+    "x265",
+    "essentia",
+    "readline",
 )
 
 BUNDLED_FFMPEG_LIB_PREFIXES: Final[tuple[str, ...]] = (
@@ -302,7 +313,10 @@ def _audit_dist_native_libs(dist_dir: Path) -> list[str]:
         is_native_lib = ".so" in lname or lname.endswith(".dylib") or lname.endswith(".dll")
         if not is_native_lib:
             continue
-        for prefix in BANNED_NATIVE_LIB_PREFIXES:
+        banned_prefixes = (
+            _BANNED_WINDOWS_DLL_PREFIXES if lname.endswith(".dll") else BANNED_NATIVE_LIB_PREFIXES
+        )
+        for prefix in banned_prefixes:
             if lname.startswith(prefix):
                 violations.append(str(path))
                 break
@@ -567,6 +581,7 @@ def _trace_unix_shared_deps(
                         queue.append(cand)
 
     results: list[tuple[Path, str]] = []
+    seen_results: set[tuple[str, str]] = set()
     for raw_path in raw_paths:
         if not raw_path.is_file():
             continue
@@ -583,8 +598,218 @@ def _trace_unix_shared_deps(
             continue
         rel_parent = rel_to_lib.parent.as_posix()
         dest_dir = "lib" if rel_parent in {"", "."} else f"lib/{rel_parent}"
-        # Keep the DT_NEEDED / LC_LOAD_DYLIB SONAME path (raw_path) verbatim.
-        results.append((raw_path, dest_dir))
+        # Keep the DT_NEEDED / LC_LOAD_DYLIB SONAME path (raw_path) verbatim while
+        # cleaning redundant `/./` or `/../` path segments when the normalized path matches.
+        norm_src = Path(os.path.normpath(str(raw_path)))
+        src_path = norm_src if norm_src.is_file() else raw_path
+        res_key = (dest_dir, src_path.name)
+        if res_key in seen_results:
+            continue
+        seen_results.add(res_key)
+        results.append((src_path, dest_dir))
+    return results
+
+
+def _parse_pe_imported_dlls(pe_path: Path) -> tuple[str, ...]:
+    """Parse imported and delay-loaded DLL names from a Windows PE32/PE32+ binary.
+
+    Pure-Python ``struct`` implementation requiring zero third-party packages. Returns an
+    empty tuple if ``pe_path`` is unreadable, truncated, or not a valid PE image.
+    """
+    try:
+        data = pe_path.read_bytes()
+    except OSError:
+        return ()
+
+    data_len = len(data)
+    if data_len < 0x40 or data[:2] != b"MZ":
+        return ()
+
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > data_len or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return ()
+
+    coff_off = e_lfanew + 4
+    _machine, num_sections, _ts, _sym_ptr, _num_syms, opt_size, _chars = struct.unpack_from(
+        "<HHIIIHH", data, coff_off
+    )
+    opt_off = coff_off + 20
+    sec_off = opt_off + opt_size
+    if opt_size < 2 or sec_off > data_len or sec_off + num_sections * 40 > data_len:
+        return ()
+
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x10B:  # PE32
+        num_rva_off = opt_off + 92
+        dd_off = opt_off + 96
+    elif magic == 0x20B:  # PE32+ (64-bit)
+        num_rva_off = opt_off + 108
+        dd_off = opt_off + 112
+    else:
+        return ()
+
+    if num_rva_off + 4 > sec_off:
+        return ()
+    num_rva_and_sizes = struct.unpack_from("<I", data, num_rva_off)[0]
+    max_dirs_in_opt = max(0, (sec_off - dd_off) // 8)
+    effective_dirs = min(num_rva_and_sizes, max_dirs_in_opt)
+
+    sections: list[tuple[int, int, int, int]] = []
+    for idx in range(num_sections):
+        entry_off = sec_off + idx * 40
+        _name, virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from(
+            "<8sIIII", data, entry_off
+        )
+        sections.append((virt_addr, virt_size, raw_size, raw_ptr))
+
+    def _rva_to_offset(rva: int) -> int | None:
+        for virt_addr, virt_size, raw_size, raw_ptr in sections:
+            span = max(virt_size, raw_size)
+            if virt_addr <= rva < virt_addr + span:
+                delta = rva - virt_addr
+                if delta < raw_size:
+                    file_off = raw_ptr + delta
+                    if 0 <= file_off < data_len:
+                        return file_off
+                return None
+        return None
+
+    def _read_c_string(file_off: int) -> str:
+        end = data.find(b"\x00", file_off, min(data_len, file_off + 512))
+        if end < 0 or end == file_off:
+            return ""
+        return data[file_off:end].decode("utf-8", errors="ignore").strip()
+
+    dll_names: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _record_dll(name: str) -> None:
+        if not name:
+            return
+        key = name.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            dll_names.append(name)
+
+    # IMAGE_DIRECTORY_ENTRY_IMPORT (index 1)
+    if effective_dirs > 1:
+        imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+        if imp_rva != 0:
+            imp_off = _rva_to_offset(imp_rva)
+            if imp_off is not None:
+                limit = (
+                    min(data_len, imp_off + imp_size)
+                    if imp_size > 0
+                    else min(data_len, imp_off + 4096 * 20)
+                )
+                cur = imp_off
+                while cur + 20 <= limit:
+                    orig_thunk, ts, fwd, name_rva, first_thunk = struct.unpack_from(
+                        "<IIIII", data, cur
+                    )
+                    if (
+                        orig_thunk == 0
+                        and ts == 0
+                        and fwd == 0
+                        and name_rva == 0
+                        and first_thunk == 0
+                    ):
+                        break
+                    if name_rva != 0:
+                        name_off = _rva_to_offset(name_rva)
+                        if name_off is not None:
+                            _record_dll(_read_c_string(name_off))
+                    cur += 20
+
+    # IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13)
+    if effective_dirs > 13:
+        delay_rva, delay_size = struct.unpack_from("<II", data, dd_off + 13 * 8)
+        if delay_rva != 0:
+            delay_off = _rva_to_offset(delay_rva)
+            if delay_off is not None:
+                limit = (
+                    min(data_len, delay_off + delay_size)
+                    if delay_size > 0
+                    else min(data_len, delay_off + 4096 * 32)
+                )
+                cur = delay_off
+                while cur + 32 <= limit:
+                    gr_attrs, name_rva = struct.unpack_from("<II", data, cur)
+                    if gr_attrs == 0 and name_rva == 0:
+                        break
+                    # Bit 0 of grAttrs (dlattrRva == 1) indicates RVA-based descriptors (modern PE)
+                    if (gr_attrs & 1) != 0 and name_rva != 0:
+                        name_off = _rva_to_offset(name_rva)
+                        if name_off is not None:
+                            _record_dll(_read_c_string(name_off))
+                    cur += 32
+
+    return tuple(dll_names)
+
+
+def _trace_windows_pe_deps(
+    binary_path: Path,
+    *,
+    env_bin_dir: Path,
+) -> list[tuple[Path, str]]:
+    """Transitively trace non-system conda-forge DLL dependencies of a Windows PE binary.
+
+    Enforces Licensing Track B banned-prefix checks against every imported DLL name
+    (including unresolved dependencies) and returns ``(dll_path, "bin")`` entries for
+    all non-system DLLs resolved inside ``env_bin_dir``.
+    """
+    env_bin_map: dict[str, Path] = {}
+    resolved_bin_root: Path | None = None
+    if env_bin_dir.is_dir():
+        try:
+            resolved_bin_root = env_bin_dir.resolve()
+        except OSError:
+            resolved_bin_root = None
+        if resolved_bin_root is not None:
+            for entry in sorted(env_bin_dir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.is_file():
+                    env_bin_map.setdefault(entry.name.lower(), entry)
+
+    queue: list[Path] = [binary_path]
+    visited: set[Path] = set()
+    results: list[tuple[Path, str]] = []
+    seen_dest: set[str] = set()
+
+    while queue:
+        cur = queue.pop(0)
+        try:
+            cur_real = cur.resolve()
+        except OSError:
+            continue
+        if cur_real in visited:
+            continue
+        visited.add(cur_real)
+
+        for dll_name in _parse_pe_imported_dlls(cur):
+            base_name = Path(dll_name.replace("\\", "/")).name
+            lname = base_name.lower()
+            if any(lname.startswith(pfx) for pfx in _BANNED_WINDOWS_DLL_PREFIXES):
+                raise TrackBComplianceError(
+                    f"Licensing Track B violation: {binary_path.name} depends on banned native "
+                    f"library {base_name!r}."
+                )
+            if resolved_bin_root is None:
+                continue
+            cand = env_bin_map.get(lname)
+            if cand is None or not cand.is_file():
+                continue
+            try:
+                cand_real = cand.resolve()
+            except OSError:
+                continue
+            if not cand_real.is_relative_to(resolved_bin_root):
+                continue
+            if lname not in seen_dest:
+                seen_dest.add(lname)
+                results.append((cand, "bin"))
+            if cand_real not in visited:
+                queue.append(cand)
+
     return results
 
 
@@ -655,17 +880,24 @@ def _discover_bundled_binaries(
     *,
     env_prefix: Path | None = None,
 ) -> tuple[tuple[Path, str], ...]:
-    """Locate LGPL ffmpeg, its shared libs, and libsndfile/codec/PortAudio libs to bundle."""
+    """Locate LGPL ffmpeg, wgpu-native, and libsndfile/codec/PortAudio libs to bundle."""
     prefix = env_prefix if env_prefix is not None else Path(sys.prefix)
     host = detect_host_platform()
     found: list[tuple[Path, str]] = []
     seen_dest_entries: set[tuple[str, str]] = set()
+    unix_trace_targets: list[Path] = []
+    windows_trace_targets: list[Path] = []
 
     def _add(src: Path, dest_dir: str) -> None:
         if not src.is_file():
             return
         lname = src.name.lower()
-        if any(lname.startswith(pfx) for pfx in BANNED_NATIVE_LIB_PREFIXES):
+        banned_prefixes = (
+            _BANNED_WINDOWS_DLL_PREFIXES
+            if target_platform is TargetPlatform.WINDOWS
+            else BANNED_NATIVE_LIB_PREFIXES
+        )
+        if any(lname.startswith(pfx) for pfx in banned_prefixes):
             return
         key = (dest_dir, src.name)
         if key in seen_dest_entries:
@@ -699,16 +931,10 @@ def _discover_bundled_binaries(
         if ffmpeg_from_system_path or (target_platform is host and env_prefix is None):
             verify_ffmpeg_binary_lgpl(ffmpeg_path)
         _add(ffmpeg_path, "bin")
-        # Trace runtime non-system shared library dependencies inside conda prefix on Unix hosts
-        # so bundled bin/ffmpeg (RPATH $ORIGIN/../lib) can resolve libav*/libsw* and transitive
-        # codecs on clean machines without a Pixi/conda install.
-        if target_platform is host and target_platform is not TargetPlatform.WINDOWS:
-            for dep_src, dep_dest in _trace_unix_shared_deps(
-                ffmpeg_path,
-                env_lib_dir=prefix / "lib",
-                target_platform=target_platform,
-            ):
-                _add(dep_src, dep_dest)
+        if target_platform is TargetPlatform.WINDOWS:
+            windows_trace_targets.append(ffmpeg_path)
+        elif target_platform is host:
+            unix_trace_targets.append(ffmpeg_path)
 
     # 2. conda-forge libsndfile + FFmpeg + permissive/LGPL codec & PortAudio shared libraries
     if target_platform is TargetPlatform.WINDOWS:
@@ -787,8 +1013,78 @@ def _discover_bundled_binaries(
                     # Codec DLLs go to root (Python/soundfile/PortAudio) & bin/ (ffmpeg.exe).
                     _add(entry, ".")
                     _add(entry, "bin")
+                if lname.startswith(("sndfile", "libsndfile", "portaudio", "libportaudio")):
+                    windows_trace_targets.append(entry)
             else:
                 _add(entry, "lib")
+                if target_platform is host and lname.startswith(
+                    ("libsndfile", "libportaudio", "libpulse-simple")
+                ):
+                    unix_trace_targets.append(entry)
+
+    # 3. wgpu-native shared library -> bundled into wgpu/resources so frozen Nuitka &
+    #    PyInstaller bundles always satisfy wgpu's importlib.resources lookup at startup.
+    wgpu_prefix = "wgpu_native" if target_platform is TargetPlatform.WINDOWS else "libwgpu_native"
+    seen_wgpu_real: set[Path] = set()
+    for lib_dir in lib_dirs:
+        if not lib_dir.is_dir():
+            continue
+        wgpu_candidates = [
+            entry
+            for entry in lib_dir.iterdir()
+            if entry.is_file()
+            and _is_target_shared_lib(entry.name)
+            and entry.name.lower().startswith(wgpu_prefix)
+        ]
+        wgpu_candidates.sort(key=lambda p: _shared_lib_priority(p.name))
+        for entry in wgpu_candidates:
+            priority = _shared_lib_priority(entry.name)[0]
+            try:
+                real = entry.resolve()
+            except OSError:
+                real = entry
+            if priority >= 2 and real in seen_wgpu_real:
+                continue
+            seen_wgpu_real.add(real)
+            _add(entry, "wgpu/resources")
+            if target_platform is TargetPlatform.WINDOWS:
+                windows_trace_targets.append(entry)
+            elif target_platform is host:
+                unix_trace_targets.append(entry)
+
+    # 4. Trace exact runtime non-system shared library dependencies (DT_NEEDED / LC_LOAD_DYLIB
+    #    on Unix hosts; PE import tables on Windows targets) so versioned SONAMEs like
+    #    libvorbis.so.0.4.9 / libasound.so.2 and transitive conda-forge DLLs are never missed.
+    if target_platform is TargetPlatform.WINDOWS:
+        traced_win: set[Path] = set()
+        win_bin_dir = prefix / "Library" / "bin"
+        for target in windows_trace_targets:
+            try:
+                target_real = target.resolve()
+            except OSError:
+                target_real = target
+            if target_real in traced_win:
+                continue
+            traced_win.add(target_real)
+            for dep_src, dep_dest in _trace_windows_pe_deps(target, env_bin_dir=win_bin_dir):
+                _add(dep_src, dep_dest)
+    elif target_platform is host:
+        traced_unix: set[Path] = set()
+        unix_lib_dir = prefix / "lib"
+        for target in unix_trace_targets:
+            try:
+                target_real = target.resolve()
+            except OSError:
+                target_real = target
+            if target_real in traced_unix:
+                continue
+            traced_unix.add(target_real)
+            for dep_src, dep_dest in _trace_unix_shared_deps(
+                target,
+                env_lib_dir=unix_lib_dir,
+                target_platform=target_platform,
+            ):
+                _add(dep_src, dep_dest)
 
     return tuple(found)
 
@@ -911,10 +1207,24 @@ def _build_nuitka_command(
     for data_pkg in PACKAGE_DATA_MODULES:
         cmd.append(f"--include-package-data={data_pkg}")
 
-    # Bundle LGPL ffmpeg + conda-forge libsndfile/codec shared libraries
+    # Bundle LGPL ffmpeg + wgpu-native + conda-forge libsndfile/codec shared libraries
+    emitted_nuitka_dests: set[str] = set()
     for src_path, dest_dir in bundled_binaries:
         rel_dest = src_path.name if dest_dir in {"", "."} else f"{dest_dir}/{src_path.name}"
-        cmd.append(f"--include-data-files={src_path}={rel_dest}")
+        if rel_dest not in emitted_nuitka_dests:
+            emitted_nuitka_dests.add(rel_dest)
+            cmd.append(f"--include-data-files={src_path}={rel_dest}")
+        # Ensure Windows `soundfile` discovers conda-forge sndfile.dll via both
+        # ctypes.util.find_library("sndfile"), dlopen("libsndfile.dll"), and _soundfile_data.
+        if (
+            target_platform is TargetPlatform.WINDOWS
+            and dest_dir in {"", "."}
+            and src_path.name.lower() == "sndfile.dll"
+        ):
+            for alias_dest in ("libsndfile.dll", "_soundfile_data/libsndfile_x64.dll"):
+                if alias_dest not in emitted_nuitka_dests:
+                    emitted_nuitka_dests.add(alias_dest)
+                    cmd.append(f"--include-data-files={src_path}={alias_dest}")
 
     # Explicitly exclude banned Track-B copyleft/non-commercial modules and heavy optional torch
     for banned in _banned_module_exclusions():
@@ -1038,7 +1348,10 @@ def build_distribution_plan(
         raise OnefileForbiddenError(ONEFILE_REJECTION_REASON)
     _assert_no_onefile_tokens(extra_args)
 
-    audit_track_b_packages(installed_packages)
+    audit_track_b_packages(
+        installed_packages,
+        conda_meta_dir=(env_prefix / "conda-meta") if env_prefix is not None else None,
+    )
     audit_no_bundled_model_weights(weight_audit_roots)
 
     resolved_entry = entry_point if entry_point is not None else (REPO_ROOT / ENTRY_POINT_RELATIVE)

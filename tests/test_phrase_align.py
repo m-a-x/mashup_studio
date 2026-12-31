@@ -1493,3 +1493,150 @@ def test_l2_decode_phrase_activations_square_matrix_preserves_canonical_t_by_c()
     )
     preds_ct = decode_phrase_activations(act_ct, duration_seconds=float(n_classes))
     assert [p.label for p in preds_ct] == [PhraseLabel.INTRO, PhraseLabel.CHORUS]
+
+
+def test_b_pa_1_extract_single_stem_100fps_spec_handles_1d_mono_and_invalid_inputs() -> None:
+    """B-PA-1: _extract_single_stem_100fps_spec accepts 1D mono arrays and rejects bad shapes."""
+    from mashup_studio.phrase_align import _extract_single_stem_100fps_spec
+
+    sr = ALLIN1_SAMPLE_RATE_HZ
+    t = np.arange(sr // 2, dtype=np.float64) / float(sr)
+    mono_1d = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    mono_2d = mono_1d[:, np.newaxis]
+
+    spec_1d = _extract_single_stem_100fps_spec(mono_1d, sr)
+    spec_2d = _extract_single_stem_100fps_spec(mono_2d, sr)
+    assert spec_1d.ndim == 2
+    assert spec_1d.shape == spec_2d.shape
+    assert spec_1d.shape[1] == ALLIN1_N_BINS
+    np.testing.assert_allclose(spec_1d, spec_2d, atol=1e-6)
+
+    # Works end-to-end through extract_four_stem_100fps_spectrograms with 1D mono stems
+    four_spec = extract_four_stem_100fps_spectrograms(
+        dict.fromkeys(REQUIRED_PHRASE_STEMS, mono_1d),
+        sample_rate_hz=sr,
+    )
+    assert four_spec.shape == (4, spec_1d.shape[0], ALLIN1_N_BINS)
+
+    # Reject empty, 3D, non-floating, and non-finite arrays cleanly with AudioProcessingError
+    with pytest.raises(AudioProcessingError):
+        _extract_single_stem_100fps_spec(np.zeros(0, dtype=np.float32), sr)
+    with pytest.raises(AudioProcessingError):
+        _extract_single_stem_100fps_spec(np.zeros((0, 2), dtype=np.float32), sr)
+    with pytest.raises(AudioProcessingError):
+        _extract_single_stem_100fps_spec(np.zeros((8, 2, 2), dtype=np.float32), sr)
+    with pytest.raises(AudioProcessingError):
+        _extract_single_stem_100fps_spec(
+            np.array([np.nan, 0.0, 0.1], dtype=np.float32),
+            sr,
+        )
+
+
+def test_p2_b_7_single_output_onnx_sets_labels_channels_first_when_t_equals_c() -> None:
+    """P2-B-7: Single-output ONNX sets labels_channels_first so T == n_classes decodes cleanly."""
+    from typing import Any
+
+    from mashup_studio.phrase_align import _run_onnx_phrase_inference, decode_phrase_activations
+
+    n_classes = len(ALLIN1_FUNCTIONAL_LABELS)
+    n_frames = n_classes  # Ambiguous square T == C case!
+    intro_idx = ALLIN1_FUNCTIONAL_LABELS.index(PhraseLabel.INTRO)
+    chorus_idx = ALLIN1_FUNCTIONAL_LABELS.index(PhraseLabel.CHORUS)
+
+    scores_tc = np.full((n_frames, n_classes), -10.0, dtype=np.float32)
+    scores_tc[:5, intro_idx] = 10.0
+    scores_tc[5:, chorus_idx] = 10.0
+    boundary = np.full(n_frames, -10.0, dtype=np.float32)
+    boundary[5] = 10.0
+
+    # (1, T, 1 + C) -> labels_channels_first=False
+    combined_tf = np.concatenate([boundary[:, np.newaxis], scores_tc], axis=1)[np.newaxis, :, :]
+    # (1, 1 + C, T) -> labels_channels_first=True
+    combined_cf = np.concatenate([boundary[np.newaxis, :], scores_tc.T], axis=0)[np.newaxis, :, :]
+
+    specs = np.zeros((4, n_frames, ALLIN1_N_BINS), dtype=np.float32)
+
+    class _FakeSession:
+        def __init__(self, out: NDArray[np.float32]) -> None:
+            self._out = out
+
+        def get_inputs(self) -> list[object]:
+            return [SimpleNamespace(name="spec", shape=(1, 4, "T", ALLIN1_N_BINS))]
+
+        def get_outputs(self) -> list[object]:
+            return [SimpleNamespace(name="combined", shape=self._out.shape)]
+
+        def run(
+            self,
+            _output_names: object,
+            _inputs: dict[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            return [self._out]
+
+    fake_handle_tf: Any = SimpleNamespace(session=_FakeSession(combined_tf))
+    act_tf = _run_onnx_phrase_inference(
+        fake_handle_tf,
+        specs,
+        class_labels=ALLIN1_FUNCTIONAL_LABELS,
+        scores_are_logits=True,
+    )
+    assert act_tf.labels_channels_first is False
+    preds_tf = decode_phrase_activations(
+        PhraseActivations(
+            boundary_scores=act_tf.boundary_scores,
+            label_scores=act_tf.label_scores,
+            fps=1.0,
+            class_labels=act_tf.class_labels,
+            scores_are_logits=True,
+            labels_channels_first=act_tf.labels_channels_first,
+        ),
+        duration_seconds=float(n_frames),
+    )
+    assert [p.label for p in preds_tf] == [PhraseLabel.INTRO, PhraseLabel.CHORUS]
+
+    fake_handle_cf: Any = SimpleNamespace(session=_FakeSession(combined_cf))
+    act_cf = _run_onnx_phrase_inference(
+        fake_handle_cf,
+        specs,
+        class_labels=ALLIN1_FUNCTIONAL_LABELS,
+        scores_are_logits=True,
+    )
+    assert act_cf.labels_channels_first is True
+    preds_cf = decode_phrase_activations(
+        PhraseActivations(
+            boundary_scores=act_cf.boundary_scores,
+            label_scores=act_cf.label_scores,
+            fps=1.0,
+            class_labels=act_cf.class_labels,
+            scores_are_logits=True,
+            labels_channels_first=act_cf.labels_channels_first,
+        ),
+        duration_seconds=float(n_frames),
+    )
+    assert [p.label for p in preds_cf] == [PhraseLabel.INTRO, PhraseLabel.CHORUS]
+
+    # Pass-3: square single-output case (n_frames == 1 + n_classes) disambiguated via output_metas
+    sq_frames = 1 + n_classes
+    sq_boundary = np.full(sq_frames, -10.0, dtype=np.float32)
+    sq_boundary[5] = 10.0
+    sq_scores_tc = np.full((sq_frames, n_classes), -10.0, dtype=np.float32)
+    sq_scores_tc[:5, intro_idx] = 10.0
+    sq_scores_tc[5:, chorus_idx] = 10.0
+    sq_combined_cf = np.concatenate([sq_boundary[np.newaxis, :], sq_scores_tc.T], axis=0)[
+        np.newaxis, :, :
+    ]
+    sq_specs = np.zeros((4, sq_frames, ALLIN1_N_BINS), dtype=np.float32)
+
+    class _FakeSquareCfSession(_FakeSession):
+        def get_outputs(self) -> list[object]:
+            return [SimpleNamespace(name="combined", shape=(1, 1 + n_classes, "T"))]
+
+    fake_handle_sq_cf: Any = SimpleNamespace(session=_FakeSquareCfSession(sq_combined_cf))
+    act_sq_cf = _run_onnx_phrase_inference(
+        fake_handle_sq_cf,
+        sq_specs,
+        class_labels=ALLIN1_FUNCTIONAL_LABELS,
+        scores_are_logits=True,
+    )
+    assert act_sq_cf.labels_channels_first is True
+    assert float(act_sq_cf.boundary_scores[5]) == pytest.approx(10.0)

@@ -30,14 +30,16 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from mashup_studio.contracts import (
     MAX_BPM,
+    MAX_GAIN_DB,
     MIN_BPM,
+    MIN_GAIN_DB,
     CamelotKey,
     CamelotRing,
     ContractValidationError,
@@ -426,42 +428,303 @@ class BipolarDbSlider(QtWidgets.QSlider):
 
 
 class IsolatorCurveWidget(QtWidgets.QWidget):
-    """FabFilter-inspired real-time logarithmic frequency-response visualizer (20 Hz-20 kHz)."""
+    """FabFilter-inspired interactive logarithmic 20 Hz-20 kHz EQ curve & band node controller.
+
+    - Drag the Low (crimson), Mid (emerald), or High (cyan) frequency handles vertically to
+      sculpt band gain directly on the response curve (hold Shift for fine precision).
+    - Double-click any handle to reset that band to 0.0 dB; right-click a handle to toggle
+      Full-Kill; double-click empty graph space to reset the entire 3-band EQ.
+    """
 
     reset_requested = QtCore.Signal()
+    band_drag_started = QtCore.Signal(str)  # "low" | "mid" | "high"
+    band_gain_changed = QtCore.Signal(str, float, bool)  # (band, gain_db, commit)
+    band_drag_finished = QtCore.Signal()
+    band_drag_cancelled = QtCore.Signal()
+    band_kill_toggled = QtCore.Signal(str)  # "low" | "mid" | "high"
 
     _MIN_HZ: Final[float] = 20.0
     _MAX_HZ: Final[float] = 20_000.0
     _MIN_DB: Final[float] = -32.0
     _MAX_DB: Final[float] = 14.0
+    _NODE_HIT_RADIUS_PX: Final[float] = 12.0
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._isolator: IsolatorSettings = IsolatorSettings()
         self._enabled_clip: bool = False
-        self.setMinimumSize(148, 118)
-        self.setMaximumWidth(210)
+        self._hovered_band: str | None = None
+        self._drag_band: str | None = None
+        self._drag_start_y: float = 0.0
+        self._drag_start_db: float = 0.0
+        self._drag_start_killed: bool = False
+        self.setMouseTracking(True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+        self.setMinimumSize(164, 118)
+        self.setMaximumWidth(236)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Expanding,
         )
         self.setToolTip(
-            "Live 3-Band Isolator, 100 Hz HPF & Vocal Pocket EQ curve (double-click to reset EQ)"
+            "Interactive 3-Band Isolator EQ Curve: Drag L/M/H nodes vertically to sculpt gain "
+            "(Shift = fine) · Right-click node = Kill · Double-click node/graph = Reset"
         )
 
     @property
     def isolator(self) -> IsolatorSettings:
         return self._isolator
 
+    @property
+    def hovered_band(self) -> str | None:
+        return self._hovered_band
+
+    @property
+    def active_drag_band(self) -> str | None:
+        return self._drag_band
+
+    def cancel_active_drag(self, *, emit_finished: bool = False) -> None:
+        """Clear any in-progress EQ node drag state cleanly."""
+        if self._drag_band is None:
+            return
+        self._drag_band = None
+        self._drag_start_killed = False
+        self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        if emit_finished:
+            self.band_drag_finished.emit()
+        self.update()
+
     def set_isolator(self, isolator: IsolatorSettings, *, has_clip: bool = True) -> None:
-        if self._isolator != isolator or self._enabled_clip != bool(has_clip):
+        changed = self._isolator != isolator or self._enabled_clip != bool(has_clip)
+        if changed:
             self._isolator = isolator
             self._enabled_clip = bool(has_clip)
+        if not self._enabled_clip and self._drag_band is not None:
+            self.cancel_active_drag(emit_finished=True)
+        elif changed:
             self.update()
+
+    def _plot_rect(self) -> QtCore.QRectF:
+        outer = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        return outer.adjusted(6.0, 15.0, -6.0, -15.0)
+
+    def _hz_to_x(self, hz: float, plot: QtCore.QRectF) -> float:
+        log_min = math.log10(self._MIN_HZ)
+        log_max = math.log10(self._MAX_HZ)
+        t = (math.log10(max(self._MIN_HZ, min(self._MAX_HZ, hz))) - log_min) / (log_max - log_min)
+        return plot.left() + t * plot.width()
+
+    def _db_to_y(self, db: float, plot: QtCore.QRectF) -> float:
+        t = (db - self._MIN_DB) / (self._MAX_DB - self._MIN_DB)
+        return plot.bottom() - max(0.0, min(1.0, t)) * plot.height()
+
+    def _band_node_specs(
+        self, plot: QtCore.QRectF
+    ) -> tuple[tuple[str, str, float, float, bool, str, QtCore.QPointF], ...]:
+        """Return ``(band_id, short_lbl, freq_hz, gain_db, killed, hex_col, center_pt)``."""
+        iso = self._isolator
+        f_lo = max(45.0, min(iso.low_crossover_hz * 0.42, 140.0))
+        f_mid = math.sqrt(max(60.0, iso.low_crossover_hz) * max(400.0, iso.high_crossover_hz))
+        f_hi = min(14_000.0, max(iso.high_crossover_hz * 2.6, 5_500.0))
+        specs = (
+            ("low", "L", f_lo, iso.low_gain_db, iso.low_kill, "#F87171"),
+            ("mid", "M", f_mid, iso.mid_gain_db, iso.mid_kill, "#4ADE80"),
+            ("high", "H", f_hi, iso.high_gain_db, iso.high_kill, "#38BDF8"),
+        )
+        out: list[tuple[str, str, float, float, bool, str, QtCore.QPointF]] = []
+        for band_id, short_lbl, hz, gain_db, killed, hex_col in specs:
+            vis_db = self._MIN_DB + 2.0 if killed else max(self._MIN_DB, min(self._MAX_DB, gain_db))
+            pt = QtCore.QPointF(self._hz_to_x(hz, plot), self._db_to_y(vis_db, plot))
+            out.append((band_id, short_lbl, hz, gain_db, killed, hex_col, pt))
+        return tuple(out)
+
+    def hit_test_band_node(self, pos: QtCore.QPointF) -> str | None:
+        if not self._enabled_clip:
+            return None
+        plot = self._plot_rect()
+        if plot.width() < 24.0 or plot.height() < 24.0:
+            return None
+        best_band: str | None = None
+        best_dist = self._NODE_HIT_RADIUS_PX
+        for band_id, _lbl, _hz, _db, _kill, _col, pt in self._band_node_specs(plot):
+            dist = math.hypot(pos.x() - pt.x(), pos.y() - pt.y())
+            if dist <= best_dist:
+                best_dist = dist
+                best_band = band_id
+        return best_band
+
+    def _band_gain_value(self, band_id: str) -> float:
+        if band_id == "low":
+            return float(self._isolator.low_gain_db)
+        if band_id == "mid":
+            return float(self._isolator.mid_gain_db)
+        return float(self._isolator.high_gain_db)
+
+    def _band_kill_value(self, band_id: str) -> bool:
+        if band_id == "low":
+            return bool(self._isolator.low_kill)
+        if band_id == "mid":
+            return bool(self._isolator.mid_kill)
+        return bool(self._isolator.high_kill)
+
+    def _cancel_drag(self, *, restore_initial: bool = True) -> None:
+        if self._drag_band is None:
+            return
+        band = self._drag_band
+        initial_db = self._drag_start_db
+        initial_killed = self._drag_start_killed
+        self._drag_band = None
+        self._drag_start_killed = False
+        self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        if restore_initial and self._enabled_clip:
+            self.band_gain_changed.emit(band, initial_db, False)
+            if self._band_kill_value(band) != initial_killed:
+                self.band_kill_toggled.emit(band)
+            if (
+                self._band_gain_value(band) != initial_db
+                or self._band_kill_value(band) != initial_killed
+            ):
+                if band == "low":
+                    self._isolator = replace(
+                        self._isolator,
+                        low_gain_db=initial_db,
+                        low_kill=initial_killed,
+                    )
+                elif band == "mid":
+                    self._isolator = replace(
+                        self._isolator,
+                        mid_gain_db=initial_db,
+                        mid_kill=initial_killed,
+                    )
+                else:
+                    self._isolator = replace(
+                        self._isolator,
+                        high_gain_db=initial_db,
+                        high_kill=initial_killed,
+                    )
+            self.band_drag_cancelled.emit()
+        else:
+            self.band_drag_finished.emit()
+        self.update()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drag_band is not None:
+            event.accept()
+            return
+        if not self._enabled_clip or not self.isEnabled():
+            super().mousePressEvent(event)
+            return
+        hit = self.hit_test_band_node(event.position())
+        if event.button() == QtCore.Qt.MouseButton.RightButton and hit is not None:
+            self.band_kill_toggled.emit(hit)
+            event.accept()
+            return
+        if event.button() == QtCore.Qt.MouseButton.LeftButton and hit is not None:
+            self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
+            self._drag_band = hit
+            self._hovered_band = hit
+            self._drag_start_y = float(event.position().y())
+            self._drag_start_db = self._band_gain_value(hit)
+            self._drag_start_killed = self._band_kill_value(hit)
+            self.setCursor(QtCore.Qt.CursorShape.SizeVerCursor)
+            self.band_drag_started.emit(hit)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if not self._enabled_clip or not self.isEnabled():
+            if self._drag_band is not None:
+                self.cancel_active_drag(emit_finished=True)
+            super().mouseMoveEvent(event)
+            return
+        if self._drag_band is not None:
+            plot = self._plot_rect()
+            dy = self._drag_start_y - float(event.position().y())
+            db_per_px = (self._MAX_DB - self._MIN_DB) / max(32.0, plot.height())
+            scale = 0.25 if (event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier) else 1.0
+            raw_db = self._drag_start_db + dy * db_per_px * scale
+            clamped_db = round(max(MIN_GAIN_DB, min(MAX_GAIN_DB, raw_db)), 1)
+            if abs(clamped_db) < 0.35 and not (
+                event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier
+            ):
+                clamped_db = 0.0
+            self.band_gain_changed.emit(self._drag_band, clamped_db, False)
+            self.update()
+            event.accept()
+            return
+
+        hit = self.hit_test_band_node(event.position())
+        if hit != self._hovered_band:
+            self._hovered_band = hit
+            self.setCursor(
+                QtCore.Qt.CursorShape.SizeVerCursor
+                if hit is not None
+                else QtCore.Qt.CursorShape.ArrowCursor
+            )
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._drag_band is not None and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._drag_band = None
+            self._drag_start_killed = False
+            hit = self.hit_test_band_node(event.position())
+            self._hovered_band = hit
+            self.setCursor(
+                QtCore.Qt.CursorShape.SizeVerCursor
+                if hit is not None
+                else QtCore.Qt.CursorShape.ArrowCursor
+            )
+            self.band_drag_finished.emit()
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        if self._drag_band is None and self._hovered_band is not None:
+            self._hovered_band = None
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
+
+    def focusOutEvent(self, event: QtGui.QFocusEvent) -> None:
+        if self._drag_band is not None:
+            self._cancel_drag(restore_initial=False)
+        super().focusOutEvent(event)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        if (
+            event.type() == QtCore.QEvent.Type.EnabledChange
+            and not self.isEnabled()
+            and self._drag_band is not None
+        ):
+            self.cancel_active_drag(emit_finished=True)
+        super().changeEvent(event)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        if self._drag_band is not None:
+            self.cancel_active_drag(emit_finished=True)
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() == QtCore.Qt.Key.Key_Escape and self._drag_band is not None:
+            self._cancel_drag(restore_initial=True)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
         if self._enabled_clip and event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self.reset_requested.emit()
+            if self._drag_band is not None:
+                self.cancel_active_drag(emit_finished=True)
+            hit = self.hit_test_band_node(event.position())
+            if hit is not None:
+                self.band_gain_changed.emit(hit, 0.0, True)
+            else:
+                self.reset_requested.emit()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -511,11 +774,12 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
 
         outer = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#232C40"), 1.0))
+        border_col = QtGui.QColor("#38BDF8" if self._drag_band is not None else "#232C40")
+        painter.setPen(QtGui.QPen(border_col, 1.0))
         painter.setBrush(QtGui.QColor("#0B0E16"))
         painter.drawRoundedRect(outer, 7.0, 7.0)
 
-        plot = outer.adjusted(6.0, 14.0, -6.0, -15.0)
+        plot = self._plot_rect()
         if plot.width() < 24.0 or plot.height() < 24.0:
             painter.end()
             return
@@ -523,29 +787,19 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
         log_min = math.log10(self._MIN_HZ)
         log_max = math.log10(self._MAX_HZ)
 
-        def _hz_to_x(hz: float) -> float:
-            t = (math.log10(max(self._MIN_HZ, min(self._MAX_HZ, hz))) - log_min) / (
-                log_max - log_min
-            )
-            return plot.left() + t * plot.width()
-
-        def _db_to_y(db: float) -> float:
-            t = (db - self._MIN_DB) / (self._MAX_DB - self._MIN_DB)
-            return plot.bottom() - max(0.0, min(1.0, t)) * plot.height()
-
         iso = self._isolator
-        x_lo_xover = _hz_to_x(iso.low_crossover_hz)
-        x_hi_xover = _hz_to_x(iso.high_crossover_hz)
-        y_zero = _db_to_y(0.0)
+        x_lo_xover = self._hz_to_x(iso.low_crossover_hz, plot)
+        x_hi_xover = self._hz_to_x(iso.high_crossover_hz, plot)
+        y_zero = self._db_to_y(0.0, plot)
 
         # Subtle RGB band zone backdrops matching waveform frequencies
         band_zones = (
-            (plot.left(), x_lo_xover, QtGui.QColor(239, 68, 68, 16 if not iso.low_kill else 6)),
-            (x_lo_xover, x_hi_xover, QtGui.QColor(34, 197, 94, 14 if not iso.mid_kill else 6)),
+            (plot.left(), x_lo_xover, QtGui.QColor(239, 68, 68, 18 if not iso.low_kill else 6)),
+            (x_lo_xover, x_hi_xover, QtGui.QColor(34, 197, 94, 15 if not iso.mid_kill else 6)),
             (
                 x_hi_xover,
                 plot.right(),
-                QtGui.QColor(56, 189, 248, 16 if not iso.high_kill else 6),
+                QtGui.QColor(56, 189, 248, 18 if not iso.high_kill else 6),
             ),
         )
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
@@ -558,7 +812,7 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
         painter.setFont(font)
         grid_lines = (100.0, iso.low_crossover_hz, 1000.0, iso.high_crossover_hz, 10000.0)
         for hz in grid_lines:
-            gx = _hz_to_x(hz)
+            gx = self._hz_to_x(hz, plot)
             is_xover = math.isclose(hz, iso.low_crossover_hz, abs_tol=1e-6) or math.isclose(
                 hz, iso.high_crossover_hz, abs_tol=1e-6
             )
@@ -572,19 +826,38 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
 
         painter.setPen(QtGui.QColor("#64748B"))
         for hz, label in ((100.0, "100"), (500.0, "500"), (2500.0, "2.5k"), (10000.0, "10k")):
-            gx = _hz_to_x(hz)
+            gx = self._hz_to_x(hz, plot)
             painter.drawText(
                 QtCore.QRectF(gx - 15.0, plot.bottom() + 1.0, 30.0, 12.0),
                 QtCore.Qt.AlignmentFlag.AlignCenter,
                 label,
             )
 
-        # Header caption
-        painter.setPen(QtGui.QColor("#7DD3FC" if self._enabled_clip else "#475569"))
+        # Header caption (shows live hovered/dragged band telemetry in FabFilter Pro-Q style!)
+        focus_band = self._drag_band or self._hovered_band
+        if self._enabled_clip and focus_band is not None:
+            b_kill = (
+                iso.low_kill
+                if focus_band == "low"
+                else (iso.mid_kill if focus_band == "mid" else iso.high_kill)
+            )
+            b_val = self._band_gain_value(focus_band)
+            hdr_txt = (
+                f"{focus_band.upper()} KILL" if b_kill else f"{focus_band.upper()} {b_val:+.1f} dB"
+            )
+            hdr_col = (
+                "#F87171"
+                if (b_kill or focus_band == "low")
+                else ("#4ADE80" if focus_band == "mid" else "#38BDF8")
+            )
+        else:
+            hdr_txt = "INTERACTIVE EQ" if self._enabled_clip else "EQ CURVE (IDLE)"
+            hdr_col = "#7DD3FC" if self._enabled_clip else "#475569"
+        painter.setPen(QtGui.QColor(hdr_col))
         painter.drawText(
-            QtCore.QRectF(outer.left() + 7.0, outer.top() + 2.0, outer.width() - 14.0, 11.0),
+            QtCore.QRectF(outer.left() + 7.0, outer.top() + 2.0, outer.width() - 14.0, 12.0),
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
-            "EQ RESPONSE" if self._enabled_clip else "EQ CURVE (IDLE)",
+            hdr_txt,
         )
 
         # 0 dB horizontal reference axis
@@ -600,7 +873,7 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
             hz = 10.0 ** (log_min + t * (log_max - log_min))
             db = self.evaluate_response_db(hz, iso) if self._enabled_clip else 0.0
             px = plot.left() + t * plot.width()
-            py = _db_to_y(db)
+            py = self._db_to_y(db, plot)
             if i == 0:
                 curve_path.moveTo(px, py)
                 fill_path.moveTo(px, y_zero)
@@ -642,7 +915,7 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
         fill_grad = QtGui.QLinearGradient(plot.left(), 0.0, plot.right(), 0.0)
         for pos, col in stops:
             fc = QtGui.QColor(col)
-            fc.setAlpha(46 if self._enabled_clip else 16)
+            fc.setAlpha(48 if self._enabled_clip else 16)
             fill_grad.setColorAt(pos, fc)
 
         painter.setClipRect(plot)
@@ -667,8 +940,38 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
         painter.drawPath(curve_path)
         painter.setClipping(False)
 
-        # Compact active tags (HPF / CARVE) in top-right corner
+        # Draggable FabFilter-style L / M / H frequency handles directly on curve
         if self._enabled_clip:
+            node_font = QtGui.QFont("JetBrains Mono", 6)
+            node_font.setBold(True)
+            painter.setFont(node_font)
+            for band_id, short_lbl, _hz, _db, killed, hex_col, pt in self._band_node_specs(plot):
+                is_active = band_id == self._drag_band
+                is_hover = band_id == self._hovered_band
+                accent = QtGui.QColor("#EF4444" if killed else hex_col)
+                r = 6.2 if (is_active or is_hover) else 5.0
+                if is_active or is_hover:
+                    halo = QtGui.QColor(accent)
+                    halo.setAlpha(85 if is_active else 55)
+                    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                    painter.setBrush(halo)
+                    painter.drawEllipse(pt, r + 4.0, r + 4.0)
+                painter.setPen(QtGui.QPen(accent, 1.6))
+                painter.setBrush(
+                    QtGui.QColor("#451A22")
+                    if killed
+                    else (accent if is_active else QtGui.QColor("#0F172A"))
+                )
+                painter.drawEllipse(pt, r, r)
+                painter.setPen(QtGui.QColor("#060910" if (is_active and not killed) else "#F8FAFC"))
+                painter.drawText(
+                    QtCore.QRectF(pt.x() - 6.0, pt.y() - 5.5, 12.0, 11.0),
+                    QtCore.Qt.AlignmentFlag.AlignCenter,
+                    short_lbl,
+                )
+
+            # Compact active tags (HPF / CARVE) in top-right corner
+            painter.setFont(font)
             tags: list[tuple[str, str]] = []
             if iso.high_pass_enabled:
                 tags.append(("HPF", "#38BDF8"))
@@ -679,7 +982,7 @@ class IsolatorCurveWidget(QtWidgets.QWidget):
                 tw = painter.fontMetrics().horizontalAdvance(t_txt) + 4.0
                 painter.setPen(QtGui.QColor(t_col))
                 painter.drawText(
-                    QtCore.QRectF(tx - tw, outer.top() + 2.0, tw, 11.0),
+                    QtCore.QRectF(tx - tw, outer.top() + 2.0, tw, 12.0),
                     QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
                     t_txt,
                 )
@@ -709,8 +1012,8 @@ class CamelotWheelWidget(QtWidgets.QWidget):
         self._state: HarmonicMatchBadgeState | None = None
         self._hovered_key: CamelotKey | None = None
         self.setMouseTracking(True)
-        self.setMinimumSize(164, 166)
-        self.setMaximumHeight(180)
+        self.setMinimumSize(136, 102)
+        self.setMaximumHeight(166)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed,
@@ -731,14 +1034,14 @@ class CamelotWheelWidget(QtWidgets.QWidget):
 
     def _wheel_geometry(self) -> tuple[QtCore.QPointF, float, float, float]:
         rect = QtCore.QRectF(self.rect())
-        footer_h = 16.0
+        footer_h = 15.0 if rect.height() >= 142.0 else 0.0
         avail_h = max(40.0, rect.height() - footer_h - 4.0)
         avail_w = max(40.0, rect.width() - 8.0)
         r_outer = min(avail_w, avail_h) * 0.48
         r_mid = r_outer * 0.67
         r_inner = r_outer * 0.36
         cx = rect.center().x()
-        cy = rect.top() + 3.0 + avail_h * 0.5
+        cy = rect.top() + 2.0 + avail_h * 0.5
         return (QtCore.QPointF(cx, cy), r_outer, r_mid, r_inner)
 
     @staticmethod
@@ -956,57 +1259,70 @@ class CamelotWheelWidget(QtWidgets.QWidget):
             painter.setBrush(QtGui.QColor("#34D399"))
             painter.drawEllipse(p_s, 3.0, 3.0)
 
-        # Center hub text: active hovered key or Master Key code
+        # Center hub text inside a crisp translucent obsidian badge so arcs never clash with label
         center_font = QtGui.QFont("JetBrains Mono", 8)
         center_font.setBold(True)
         painter.setFont(center_font)
         if self._hovered_key is not None:
             hub_txt = self._hovered_key.code
             hub_col = QtGui.QColor("#F8FAFC")
+            hub_border = QtGui.QColor("#38BDF8")
         elif target_key is not None:
             hub_txt = target_key.code
             hub_col = QtGui.QColor("#7DD3FC")
+            hub_border = QtGui.QColor("#1D4E6B")
         else:
             hub_txt = "KEY"
             hub_col = QtGui.QColor("#64748B")
+            hub_border = QtGui.QColor("#232C40")
+        pill_w = min(hub_r * 1.65, 30.0)
+        pill_h = 15.0
+        hub_pill = QtCore.QRectF(
+            center.x() - 0.5 * pill_w,
+            center.y() - 0.5 * pill_h,
+            pill_w,
+            pill_h,
+        )
+        painter.setPen(QtGui.QPen(hub_border, 1.0))
+        painter.setBrush(QtGui.QColor(9, 13, 22, 225))
+        painter.drawRoundedRect(hub_pill, 6.0, 6.0)
         painter.setPen(hub_col)
-        painter.drawText(
-            QtCore.QRectF(center.x() - hub_r, center.y() - 9.0, 2.0 * hub_r, 18.0),
-            QtCore.Qt.AlignmentFlag.AlignCenter,
-            hub_txt,
-        )
+        painter.drawText(hub_pill, QtCore.Qt.AlignmentFlag.AlignCenter, hub_txt)
 
-        # Bottom micro-status line (shows hovered key interval or legend)
-        foot_font = QtGui.QFont("Inter", 8)
-        painter.setFont(foot_font)
-        foot_rect = QtCore.QRectF(
-            outer.left() + 6.0, outer.bottom() - 16.0, outer.width() - 12.0, 14.0
-        )
-        if state is not None and state.is_unpitched:
-            if self._hovered_key is not None:
+        # Bottom micro-status line (shows hovered key interval or legend when height allows)
+        if outer.height() >= 142.0:
+            foot_font = QtGui.QFont("Inter", 8)
+            painter.setFont(foot_font)
+            foot_rect = QtCore.QRectF(
+                outer.left() + 6.0, outer.bottom() - 16.0, outer.width() - 12.0, 14.0
+            )
+            if state is not None and state.is_unpitched:
+                if self._hovered_key is not None:
+                    hk = self._hovered_key
+                    minor = "m" if hk.ring is CamelotRing.A else ""
+                    foot_txt = (
+                        f"{hk.code} {hk.canonical_tonic}{minor} · Shift+Click = Master "
+                        "(Drums unpitched)"
+                    )
+                    painter.setPen(QtGui.QColor("#E2E8F0"))
+                else:
+                    foot_txt = "Drums unpitched · Shift+Click = Master"
+                    painter.setPen(QtGui.QColor("#7C8CA8"))
+            elif self._hovered_key is not None:
                 hk = self._hovered_key
                 minor = "m" if hk.ring is CamelotRing.A else ""
-                foot_txt = (
-                    f"{hk.code} {hk.canonical_tonic}{minor} · Shift+Click = Master "
-                    "(Drums unpitched)"
-                )
+                if source_key is not None:
+                    delta = source_key.semitones_to(hk)
+                    foot_txt = (
+                        f"{hk.code} {hk.canonical_tonic}{minor} ({delta:+d} st) · Click to shift"
+                    )
+                else:
+                    foot_txt = f"{hk.code} {hk.canonical_tonic}{minor} · Shift+Click = Master"
                 painter.setPen(QtGui.QColor("#E2E8F0"))
             else:
-                foot_txt = "Drums unpitched · Shift+Click = Master"
+                foot_txt = "Click sector to transpose · Shift = Master"
                 painter.setPen(QtGui.QColor("#7C8CA8"))
-        elif self._hovered_key is not None:
-            hk = self._hovered_key
-            minor = "m" if hk.ring is CamelotRing.A else ""
-            if source_key is not None:
-                delta = source_key.semitones_to(hk)
-                foot_txt = f"{hk.code} {hk.canonical_tonic}{minor} ({delta:+d} st) · Click to shift"
-            else:
-                foot_txt = f"{hk.code} {hk.canonical_tonic}{minor} · Shift+Click = Master"
-            painter.setPen(QtGui.QColor("#E2E8F0"))
-        else:
-            foot_txt = "Click sector to transpose · Shift = Master"
-            painter.setPen(QtGui.QColor("#7C8CA8"))
-        painter.drawText(foot_rect, QtCore.Qt.AlignmentFlag.AlignCenter, foot_txt)
+            painter.drawText(foot_rect, QtCore.Qt.AlignmentFlag.AlignCenter, foot_txt)
 
         painter.end()
 
@@ -1026,8 +1342,8 @@ class StereoLevelMeterWidget(QtWidgets.QWidget):
         self._left_peak: float = 0.0
         self._right_peak: float = 0.0
         self._clipped: bool = False
-        self.setMinimumSize(140, 30)
-        self.setMaximumHeight(30)
+        self.setMinimumSize(164, 36)
+        self.setMaximumHeight(36)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed,
@@ -1079,12 +1395,13 @@ class StereoLevelMeterWidget(QtWidgets.QWidget):
         painter.drawRoundedRect(rect, 5.0, 5.0)
 
         label_w = 13.0
-        clip_w = 10.0
+        peak_txt_w = 30.0
+        clip_w = 8.0
         meter_x = rect.left() + label_w + 2.0
-        meter_w = max(12.0, rect.width() - label_w - clip_w - 8.0)
-        bar_h = 5.5
-        top_y = rect.top() + 3.5
-        bot_y = top_y + bar_h + 2.5
+        meter_w = max(12.0, rect.width() - label_w - clip_w - peak_txt_w - 12.0)
+        bar_h = 6.0
+        top_y = rect.top() + 4.5
+        bot_y = top_y + bar_h + 3.0
 
         lbl_font = QtGui.QFont("JetBrains Mono", 6)
         lbl_font.setBold(True)
@@ -1101,8 +1418,8 @@ class StereoLevelMeterWidget(QtWidgets.QWidget):
             "R",
         )
 
-        segments = 20
-        gap = 1.6
+        segments = 22
+        gap = 1.5
         seg_w = max(2.0, (meter_w - gap * (segments - 1)) / float(segments))
 
         for y_pos, level, peak in (
@@ -1128,28 +1445,48 @@ class StereoLevelMeterWidget(QtWidgets.QWidget):
                 is_peak = i == peak_idx and peak > 0.04
                 painter.setPen(QtCore.Qt.PenStyle.NoPen)
                 painter.setBrush(on_col.lighter(128) if is_peak else (on_col if is_on else off_col))
-                painter.drawRoundedRect(QtCore.QRectF(sx, y_pos, seg_w, bar_h), 1.0, 1.0)
+                painter.drawRoundedRect(QtCore.QRectF(sx, y_pos, seg_w, bar_h), 1.2, 1.2)
 
-        # Clip LED pill on far right
+        # Clip LED pill + live numeric peak dBFS readout on right
+        clip_x = meter_x + meter_w + 4.0
         clip_rect = QtCore.QRectF(
-            rect.right() - clip_w - 3.0,
+            clip_x,
             top_y,
             clip_w,
-            bar_h * 2.0 + 2.5,
+            bar_h * 2.0 + 3.0,
         )
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         painter.setBrush(QtGui.QColor("#EF4444" if self._clipped else "#1E2536"))
         painter.drawRoundedRect(clip_rect, 2.0, 2.0)
 
-        # Micro dBFS scale ticks along bottom edge
+        peak_val = max(self._left_peak, self._right_peak)
+        if self._clipped:
+            peak_label = "CLIP"
+            peak_col = QtGui.QColor("#F87171")
+        elif peak_val <= 1e-4:
+            peak_label = "-\u221e"
+            peak_col = QtGui.QColor("#64748B")
+        else:
+            db_val = max(-48.0, min(0.0, 20.0 * math.log10(peak_val)))
+            peak_label = f"{db_val:.1f}"
+            peak_col = QtGui.QColor("#FBBF24" if db_val >= -6.0 else "#94A3B8")
+        painter.setFont(lbl_font)
+        painter.setPen(peak_col)
+        painter.drawText(
+            QtCore.QRectF(clip_rect.right() + 2.0, top_y, peak_txt_w, bar_h * 2.0 + 3.0),
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            peak_label,
+        )
+
+        # Micro dBFS scale ticks along bottom edge with generous clearance
         scale_font = QtGui.QFont("JetBrains Mono", 6)
         painter.setFont(scale_font)
         painter.setPen(QtGui.QColor("#64748B"))
-        scale_y = bot_y + bar_h + 1.5
+        scale_y = bot_y + bar_h + 2.5
         for frac, txt in ((0.25, "-24"), (0.55, "-12"), (0.80, "-6"), (0.98, "0")):
             tx = meter_x + frac * meter_w
             painter.drawText(
-                QtCore.QRectF(tx - 10.0, scale_y, 20.0, 9.5),
+                QtCore.QRectF(tx - 10.0, scale_y, 20.0, 11.0),
                 QtCore.Qt.AlignmentFlag.AlignCenter,
                 txt,
             )
@@ -1429,6 +1766,7 @@ class TimelineMinimapBar(QtWidgets.QWidget):
                 clip_area_top = tr.top() + 8.0
                 clip_area_h = max(6.0, tr.height() - 10.0)
                 row_h = max(2.2, min(4.0, clip_area_h / float(min(n_clips, 5))))
+                any_solo = any(c.solo for c in manifest.clips)
                 for idx, clip in enumerate(manifest.clips):
                     tmap = ClipTimeMap.from_clip(clip)
                     cx0 = self._frame_to_x(float(tmap.active_timeline_start_frame), tr)
@@ -1437,9 +1775,10 @@ class TimelineMinimapBar(QtWidgets.QWidget):
                         continue
                     row_idx = idx % min(n_clips, 5)
                     cy = clip_area_top + float(row_idx) * (clip_area_h / float(min(n_clips, 5)))
+                    eff_muted = clip.muted or (any_solo and not clip.solo)
                     c_col = _rgba_tuple_to_qcolor(
                         STEM_BADGE_COLORS_RGBA.get(clip.stem_kind, (0.45, 0.72, 0.96, 1.0)),
-                        alpha_mul=0.28 if clip.muted else 0.78,
+                        alpha_mul=0.28 if eff_muted else 0.78,
                     )
                     painter.setPen(QtCore.Qt.PenStyle.NoPen)
                     painter.setBrush(c_col)
@@ -1885,13 +2224,14 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Studio Command Palette")
-        self.setMinimumSize(560, 420)
-        self.resize(600, 440)
+        self.setMinimumSize(580, 444)
+        self.resize(620, 476)
         self.setObjectName("CommandPaletteDialog")
 
         self._all_commands: list[CommandPaletteItem] = list(commands)
         self._filtered: list[CommandPaletteItem] = []
         self._executed_command_id: str | None = None
+        self._active_category: str = "All"
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 12)
@@ -1923,11 +2263,37 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
         s_lay.addWidget(esc_pill)
         root.addWidget(search_frame)
 
-        # Results list
+        # Raycast-inspired quick category filter chips (click or press Tab to cycle)
+        categories: list[str] = ["All"]
+        for cmd in self._all_commands:
+            if cmd.category and cmd.category not in categories:
+                categories.append(cmd.category)
+        self._categories: tuple[str, ...] = tuple(categories)
+        self._category_buttons: dict[str, QtWidgets.QPushButton] = {}
+        chip_row = QtWidgets.QHBoxLayout()
+        chip_row.setContentsMargins(2, 0, 2, 0)
+        chip_row.setSpacing(4)
+        for cat in self._categories:
+            cbtn = QtWidgets.QPushButton(cat, self)
+            cbtn.setObjectName("PresetChip")
+            cbtn.setCheckable(True)
+            cbtn.setChecked(cat == "All")
+            cbtn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+            cbtn.clicked.connect(lambda _chk=False, c=cat: self.set_active_category(c))
+            chip_row.addWidget(cbtn)
+            self._category_buttons[cat] = cbtn
+        chip_row.addStretch(1)
+        root.addLayout(chip_row)
+
+        # Results list (exact 8 full 40px rows + smooth pixel scrolling = zero half-clipped row)
         self._list_widget = QtWidgets.QListWidget(self)
         self._list_widget.setObjectName("CommandPaletteList")
+        self._list_widget.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self._list_widget.setItemDelegate(_CommandRowDelegate(self._list_widget))
         self._list_widget.setMouseTracking(True)
+        self._list_widget.setVerticalScrollMode(
+            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self._list_widget.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list_widget.setStyleSheet(
             "QListWidget { background-color: #0B0E15; border: 1px solid #222B3F; "
@@ -1943,7 +2309,8 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
         foot.addWidget(self._count_lbl)
         foot.addStretch(1)
         hint_lbl = QtWidgets.QLabel(
-            "\u2191\u2193 Navigate  \u00b7  Enter Execute  \u00b7  Esc Close", self
+            "Tab Category  \u00b7  \u2191\u2193 Navigate  \u00b7  Enter Execute  \u00b7  Esc Close",
+            self,
         )
         hint_lbl.setObjectName("MutedLabel")
         foot.addWidget(hint_lbl)
@@ -1955,6 +2322,20 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
         self._search_edit.installEventFilter(self)
 
         self._apply_filter("")
+        self._search_edit.setFocus()
+
+    @property
+    def active_category(self) -> str:
+        return self._active_category
+
+    def set_active_category(self, category: str) -> None:
+        if category not in self._category_buttons:
+            category = "All"
+        self._active_category = category
+        for cat, btn in self._category_buttons.items():
+            with QtCore.QSignalBlocker(btn):
+                btn.setChecked(cat == category)
+        self._apply_filter(self._search_edit.text())
         self._search_edit.setFocus()
 
     @property
@@ -1975,6 +2356,8 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
     def _apply_filter(self, query: str) -> None:
         scored: list[tuple[int, int, CommandPaletteItem]] = []
         for idx, cmd in enumerate(self._all_commands):
+            if self._active_category != "All" and cmd.category != self._active_category:
+                continue
             score = _fuzzy_score_command(query, cmd)
             if score is not None:
                 enabled_boost = 50 if cmd.enabled else 0
@@ -1983,6 +2366,15 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
         self._filtered = [t[2] for t in scored]
 
         self._list_widget.clear()
+        if not self._filtered:
+            empty_item = QtWidgets.QListWidgetItem("No matching studio commands")
+            empty_item.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
+            empty_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            empty_item.setForeground(QtGui.QBrush(QtGui.QColor("#64748B")))
+            self._list_widget.addItem(empty_item)
+            self._count_lbl.setText("0 commands")
+            return
+
         for cmd in self._filtered:
             li = QtWidgets.QListWidgetItem(cmd.title)
             li.setData(int(QtCore.Qt.ItemDataRole.UserRole), cmd)
@@ -1996,7 +2388,8 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
                 self._list_widget.setCurrentRow(r)
                 break
 
-        self._count_lbl.setText(f"{len(self._filtered)} command(s)")
+        cat_note = "" if self._active_category == "All" else f" in {self._active_category}"
+        self._count_lbl.setText(f"{len(self._filtered)} command(s){cat_note}")
 
     def execute_item(self, item: QtWidgets.QListWidgetItem | None) -> bool:
         """Execute a specific clicked/activated command row once (ignores disabled rows)."""
@@ -2027,19 +2420,41 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
             and isinstance(event, QtGui.QKeyEvent)
         ):
             key = event.key()
+            if (
+                key in (QtCore.Qt.Key.Key_Tab, QtCore.Qt.Key.Key_Backtab)
+                and len(self._categories) > 1
+            ):
+                cur_idx = (
+                    self._categories.index(self._active_category)
+                    if self._active_category in self._categories
+                    else 0
+                )
+                step = (
+                    -1
+                    if (
+                        key == QtCore.Qt.Key.Key_Backtab
+                        or bool(event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier)
+                    )
+                    else 1
+                )
+                nxt_cat = self._categories[(cur_idx + step) % len(self._categories)]
+                self.set_active_category(nxt_cat)
+                return True
             if key == QtCore.Qt.Key.Key_Down:
-                cur = self._list_widget.currentRow()
-                for nxt in range(cur + 1, self._list_widget.count()):
-                    if self._filtered[nxt].enabled:
-                        self._list_widget.setCurrentRow(nxt)
-                        break
+                if self._filtered:
+                    cur = self._list_widget.currentRow()
+                    for nxt in range(cur + 1, min(len(self._filtered), self._list_widget.count())):
+                        if self._filtered[nxt].enabled:
+                            self._list_widget.setCurrentRow(nxt)
+                            break
                 return True
             if key == QtCore.Qt.Key.Key_Up:
-                cur = self._list_widget.currentRow()
-                for prev in range(cur - 1, -1, -1):
-                    if self._filtered[prev].enabled:
-                        self._list_widget.setCurrentRow(prev)
-                        break
+                if self._filtered:
+                    cur = self._list_widget.currentRow()
+                    for prev in range(min(cur - 1, len(self._filtered) - 1), -1, -1):
+                        if self._filtered[prev].enabled:
+                            self._list_widget.setCurrentRow(prev)
+                            break
                 return True
             if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
                 self.execute_selected()

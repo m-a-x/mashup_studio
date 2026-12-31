@@ -267,7 +267,7 @@ QToolBar {
     background-color: #10141D;
     border-bottom: 1px solid #1F2637;
     spacing: 2px;
-    padding: 4px 5px;
+    padding: 4px 4px;
 }
 QToolBar::separator {
     width: 1px;
@@ -279,7 +279,8 @@ QToolButton {
     color: #E2E8F0;
     border: 1px solid #273147;
     border-radius: 6px;
-    padding: 3px 5px;
+    padding: 3px 4px;
+    font-size: 11px;
     font-weight: 600;
 }
 QToolButton:hover {
@@ -307,11 +308,21 @@ QToolButton#ExportToolButton:hover {
     border-color: #38BDF8;
     color: #FFFFFF;
 }
+QToolButton#StemsToolButton {
+    background-color: #2E1A47;
+    border-color: #8B5CF6;
+    color: #EDE9FE;
+}
+QToolButton#StemsToolButton:hover {
+    background-color: #3B215C;
+    border-color: #A78BFA;
+    color: #FFFFFF;
+}
 QToolButton#CommandPaletteButton {
     background-color: #0E1422;
     border: 1px solid #2A3854;
     color: #93C5FD;
-    padding: 3px 8px;
+    padding: 3px 6px;
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: 11px;
     font-weight: 700;
@@ -347,10 +358,101 @@ QLabel#KeycapPill {
     border: 1px solid #2A3752;
     border-bottom: 2px solid #1E293E;
     border-radius: 5px;
-    padding: 2px 7px;
+    padding: 3px 8px;
+    min-height: 18px;
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: 10px;
     font-weight: 700;
+}
+QLabel#PhrasePill {
+    background-color: #141C2B;
+    color: #7DD3FC;
+    border: 1px solid #283A57;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+}
+QLabel#TuningChip {
+    background-color: #132333;
+    color: #38BDF8;
+    border: 1px solid #1D4E6B;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 9px;
+    font-weight: 800;
+}
+QLabel#TuningChip[detuned="true"] {
+    background-color: #0D2D21;
+    color: #34D399;
+    border-color: #10B981;
+}
+QLabel#WorkflowStepPill {
+    background-color: #131B2C;
+    color: #93C5FD;
+    border: 1px solid #243350;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#ReadinessPill {
+    background-color: #0D281F;
+    color: #6EE7B7;
+    border: 1px solid #10B981;
+    border-radius: 9px;
+    padding: 2px 9px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#ReadinessPill[muted="true"] {
+    background-color: #171E2C;
+    color: #94A3B8;
+    border-color: #2C374F;
+}
+QPushButton#ReadyPackButton {
+    background-color: #0D2D21;
+    border-color: #10B981;
+    color: #A7F3D0;
+}
+QPushButton#ReadyPackButton:hover {
+    background-color: #11402F;
+    border-color: #34D399;
+    color: #FFFFFF;
+}
+QPushButton#TelemetryButton {
+    background-color: #131926;
+    color: #94A3B8;
+    border: 1px solid #222B3F;
+    border-radius: 4px;
+    padding: 1px 7px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+}
+QPushButton#TelemetryButton:hover {
+    background-color: #1D283E;
+    border-color: #38BDF8;
+    color: #F8FAFC;
+}
+QPushButton#TelemetryButton[ready="true"] {
+    background-color: #0E2B22;
+    color: #6EE7B7;
+    border-color: #10B981;
+}
+QLabel#ExportSummaryBar {
+    background-color: #111827;
+    color: #BAE6FD;
+    border: 1px solid #1E3A5F;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
 }
 QLabel#TelemetryPill {
     background-color: #131926;
@@ -398,19 +500,19 @@ QFrame#BrandBadge {
 }
 QLabel#BrandTitle {
     color: #F8FAFC;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 800;
-    letter-spacing: 0.8px;
+    letter-spacing: 0.5px;
 }
 QLabel#TrackBPill {
     background-color: #0F293A;
     color: #38BDF8;
     border: 1px solid #1D4E6B;
     border-radius: 9px;
-    padding: 1px 7px;
-    font-size: 10px;
+    padding: 1px 5px;
+    font-size: 9px;
     font-weight: 700;
-    letter-spacing: 0.4px;
+    letter-spacing: 0.3px;
 }
 QCheckBox {
     color: #DCE4F0;
@@ -3283,15 +3385,15 @@ class HarmonicMatchBadgeWidget(QtWidgets.QWidget):
         self._syncing = False
 
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(6, 5, 6, 5)
-        layout.setSpacing(5)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
 
         # Prominent Color-Coded Tier Banner
         self._banner = QtWidgets.QFrame(self)
         self._banner.setObjectName("HarmonicBadgeBanner")
         self._banner.setProperty("tier", "unassigned")
         banner_lay = QtWidgets.QVBoxLayout(self._banner)
-        banner_lay.setContentsMargins(8, 5, 8, 5)
+        banner_lay.setContentsMargins(8, 4, 8, 4)
         banner_lay.setSpacing(2)
 
         self._badge_title = QtWidgets.QLabel("HARMONIC MATCH · NO KEY", self._banner)
@@ -3353,7 +3455,7 @@ class HarmonicMatchBadgeWidget(QtWidgets.QWidget):
         info_card = QtWidgets.QFrame(self)
         info_card.setObjectName("SectionCard")
         info_grid = QtWidgets.QGridLayout(info_card)
-        info_grid.setContentsMargins(8, 5, 8, 5)
+        info_grid.setContentsMargins(8, 4, 8, 4)
         info_grid.setHorizontalSpacing(6)
         info_grid.setVerticalSpacing(2)
 
@@ -3369,7 +3471,19 @@ class HarmonicMatchBadgeWidget(QtWidgets.QWidget):
         self._source_key_value = _add_row(1, "Source Key")
         self._applied_key_value = _add_row(2, "Applied Key")
         self._target_key_value = _add_row(3, "Master Target")
-        self._tuning_value = _add_row(4, "A440 Tuning")
+        tuning_lbl = QtWidgets.QLabel("A440 Tuning", info_card)
+        tuning_lbl.setObjectName("MutedLabel")
+        tuning_box = QtWidgets.QHBoxLayout()
+        tuning_box.setContentsMargins(0, 0, 0, 0)
+        tuning_box.setSpacing(5)
+        self._tuning_value = _ElidingLabel("—", info_card)
+        tuning_box.addWidget(self._tuning_value, stretch=1)
+        self._tuning_chip = QtWidgets.QLabel("A440", info_card)
+        self._tuning_chip.setObjectName("TuningChip")
+        self._tuning_chip.setProperty("detuned", False)
+        tuning_box.addWidget(self._tuning_chip)
+        info_grid.addWidget(tuning_lbl, 4, 0)
+        info_grid.addLayout(tuning_box, 4, 1)
         info_grid.setColumnStretch(1, 1)
         layout.addWidget(info_card)
 
@@ -3377,8 +3491,8 @@ class HarmonicMatchBadgeWidget(QtWidgets.QWidget):
         ctrl_card = QtWidgets.QFrame(self)
         ctrl_card.setObjectName("SectionCard")
         ctrl_lay = QtWidgets.QVBoxLayout(ctrl_card)
-        ctrl_lay.setContentsMargins(8, 5, 8, 5)
-        ctrl_lay.setSpacing(4)
+        ctrl_lay.setContentsMargins(8, 4, 8, 4)
+        ctrl_lay.setSpacing(3)
 
         semi_row = QtWidgets.QHBoxLayout()
         semi_row.setSpacing(6)
@@ -3583,6 +3697,15 @@ class HarmonicMatchBadgeWidget(QtWidgets.QWidget):
                 f"{state.source_tuning_hz:.1f} Hz ({state.source_detuning_cents:+.1f}c → "
                 f"{state.micro_tuning_compensation_cents:+.1f}c)"
             )
+            is_detuned = abs(state.micro_tuning_compensation_cents) >= 1.5
+            self._tuning_chip.setText(
+                f"AUTO {state.micro_tuning_compensation_cents:+.0f}c" if is_detuned else "A440"
+            )
+            self._tuning_chip.setProperty("detuned", is_detuned)
+            tc_st = self._tuning_chip.style()
+            if tc_st is not None:
+                tc_st.unpolish(self._tuning_chip)
+                tc_st.polish(self._tuning_chip)
 
             has_clip = state.selected_clip_id is not None
             can_pitch_edit = has_clip and not state.is_unpitched
@@ -3713,6 +3836,16 @@ class HarmonicMatchDock(QtWidgets.QDockWidget):
     def badge_widget(self) -> HarmonicMatchBadgeWidget:
         return self._badge_widget
 
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        # Adapt Camelot wheel height cleanly so all 3 action buttons stay visible even at 760px
+        avail_h = self.height()
+        wheel_h = 166 if avail_h >= 585 else (138 if avail_h >= 540 else 104)
+        self._badge_widget.camelot_wheel.setFixedHeight(wheel_h)
+        lay = self._badge_widget.layout()
+        if isinstance(lay, QtWidgets.QVBoxLayout):
+            lay.setSpacing(3 if avail_h < 540 else 4)
+
 
 # ---------------------------------------------------------------------------
 # 3. Transport & Selected-Clip 3-Band Isolator Dock (`TransportIsolatorDock`)
@@ -3740,6 +3873,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
     mix_live_changed = QtCore.Signal(str, object, object, object, bool)
     mix_edit_finished = QtCore.Signal(str)  # (clip_id)
     slider_edit_cancelled = QtCore.Signal()
+    eq_preset_requested = QtCore.Signal(str)  # preset_name
 
     def __init__(
         self,
@@ -3905,6 +4039,24 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
         self._clip_header_label.setObjectName("SectionTitle")
         iso_hdr.addWidget(self._clip_header_label, stretch=1)
 
+        # Quick one-click DJ EQ sculpting chips
+        self._eq_preset_chips: list[QtWidgets.QPushButton] = []
+        for chip_lbl, preset_id, tip in (
+            ("Bass Swap", "bass_swap", "Toggle full-kill on Low band (<246 Hz)"),
+            ("Vocal Clean", "vocal_clean", "100 Hz HPF + gentle low shelf cut for clean vocals"),
+            ("Pocket -4", "pocket_carve", "Carve -4.0 dB vocal pocket in competing accompaniment"),
+            ("Air +3", "vocal_air", "100 Hz HPF + crisp +3.0 dB high-band presence sheen"),
+        ):
+            pchip = QtWidgets.QPushButton(chip_lbl, iso_card)
+            pchip.setObjectName("PresetChip")
+            pchip.setToolTip(tip)
+            _no_focus(pchip)
+            pchip.clicked.connect(
+                lambda _chk=False, pid=preset_id: self.eq_preset_requested.emit(pid)
+            )
+            iso_hdr.addWidget(pchip)
+            self._eq_preset_chips.append(pchip)
+
         self._reset_eq_btn = QtWidgets.QPushButton("Reset EQ", iso_card)
         self._reset_eq_btn.setObjectName("MiniActionButton")
         self._reset_eq_btn.setIcon(_make_studio_icon("reset", color="#94A3B8", size=14))
@@ -4067,6 +4219,11 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
 
         self._eq_curve = IsolatorCurveWidget(iso_card)
         self._eq_curve.reset_requested.connect(self._on_reset_eq_clicked)
+        self._eq_curve.band_drag_started.connect(self._on_curve_band_drag_started)
+        self._eq_curve.band_gain_changed.connect(self._on_curve_band_gain_changed)
+        self._eq_curve.band_drag_finished.connect(self._on_curve_band_drag_finished)
+        self._eq_curve.band_drag_cancelled.connect(self._on_curve_band_drag_cancelled)
+        self._eq_curve.band_kill_toggled.connect(self._on_curve_band_kill_toggled)
         iso_body.addWidget(self._eq_curve)
         i_lay.addLayout(iso_body)
 
@@ -4110,6 +4267,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
             self._gain_slider,
         ):
             slider.installEventFilter(self)
+        self._eq_curve.installEventFilter(self)
 
         self.set_selected_clip(None)
 
@@ -4234,7 +4392,11 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._eq_curve.setVisible(self.width() >= 1160)
+        w = self.width()
+        self._eq_curve.setVisible(w >= 1060)
+        show_presets = w >= 1340
+        for chip in self._eq_preset_chips:
+            chip.setVisible(show_presets)
 
     def _populate_audio_devices(self, *, no_audio: bool) -> None:
         self._device_combo.clear()
@@ -4300,7 +4462,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
         return self._dragging_isolator or self._dragging_gain
 
     def cancel_active_slider_transactions(self) -> None:
-        """Reset active slider drag flags & fine-drag anchors when cancelling via Escape."""
+        """Reset active slider/EQ-curve drag flags & anchors when cancelling via Escape."""
         self._dragging_isolator = False
         self._dragging_gain = False
         for slider in (
@@ -4311,9 +4473,10 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
             self._gain_slider,
         ):
             slider.cancel_fine_drag(emit_released=False)
+        self._eq_curve.cancel_active_drag(emit_finished=False)
 
     def finish_active_slider_transactions(self) -> None:
-        """Commit any open slider drag transaction before clip selection switches."""
+        """Commit any open slider/EQ-curve drag transaction before clip selection switches."""
         if self._dragging_isolator and self._active_clip_id is not None:
             self._dragging_isolator = False
             self.isolator_edit_finished.emit(self._active_clip_id)
@@ -4328,6 +4491,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
             self._gain_slider,
         ):
             slider.cancel_fine_drag(emit_released=False)
+        self._eq_curve.cancel_active_drag(emit_finished=False)
 
     def set_selected_clip(self, clip: StemClip | None) -> None:
         """Sync all isolator and channel-strip controls to ``clip`` cleanly."""
@@ -4352,6 +4516,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
                 self._gain_slider,
                 self._mute_btn,
                 self._solo_btn,
+                *self._eq_preset_chips,
             ):
                 w.setEnabled(enabled)
 
@@ -4526,6 +4691,59 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
         self._dragging_isolator = False
         self.isolator_edit_finished.emit(self._active_clip_id)
 
+    def _on_curve_band_drag_started(self, band_name: str) -> None:
+        self._on_iso_slider_pressed(band_name)
+
+    def _on_curve_band_gain_changed(self, band_name: str, gain_db: float, commit: bool) -> None:
+        if self._syncing or self._active_clip_id is None:
+            return
+        slider_map = {
+            "low": (self._low_slider, self._low_kill_btn),
+            "mid": (self._mid_slider, self._mid_kill_btn),
+            "high": (self._high_slider, self._high_kill_btn),
+        }
+        target = slider_map.get(band_name)
+        if target is None:
+            return
+        slider, kill_btn = target
+        clamped_int = max(slider.minimum(), min(slider.maximum(), round(float(gain_db) * 10.0)))
+        self._syncing = True
+        try:
+            with QtCore.QSignalBlocker(slider), QtCore.QSignalBlocker(kill_btn):
+                slider.setValue(clamped_int)
+                if commit or abs(gain_db) > 0.0:
+                    kill_btn.setChecked(False)
+        finally:
+            self._syncing = False
+        next_iso = self._build_isolator_from_widgets()
+        self._current_isolator = next_iso
+        self._refresh_readouts()
+        self.isolator_live_changed.emit(
+            self._active_clip_id,
+            next_iso,
+            bool(commit) or (not self._dragging_isolator),
+        )
+
+    def _on_curve_band_drag_finished(self) -> None:
+        self._on_iso_slider_released()
+
+    def _on_curve_band_drag_cancelled(self) -> None:
+        if self._dragging_isolator:
+            self.cancel_active_slider_transactions()
+            self.slider_edit_cancelled.emit()
+
+    def _on_curve_band_kill_toggled(self, band_name: str) -> None:
+        if self._syncing or self._active_clip_id is None:
+            return
+        kill_map = {
+            "low": self._low_kill_btn,
+            "mid": self._mid_kill_btn,
+            "high": self._high_kill_btn,
+        }
+        btn = kill_map.get(band_name)
+        if btn is not None and btn.isEnabled():
+            btn.setChecked(not btn.isChecked())
+
     def _on_kill_toggled(self, _band_name: str) -> None:
         if self._syncing or self._active_clip_id is None:
             return
@@ -4533,7 +4751,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
         next_iso = self._build_isolator_from_widgets()
         self._current_isolator = next_iso
         self._refresh_readouts()
-        self.isolator_live_changed.emit(self._active_clip_id, next_iso, True)
+        self.isolator_live_changed.emit(self._active_clip_id, next_iso, not self._dragging_isolator)
 
     def _on_hpf_toggled(self, _checked: bool) -> None:
         if self._syncing or self._active_clip_id is None:
@@ -4883,10 +5101,37 @@ class ModelManagerDialog(QtWidgets.QDialog):
         if sel_model is not None:
             sel_model.selectionChanged.connect(self._on_catalog_selection_changed)
 
+        self._catalog_model.dataChanged.connect(
+            lambda *_args: self._refresh_recommended_pack_button()
+        )
+        self._catalog_model.modelReset.connect(self._refresh_recommended_pack_button)
+
         if self._catalog_model.rowCount() > 0:
             self._catalog_view.selectRow(0)
         self._refresh_notices_text()
+        self._refresh_recommended_pack_button()
         self._on_catalog_selection_changed()
+
+    def _refresh_recommended_pack_button(self) -> None:
+        installed, total = self._manager.recommended_pack_status()
+        verified = sum(
+            1
+            for mid in RECOMMENDED_PACK_MODEL_IDS
+            if self._catalog_model.status_for_model(mid) is ModelStatusKind.VERIFIED_OK
+        )
+        if installed >= total and verified >= total and total > 0:
+            self._download_pack_btn.setText(f"Recommended Pack Ready ({verified}/{total})")
+            self._download_pack_btn.setObjectName("ReadyPackButton")
+        elif installed >= total and total > 0:
+            self._download_pack_btn.setText(f"Verify Recommended Pack ({installed}/{total})")
+            self._download_pack_btn.setObjectName("PrimaryButton")
+        else:
+            self._download_pack_btn.setText("Download Recommended Pack")
+            self._download_pack_btn.setObjectName("PrimaryButton")
+        st = self._download_pack_btn.style()
+        if st is not None:
+            st.unpolish(self._download_pack_btn)
+            st.polish(self._download_pack_btn)
 
     # -- Properties --
 
@@ -5057,6 +5302,7 @@ class ModelManagerDialog(QtWidgets.QDialog):
         self._manager = rebuilt
         self._catalog_model.set_manager(self._manager)
         self._refresh_notices_text()
+        self._refresh_recommended_pack_button()
         self._set_status(
             f"Updated Track-B policy: {self._catalog_model.rowCount()} permitted model(s) shown.",
             severity="info",
@@ -5314,12 +5560,14 @@ class ModelManagerDialog(QtWidgets.QDialog):
                 self._custom_entries[model_id_str] = entry_obj
                 with contextlib.suppress(LicenseComplianceError, ContractValidationError):
                     self._manager.register_model(entry_obj, overwrite=True)
+            self._manager.reload_verified_receipts()
             self._catalog_model.refresh_from_manager()
             self._catalog_model.mark_model_status(model_id_str, ModelStatusKind.VERIFIED_OK)
             row_idx = self._catalog_model.row_for_model_id(model_id_str)
             if row_idx is not None:
                 self._catalog_view.selectRow(row_idx)
             self._refresh_notices_text()
+            self._refresh_recommended_pack_button()
             self._set_status(
                 f"Registered & SHA-256 verified local ONNX {chosen.name} ({size_b:,} B).",
                 severity="ok",
@@ -5372,6 +5620,7 @@ class ModelManagerDialog(QtWidgets.QDialog):
                 return
             self._set_busy(False)
             self._catalog_model.mark_model_status(entry.model_id, ModelStatusKind.VERIFIED_OK)
+            self._refresh_recommended_pack_button()
             name_str = verified_obj.name if isinstance(verified_obj, Path) else entry.filename
             self._set_status(
                 f"SHA-256 verified OK for {entry.display_name} ({name_str}).",
@@ -5432,6 +5681,7 @@ class ModelManagerDialog(QtWidgets.QDialog):
             self._set_busy(False)
             if isinstance(results_obj, dict):
                 self._catalog_model.apply_verification_results(results_obj)
+                self._refresh_recommended_pack_button()
                 if not results_obj:
                     self._set_status(
                         "No permitted models are currently installed on disk.", severity="info"
@@ -5654,6 +5904,14 @@ class ModelManagerDialog(QtWidgets.QDialog):
             self.download_finished.emit(False, "__recommended_pack__")
             return False
 
+        snapshots: dict[str, tuple[bool, ModelStatusKind]] = {}
+        for ent in targets:
+            dest = manager.models_dir / ent.filename
+            snapshots[ent.model_id] = (
+                dest.is_file(),
+                self._catalog_model.status_for_model(ent.model_id),
+            )
+
         self._dl_cancel_requested = False
         self._set_busy(True)
         with self._dl_progress_lock:
@@ -5668,6 +5926,8 @@ class ModelManagerDialog(QtWidgets.QDialog):
         self._dl_poll_timer.start()
 
         handle_box: list[_ActiveBackgroundHandle] = []
+        completed_ids: list[str] = []
+        verified_existing_failed_ids: set[str] = set()
 
         def _work_pack() -> tuple[list[str], list[tuple[str, str]]]:
             installed_ids: list[str] = []
@@ -5710,13 +5970,16 @@ class ModelManagerDialog(QtWidgets.QDialog):
                 try:
                     # Verify existing file via SHA-256 first; quarantine & re-download if corrupt.
                     if manager.is_installed(ent.model_id):
+                        verified_existing_failed_ids.add(ent.model_id)
                         try:
                             manager.verify_installed(
                                 ent.model_id,
                                 remove_corrupted=False,
                                 quarantine_corrupted=True,
                             )
+                            verified_existing_failed_ids.discard(ent.model_id)
                             installed_ids.append(ent.model_id)
+                            completed_ids.append(ent.model_id)
                             continue
                         except CacheIntegrityError:
                             pass
@@ -5728,7 +5991,9 @@ class ModelManagerDialog(QtWidgets.QDialog):
                         progress_callback=_cb if downloader is None else None,
                         cancel_check=self._is_dl_cancel_requested,
                     )
+                    verified_existing_failed_ids.discard(ent.model_id)
                     installed_ids.append(ent.model_id)
+                    completed_ids.append(ent.model_id)
                 except (MashupStudioError, KeyError, OSError) as err:
                     if self._is_dl_cancel_requested():
                         break
@@ -5747,8 +6012,22 @@ class ModelManagerDialog(QtWidgets.QDialog):
             failures: list[tuple[str, str]] = []
             if isinstance(res_obj, tuple) and len(res_obj) == 2:
                 installed_ids, failures = res_obj
+            installed_set = set(installed_ids)
             for mid in installed_ids:
                 self._catalog_model.mark_model_status(mid, ModelStatusKind.VERIFIED_OK)
+            for ent in targets:
+                if ent.model_id in installed_set:
+                    continue
+                was_installed, prev_status = snapshots[ent.model_id]
+                self._reconcile_status_after_error(
+                    ent,
+                    was_installed_before=was_installed,
+                    prev_status=prev_status,
+                    verified_existing_disk_file=(
+                        was_installed and ent.model_id in verified_existing_failed_ids
+                    ),
+                )
+            self._refresh_recommended_pack_button()
             if not failures:
                 self._set_status(
                     f"Installed and SHA-256 verified {len(installed_ids)} Track-B Recommended "
@@ -5773,6 +6052,22 @@ class ModelManagerDialog(QtWidgets.QDialog):
             with contextlib.suppress(RuntimeError):
                 self._dl_poll_timer.stop()
             self._set_busy(False)
+            completed_set = set(completed_ids)
+            for mid in completed_ids:
+                self._catalog_model.mark_model_status(mid, ModelStatusKind.VERIFIED_OK)
+            for ent in targets:
+                if ent.model_id in completed_set:
+                    continue
+                was_installed, prev_status = snapshots[ent.model_id]
+                self._reconcile_status_after_error(
+                    ent,
+                    was_installed_before=was_installed,
+                    prev_status=prev_status,
+                    verified_existing_disk_file=(
+                        was_installed and ent.model_id in verified_existing_failed_ids
+                    ),
+                )
+            self._refresh_recommended_pack_button()
             self._set_status(f"Recommended Pack download failed: {err_obj}", severity="error")
             self.download_finished.emit(False, "__recommended_pack__")
 
@@ -5847,6 +6142,7 @@ class ModelManagerDialog(QtWidgets.QDialog):
             return False
 
         self._catalog_model.mark_model_status(entry.model_id, ModelStatusKind.VERIFIED_OK)
+        self._refresh_recommended_pack_button()
         self._set_status(
             f"SHA-256 verified OK for {entry.display_name} ({verified_path.name}).",
             severity="ok",
@@ -5860,6 +6156,7 @@ class ModelManagerDialog(QtWidgets.QDialog):
             quarantine_corrupted=True,
         )
         self._catalog_model.apply_verification_results(results)
+        self._refresh_recommended_pack_button()
         if not results:
             self._set_status(
                 "No permitted models are currently installed on disk.", severity="info"
@@ -6051,14 +6348,14 @@ class ExportMashupDialog(QtWidgets.QDialog):
         default_path = base_dir / f"{self._fallback_stem}.wav"
 
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 10)
-        root.setSpacing(7)
+        root.setContentsMargins(14, 8, 14, 8)
+        root.setSpacing(5)
 
         # -- 0. Modern Dialog Header Banner (pinned at top) --
         hdr_banner = QtWidgets.QFrame(self)
         hdr_banner.setObjectName("DialogHeaderBanner")
         hb_lay = QtWidgets.QHBoxLayout(hdr_banner)
-        hb_lay.setContentsMargins(12, 7, 12, 7)
+        hb_lay.setContentsMargins(12, 6, 12, 6)
         hb_lay.setSpacing(10)
 
         icon_lbl = QtWidgets.QLabel(hdr_banner)
@@ -6098,15 +6395,15 @@ class ExportMashupDialog(QtWidgets.QDialog):
         body_container = QtWidgets.QWidget(body_scroll)
         cards_lay = QtWidgets.QVBoxLayout(body_container)
         cards_lay.setContentsMargins(0, 0, 2, 0)
-        cards_lay.setSpacing(6)
+        cards_lay.setSpacing(5)
 
         # -- 1. Output & Format Card --
         fmt_card = QtWidgets.QFrame(body_container)
         fmt_card.setObjectName("SectionCard")
         fmt_lay = QtWidgets.QGridLayout(fmt_card)
-        fmt_lay.setContentsMargins(12, 7, 12, 7)
+        fmt_lay.setContentsMargins(12, 5, 12, 5)
         fmt_lay.setHorizontalSpacing(10)
-        fmt_lay.setVerticalSpacing(5)
+        fmt_lay.setVerticalSpacing(4)
 
         fmt_title = QtWidgets.QLabel("OUTPUT & FORMAT", fmt_card)
         fmt_title.setObjectName("SectionTitle")
@@ -6134,14 +6431,15 @@ class ExportMashupDialog(QtWidgets.QDialog):
         )
         fmt_lay.addWidget(self._format_combo, 2, 1, 1, 3)
 
-        fmt_lay.addWidget(QtWidgets.QLabel("Stem Codec:", fmt_card), 3, 0)
+        self._stem_codec_label = QtWidgets.QLabel("Stem Codec:", fmt_card)
+        fmt_lay.addWidget(self._stem_codec_label, 3, 0)
         self._stem_codec_combo = QtWidgets.QComboBox(fmt_card)
         self._stem_codec_combo.addItem("ALAC (Lossless)", StemMuxCodec.ALAC)
         self._stem_codec_combo.addItem("AAC (Lossy)", StemMuxCodec.AAC)
         fmt_lay.addWidget(self._stem_codec_combo, 3, 1)
 
-        aac_lbl = QtWidgets.QLabel("AAC Bitrate:", fmt_card)
-        fmt_lay.addWidget(aac_lbl, 3, 2)
+        self._aac_bitrate_label = QtWidgets.QLabel("AAC Bitrate:", fmt_card)
+        fmt_lay.addWidget(self._aac_bitrate_label, 3, 2)
         self._aac_bitrate_spin = QtWidgets.QSpinBox(fmt_card)
         self._aac_bitrate_spin.setRange(96, 512)
         self._aac_bitrate_spin.setSingleStep(32)
@@ -6149,7 +6447,8 @@ class ExportMashupDialog(QtWidgets.QDialog):
         self._aac_bitrate_spin.setSuffix(" kbps")
         fmt_lay.addWidget(self._aac_bitrate_spin, 3, 3)
 
-        fmt_lay.addWidget(QtWidgets.QLabel("ID3 Tag Version:", fmt_card), 4, 0)
+        self._id3_version_label = QtWidgets.QLabel("ID3 Tag Version:", fmt_card)
+        fmt_lay.addWidget(self._id3_version_label, 4, 0)
         self._id3_version_combo = QtWidgets.QComboBox(fmt_card)
         self._id3_version_combo.addItem("ID3v2.3 (Legacy Pioneer CDJ / UTF-16)", Id3Version.ID3V2_3)
         self._id3_version_combo.addItem("ID3v2.4 (Modern UTF-8)", Id3Version.ID3V2_4)
@@ -6181,9 +6480,9 @@ class ExportMashupDialog(QtWidgets.QDialog):
         meta_card = QtWidgets.QFrame(body_container)
         meta_card.setObjectName("SectionCard")
         meta_lay = QtWidgets.QGridLayout(meta_card)
-        meta_lay.setContentsMargins(12, 7, 12, 7)
+        meta_lay.setContentsMargins(12, 5, 12, 5)
         meta_lay.setHorizontalSpacing(10)
-        meta_lay.setVerticalSpacing(5)
+        meta_lay.setVerticalSpacing(4)
 
         meta_title = QtWidgets.QLabel("TRACK METADATA & HARMONIC TAGS", meta_card)
         meta_title.setObjectName("SectionTitle")
@@ -6229,9 +6528,9 @@ class ExportMashupDialog(QtWidgets.QDialog):
         master_card = QtWidgets.QFrame(body_container)
         master_card.setObjectName("SectionCard")
         master_lay = QtWidgets.QGridLayout(master_card)
-        master_lay.setContentsMargins(12, 7, 12, 7)
+        master_lay.setContentsMargins(12, 5, 12, 5)
         master_lay.setHorizontalSpacing(10)
-        master_lay.setVerticalSpacing(5)
+        master_lay.setVerticalSpacing(4)
 
         master_title = QtWidgets.QLabel("ITU-R BS.1770-4 LOUDNESS MASTERING", master_card)
         master_title.setObjectName("SectionTitle")
@@ -6316,6 +6615,12 @@ class ExportMashupDialog(QtWidgets.QDialog):
         body_scroll.setWidget(body_container)
         root.addWidget(body_scroll, stretch=1)
 
+        # -- 4b. Live Export Telemetry Summary Bar --
+        self._export_summary_label = QtWidgets.QLabel("", self)
+        self._export_summary_label.setObjectName("ExportSummaryBar")
+        self._export_summary_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(self._export_summary_label)
+
         # -- 5. Status & Telemetry Banner --
         self._status_banner = QtWidgets.QFrame(self)
         self._status_banner.setObjectName("ExportStatusBanner")
@@ -6359,12 +6664,15 @@ class ExportMashupDialog(QtWidgets.QDialog):
         self._mastering_enabled_check.toggled.connect(self._update_mastering_controls)
         self._mastering_preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         self._target_lufs_spin.valueChanged.connect(self._on_target_lufs_edited)
+        self._true_peak_spin.valueChanged.connect(lambda _v: self._refresh_export_summary())
+        self._rekordbox_xml_check.toggled.connect(lambda _c: self._refresh_export_summary())
         self._export_btn.clicked.connect(self._on_export_button_clicked)
         self._close_btn.clicked.connect(self.reject)
 
         self._refresh_key_readout()
         self._update_format_dependent_controls()
         self._update_mastering_controls()
+        self._refresh_export_summary()
 
     # -- Public Properties --
 
@@ -6552,12 +6860,45 @@ class ExportMashupDialog(QtWidgets.QDialog):
         fmt = self.selected_format()
         is_stem = fmt in (ExportAudioFormat.STEM_MP4, ExportAudioFormat.STEM_M4A)
         uses_id3 = fmt in (ExportAudioFormat.MP3_320_CBR, ExportAudioFormat.WAV_24)
+        aac_active = is_stem and self.selected_stem_codec() is StemMuxCodec.AAC
         self._stem_codec_combo.setEnabled(is_stem)
-        self._aac_bitrate_spin.setEnabled(
-            is_stem and self.selected_stem_codec() is StemMuxCodec.AAC
-        )
+        self._stem_codec_label.setEnabled(is_stem)
+        self._aac_bitrate_spin.setEnabled(aac_active)
+        self._aac_bitrate_label.setEnabled(aac_active)
         self._id3_version_combo.setEnabled(uses_id3)
+        self._id3_version_label.setEnabled(uses_id3)
         self._stem_advisory_label.setVisible(is_stem and self._has_unseparated_audible_clips())
+        self._refresh_export_summary()
+
+    def _refresh_export_summary(self) -> None:
+        if not hasattr(self, "_export_summary_label"):
+            return
+        any_solo = any(c.solo for c in self._manifest.clips)
+        audible = [c for c in self._manifest.clips if not c.muted and (not any_solo or c.solo)]
+        end_frame = max(
+            (ClipTimeMap.from_clip(c).active_timeline_end_frame for c in audible),
+            default=0,
+        )
+        dur_s = round(end_frame / max(1, self._manifest.sample_rate_hz))
+        mins, secs = divmod(dur_s, 60)
+        fmt_short = {
+            ExportAudioFormat.WAV_24: "WAV 24-bit",
+            ExportAudioFormat.FLAC_24: "FLAC 24-bit",
+            ExportAudioFormat.MP3_320_CBR: "MP3 320k",
+            ExportAudioFormat.STEM_MP4: f"5-Stem MP4 ({self.selected_stem_codec().value.upper()})",
+            ExportAudioFormat.STEM_M4A: f"5-Stem M4A ({self.selected_stem_codec().value.upper()})",
+        }.get(self.selected_format(), self.selected_format().value)
+        loud_str = (
+            f"{self._target_lufs_spin.value():.1f} LUFS / {self._true_peak_spin.value():.1f} dBTP"
+            if self._mastering_enabled_check.isChecked()
+            else "Mastering Bypassed"
+        )
+        rb_str = " · +Rekordbox XML" if self._rekordbox_xml_check.isChecked() else ""
+        self._export_summary_label.setText(
+            f"{mins:02d}:{secs:02d}  ·  {len(audible)} audible clip(s)  ·  "
+            f"{fmt_short} ({self._manifest.sample_rate_hz / 1000.0:.1f} kHz)  ·  "
+            f"{loud_str}{rb_str}"
+        )
 
     def _on_format_changed(self) -> None:
         fmt = self.selected_format()
@@ -6579,6 +6920,7 @@ class ExportMashupDialog(QtWidgets.QDialog):
             chip.setEnabled(enabled)
             with QtCore.QSignalBlocker(chip):
                 chip.setChecked(enabled and cur_preset is preset_val)
+        self._refresh_export_summary()
 
     def _on_preset_changed(self) -> None:
         if self._syncing:
@@ -6605,6 +6947,7 @@ class ExportMashupDialog(QtWidgets.QDialog):
             finally:
                 self._syncing = False
             self._update_mastering_controls()
+        self._refresh_export_summary()
 
     def _on_browse_clicked(self) -> None:
         fmt = self.selected_format()
@@ -6882,8 +7225,8 @@ class StudioShortcutsDialog(QtWidgets.QDialog):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Mashup Studio — Keyboard Shortcuts & Controls")
-        self.resize(860, 540)
-        self.setMinimumSize(820, 510)
+        self.resize(880, 616)
+        self.setMinimumSize(820, 576)
         self.setStyleSheet(STUDIO_DARK_QSS)
 
         root = QtWidgets.QVBoxLayout(self)
@@ -6910,6 +7253,14 @@ class StudioShortcutsDialog(QtWidgets.QDialog):
         title_box.addWidget(s_lbl)
         hl.addLayout(title_box, stretch=1)
         root.addWidget(hdr)
+
+        # Live instant search filter for keyboard shortcuts & gestures
+        self._search_edit = QtWidgets.QLineEdit(self)
+        self._search_edit.setPlaceholderText(
+            "Filter shortcuts or gestures (e.g. 'warp', 'loop', 'camelot', 'stem', 'eq')..."
+        )
+        self._search_edit.setClearButtonEnabled(True)
+        root.addWidget(self._search_edit)
 
         sections: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             (
@@ -6962,6 +7313,9 @@ class StudioShortcutsDialog(QtWidgets.QDialog):
 
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(10)
+        self._shortcut_cards: list[
+            tuple[QtWidgets.QFrame, list[tuple[str, QtWidgets.QLabel, QtWidgets.QLabel]]]
+        ] = []
         for s_idx, (sec_title, rows) in enumerate(sections):
             card = QtWidgets.QFrame(self)
             card.setObjectName("SectionCard")
@@ -6976,29 +7330,58 @@ class StudioShortcutsDialog(QtWidgets.QDialog):
             r_grid = QtWidgets.QGridLayout()
             r_grid.setHorizontalSpacing(10)
             r_grid.setVerticalSpacing(6)
+            row_widgets: list[tuple[str, QtWidgets.QLabel, QtWidgets.QLabel]] = []
             for r_idx, (keycap, desc) in enumerate(rows):
                 k_lbl = QtWidgets.QLabel(keycap, card)
                 k_lbl.setObjectName("KeycapPill")
                 k_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                k_lbl.setMinimumWidth(118)
+                k_lbl.setMinimumWidth(124)
                 d_lbl = QtWidgets.QLabel(desc, card)
                 r_grid.addWidget(k_lbl, r_idx, 0)
                 r_grid.addWidget(d_lbl, r_idx, 1)
+                row_widgets.append((f"{sec_title} {keycap} {desc}".lower(), k_lbl, d_lbl))
             r_grid.setColumnStretch(1, 1)
             c_lay.addLayout(r_grid)
             c_lay.addStretch(1)
             grid.addWidget(card, s_idx // 2, s_idx % 2)
+            self._shortcut_cards.append((card, row_widgets))
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         root.addLayout(grid, stretch=1)
 
         footer = QtWidgets.QHBoxLayout()
+        self._match_lbl = QtWidgets.QLabel("26 shortcuts & studio gestures", self)
+        self._match_lbl.setObjectName("MutedLabel")
+        footer.addWidget(self._match_lbl)
         footer.addStretch(1)
         close_btn = QtWidgets.QPushButton("Close", self)
         close_btn.setObjectName("PrimaryButton")
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
         root.addLayout(footer)
+
+        self._search_edit.textChanged.connect(self._filter_shortcuts)
+
+    @property
+    def search_edit(self) -> QtWidgets.QLineEdit:
+        return self._search_edit
+
+    def _filter_shortcuts(self, query: str) -> None:
+        q = query.strip().lower()
+        visible_rows = 0
+        for card, rows in self._shortcut_cards:
+            card_hits = 0
+            for haystack, k_lbl, d_lbl in rows:
+                matched = (not q) or (q in haystack)
+                k_lbl.setVisible(matched)
+                d_lbl.setVisible(matched)
+                if matched:
+                    card_hits += 1
+            visible_rows += card_hits
+            card.setVisible(card_hits > 0 or not q)
+        self._match_lbl.setText(
+            f"{visible_rows} matching shortcut(s)" if q else "26 shortcuts & studio gestures"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -7217,6 +7600,24 @@ class StemSeparationDialog(QtWidgets.QDialog):
         model_row.addWidget(self._manage_models_btn)
         mc_lay.addLayout(model_row)
 
+        # Live color-coded Output Stems Preview strip (collapses to 0px when 0 models installed)
+        self._stem_preview_bar = QtWidgets.QWidget(model_card)
+        self._stem_preview_row = QtWidgets.QHBoxLayout(self._stem_preview_bar)
+        self._stem_preview_row.setContentsMargins(0, 2, 0, 0)
+        self._stem_preview_row.setSpacing(6)
+        self._stem_preview_caption = QtWidgets.QLabel("Output Stems:", self._stem_preview_bar)
+        self._stem_preview_caption.setObjectName("MutedLabel")
+        self._stem_preview_row.addWidget(self._stem_preview_caption)
+        self._stem_preview_host = QtWidgets.QWidget(self._stem_preview_bar)
+        self._stem_preview_pills_lay = QtWidgets.QHBoxLayout(self._stem_preview_host)
+        self._stem_preview_pills_lay.setContentsMargins(0, 0, 0, 0)
+        self._stem_preview_pills_lay.setSpacing(5)
+        self._stem_preview_row.addWidget(self._stem_preview_host, stretch=1)
+        self._model_meta_lbl = QtWidgets.QLabel("", self._stem_preview_bar)
+        self._model_meta_lbl.setObjectName("MutedLabel")
+        self._stem_preview_row.addWidget(self._model_meta_lbl)
+        mc_lay.addWidget(self._stem_preview_bar)
+
         # Notice displayed when zero separation models are installed on disk
         self._no_models_card = QtWidgets.QFrame(model_card)
         self._no_models_card.setObjectName("WarnNoticeCard")
@@ -7237,7 +7638,7 @@ class StemSeparationDialog(QtWidgets.QDialog):
         nm_lbl.setAlignment(
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
         )
-        nm_lbl.setMinimumHeight(40)
+        nm_lbl.setMinimumHeight(46)
         nm_lay.addWidget(nm_lbl)
 
         nm_btns = QtWidgets.QHBoxLayout()
@@ -7340,6 +7741,8 @@ class StemSeparationDialog(QtWidgets.QDialog):
         root.addLayout(footer)
 
         # Wire controls
+        self._model_combo.currentIndexChanged.connect(lambda _i: self._refresh_stem_preview())
+        self._dry_vocal_check.toggled.connect(lambda _c: self._refresh_stem_preview())
         self._manage_models_btn.clicked.connect(self._on_open_model_manager)
         self._open_models_cta_btn.clicked.connect(self._on_open_model_manager)
         self._download_pack_cta_btn.clicked.connect(self.start_download_recommended_pack_async)
@@ -7462,22 +7865,20 @@ class StemSeparationDialog(QtWidgets.QDialog):
             )
         )
 
-        self._model_combo.clear()
-        for entry in installed_entries:
-            stems_desc = (
-                ", ".join(s.value for s in entry.output_stems)
-                if entry.output_stems
-                else entry.task.value
-            )
-            compat_tag = "" if entry.is_onnx_runtime_ready else " [Convert to .onnx]"
-            self._model_combo.addItem(f"{entry.display_name} ({stems_desc}){compat_tag}", entry)
+        with QtCore.QSignalBlocker(self._model_combo):
+            self._model_combo.clear()
+            for entry in installed_entries:
+                size_tag = f" · {entry.approx_size_mb:.0f} MB" if entry.approx_size_mb else ""
+                compat_tag = "" if entry.is_onnx_runtime_ready else " [Convert to .onnx]"
+                self._model_combo.addItem(f"{entry.display_name}{size_tag}{compat_tag}", entry)
+            if not installed_entries:
+                self._model_combo.addItem("No Track-B separation model installed", None)
 
         has_models = len(installed_entries) > 0
         self._model_combo.setEnabled(has_models and not self.is_running)
         self._no_models_card.setVisible(not has_models)
         self._separate_btn.setEnabled(has_models and not self.is_running)
         if not has_models:
-            self._model_combo.addItem("No Track-B separation model installed", None)
             self._set_status(
                 "Install a Track-B ONNX separation model in Model Manager to begin.",
                 severity="info",
@@ -7487,7 +7888,67 @@ class StemSeparationDialog(QtWidgets.QDialog):
                 f"{len(installed_entries)} installed Track-B separation model(s) ready.",
                 severity="info",
             )
+        self._refresh_stem_preview()
         return len(installed_entries)
+
+    def _refresh_stem_preview(self) -> None:
+        while self._stem_preview_pills_lay.count():
+            item = self._stem_preview_pills_lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        entry = self.selected_entry()
+        if entry is None:
+            self._stem_preview_bar.setVisible(False)
+            self._model_meta_lbl.setText("")
+            return
+        self._stem_preview_bar.setVisible(True)
+        stems = (
+            list(entry.output_stems)
+            if entry.output_stems
+            else (
+                list(FOUR_STEM_ORDER)
+                if entry.task in (ModelTask.MULTI_STEM_4, ModelTask.MULTI_STEM_6)
+                else [StemKind.VOCALS, StemKind.INSTRUMENTAL]
+            )
+        )
+        if self._dry_vocal_check.isChecked():
+            expanded: list[StemKind] = []
+            for sk in stems:
+                if sk is StemKind.VOCALS:
+                    expanded.extend((StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS))
+                else:
+                    expanded.append(sk)
+            if StemKind.LEAD_VOCALS not in expanded:
+                expanded.extend((StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS))
+            stems = list(dict.fromkeys(expanded))
+
+        stem_styles: dict[StemKind, tuple[str, str, str]] = {
+            StemKind.DRUMS: ("DRUMS", "#F87171", "#2B1418"),
+            StemKind.BASS: ("BASS", "#FB923C", "#2C1A10"),
+            StemKind.OTHER: ("MELODY", "#38BDF8", "#102436"),
+            StemKind.VOCALS: ("VOCALS", "#C084FC", "#261638"),
+            StemKind.LEAD_VOCALS: ("LEAD VOX", "#E879F9", "#2B1536"),
+            StemKind.BACKING_VOCALS: ("BACK VOX", "#A78BFA", "#1F1836"),
+            StemKind.INSTRUMENTAL: ("INSTRUMENTAL", "#34D399", "#0D2B21"),
+            StemKind.GUITAR: ("GUITAR", "#FACC15", "#2B240E"),
+            StemKind.KEYS: ("KEYS", "#60A5FA", "#132238"),
+        }
+        for sk in stems:
+            lbl_txt, fg_hex, bg_hex = stem_styles.get(sk, (sk.value.upper(), "#CBD5E1", "#1B2232"))
+            pill = QtWidgets.QLabel(lbl_txt, self._stem_preview_host)
+            pill.setStyleSheet(
+                f"background-color: {bg_hex}; color: {fg_hex}; "
+                f"border: 1px solid {fg_hex}; border-radius: 5px; "
+                "padding: 1px 7px; font-family: 'JetBrains Mono', monospace; "
+                "font-size: 9px; font-weight: 800;"
+            )
+            self._stem_preview_pills_lay.addWidget(pill)
+        self._stem_preview_pills_lay.addStretch(1)
+        tier_short = entry.weights_tier.value.upper().replace("_", " ")
+        self._model_meta_lbl.setText(f"{tier_short} · {entry.family.upper()}")
 
     def _on_open_model_manager(self) -> None:
         if self._open_model_manager_cb is not None:
@@ -8052,6 +8513,8 @@ def _make_color_swatch_icon(color_hex: str, size: int = 12) -> QtGui.QIcon:
 class CueMarkersDialog(QtWidgets.QDialog):
     """Dark-studio dialog for adding, editing, and removing timeline CueMarkers."""
 
+    cue_jump_requested = QtCore.Signal(float)  # position_beats
+
     def __init__(
         self,
         cue_markers: Sequence[CueMarker],
@@ -8174,6 +8637,11 @@ class CueMarkersDialog(QtWidgets.QDialog):
         root.addWidget(self._status_label)
 
         footer = QtWidgets.QHBoxLayout()
+        self._jump_btn = QtWidgets.QPushButton("Jump Playhead to Cue", self)
+        self._jump_btn.setObjectName("MiniActionButton")
+        self._jump_btn.setToolTip("Seek timeline playhead directly to the selected cue marker")
+        _no_focus(self._jump_btn)
+        footer.addWidget(self._jump_btn)
         footer.addStretch(1)
         cancel_btn = QtWidgets.QPushButton("Cancel", self)
         apply_btn = QtWidgets.QPushButton("Apply Cues", self)
@@ -8185,13 +8653,26 @@ class CueMarkersDialog(QtWidgets.QDialog):
         self._add_btn.clicked.connect(self.add_cue_from_inputs)
         self._update_btn.clicked.connect(self.update_selected_cue_from_inputs)
         self._delete_btn.clicked.connect(self.delete_selected_cue)
+        self._jump_btn.clicked.connect(self._jump_to_selected_cue)
         self._table.itemSelectionChanged.connect(self._on_selection_changed)
+        self._table.doubleClicked.connect(lambda _idx: self._jump_to_selected_cue())
         cancel_btn.clicked.connect(self.reject)
         apply_btn.clicked.connect(self.accept)
 
         self._refresh_table()
 
+    def _jump_to_selected_cue(self) -> None:
+        row = self._table.currentRow()
+        if 0 <= row < len(self._cues):
+            cue = self._cues[row]
+            self.cue_jump_requested.emit(cue.position_beats)
+            self._status_label.setText(
+                f"Jumped playhead to '{cue.label}' (Beat {cue.position_beats:.2f})."
+            )
+
     def add_cues_from_phrases(self) -> int:
+        prev_row = self._table.currentRow()
+        prev_cue_id = self._cues[prev_row].cue_id if 0 <= prev_row < len(self._cues) else None
         existing_beats = {round(c.position_beats, 2) for c in self._cues}
         added = 0
         for label, beat_pos, color_hex in self._phrase_presets:
@@ -8210,7 +8691,7 @@ class CueMarkersDialog(QtWidgets.QDialog):
             existing_beats.add(key)
             added += 1
         self._cues.sort(key=lambda c: c.position_beats)
-        self._refresh_table()
+        self._refresh_table(selected_cue_id=prev_cue_id)
         if added > 0:
             self._status_label.setText(f"Added {added} cue marker(s) from detected phrases.")
         return added
@@ -8243,23 +8724,48 @@ class CueMarkersDialog(QtWidgets.QDialog):
     def table(self) -> QtWidgets.QTableWidget:
         return self._table
 
-    def _refresh_table(self) -> None:
-        self._table.setRowCount(len(self._cues))
-        for row, cue in enumerate(self._cues):
-            self._table.setItem(row, 0, QtWidgets.QTableWidgetItem(cue.label))
-            self._table.setItem(row, 1, QtWidgets.QTableWidgetItem(f"{cue.position_beats:.2f}"))
-            self._table.setItem(row, 2, QtWidgets.QTableWidgetItem(cue.kind.value))
-            color_item = QtWidgets.QTableWidgetItem(
-                _make_color_swatch_icon(cue.color_hex), cue.color_hex
-            )
-            self._table.setItem(row, 3, color_item)
-            loop_txt = f"{cue.loop_length_beats:.2f}" if cue.loop_length_beats is not None else "—"
-            self._table.setItem(row, 4, QtWidgets.QTableWidgetItem(loop_txt))
+    def _refresh_table(self, selected_cue_id: str | None = None) -> None:
+        prev_row = self._table.currentRow()
+        with QtCore.QSignalBlocker(self._table):
+            self._table.setRowCount(len(self._cues))
+            for row, cue in enumerate(self._cues):
+                self._table.setItem(row, 0, QtWidgets.QTableWidgetItem(cue.label))
+                self._table.setItem(row, 1, QtWidgets.QTableWidgetItem(f"{cue.position_beats:.2f}"))
+                kind_disp = cue.kind.value.replace("_", " ").title()
+                self._table.setItem(row, 2, QtWidgets.QTableWidgetItem(kind_disp))
+                color_item = QtWidgets.QTableWidgetItem(
+                    _make_color_swatch_icon(cue.color_hex), cue.color_hex
+                )
+                self._table.setItem(row, 3, color_item)
+                loop_txt = (
+                    f"{cue.loop_length_beats:.2f}" if cue.loop_length_beats is not None else "—"
+                )
+                self._table.setItem(row, 4, QtWidgets.QTableWidgetItem(loop_txt))
+
+            if self._cues:
+                target_row: int | None = None
+                if selected_cue_id is not None:
+                    for idx, cue in enumerate(self._cues):
+                        if cue.cue_id == selected_cue_id:
+                            target_row = idx
+                            break
+                if target_row is None:
+                    target_row = prev_row if (0 <= prev_row < len(self._cues)) else 0
+                self._table.setCurrentCell(target_row, 0)
+                self._table.selectRow(target_row)
+            else:
+                self._table.clearSelection()
+                self._table.setCurrentCell(-1, -1)
+
+        self._on_selection_changed()
+        self._jump_btn.setEnabled(0 <= self._table.currentRow() < len(self._cues))
         self._status_label.setText(f"{len(self._cues)} cue marker(s) configured.")
 
     def _on_selection_changed(self) -> None:
         row = self._table.currentRow()
-        if not (0 <= row < len(self._cues)):
+        has_valid_row = 0 <= row < len(self._cues)
+        self._jump_btn.setEnabled(has_valid_row)
+        if not has_valid_row:
             return
         cue = self._cues[row]
         self._label_edit.setText(cue.label)
@@ -8292,7 +8798,7 @@ class CueMarkersDialog(QtWidgets.QDialog):
             return False
         self._cues.append(cue)
         self._cues.sort(key=lambda c: c.position_beats)
-        self._refresh_table()
+        self._refresh_table(selected_cue_id=cue.cue_id)
         return True
 
     def update_selected_cue_from_inputs(self) -> bool:
@@ -8307,7 +8813,7 @@ class CueMarkersDialog(QtWidgets.QDialog):
             return False
         self._cues[row] = cue
         self._cues.sort(key=lambda c: c.position_beats)
-        self._refresh_table()
+        self._refresh_table(selected_cue_id=cue.cue_id)
         return True
 
     def delete_selected_cue(self) -> bool:
@@ -8315,7 +8821,8 @@ class CueMarkersDialog(QtWidgets.QDialog):
         if not (0 <= row < len(self._cues)):
             return False
         self._cues.pop(row)
-        self._refresh_table()
+        next_cue_id = self._cues[min(row, len(self._cues) - 1)].cue_id if self._cues else None
+        self._refresh_table(selected_cue_id=next_cue_id)
         return True
 
 
@@ -8533,9 +9040,39 @@ class EmptyWorkspaceOverlay(QtWidgets.QWidget):
         btn_row.addWidget(self._open_btn)
         card_lay.addLayout(btn_row)
 
+        # 4-Step Guided Mashup Workflow Strip
+        wf_row = QtWidgets.QHBoxLayout()
+        wf_row.setSpacing(6)
+        wf_row.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        for idx, step_txt in enumerate(
+            ("1 Import Audio", "2 Split Stems", "3 Match Key & BPM", "4 Export Master")
+        ):
+            if idx > 0:
+                arr = QtWidgets.QLabel("\u2192", self._card)
+                arr.setObjectName("EmptyStateHint")
+                wf_row.addWidget(arr)
+            pill = QtWidgets.QLabel(step_txt, self._card)
+            pill.setObjectName("WorkflowStepPill")
+            wf_row.addWidget(pill)
+        card_lay.addLayout(wf_row)
+
+        # Live Studio Readiness Telemetry Pills (AI Models + Audio Backend)
+        ready_row = QtWidgets.QHBoxLayout()
+        ready_row.setSpacing(8)
+        ready_row.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._models_ready_pill = QtWidgets.QLabel("", self._card)
+        self._models_ready_pill.setObjectName("ReadinessPill")
+        self._models_ready_pill.setVisible(False)
+        ready_row.addWidget(self._models_ready_pill)
+        self._audio_ready_pill = QtWidgets.QLabel("", self._card)
+        self._audio_ready_pill.setObjectName("ReadinessPill")
+        self._audio_ready_pill.setVisible(False)
+        ready_row.addWidget(self._audio_ready_pill)
+        card_lay.addLayout(ready_row)
+
         hint = QtWidgets.QLabel(
             "Phrase-aligned beatgrid  ·  Camelot harmonic match  ·  "
-            "4-stem ONNX isolation  ·  F1 shortcuts",
+            "4-stem ONNX isolation  ·  Ctrl+K Palette  ·  F1 Shortcuts",
             self._card,
         )
         hint.setObjectName("EmptyStateHint")
@@ -8548,6 +9085,34 @@ class EmptyWorkspaceOverlay(QtWidgets.QWidget):
         self._import_btn.clicked.connect(self.import_audio_requested.emit)
         self._demo_btn.clicked.connect(self.load_demo_requested.emit)
         self._open_btn.clicked.connect(self.open_project_requested.emit)
+
+    def set_readiness_status(
+        self,
+        *,
+        installed_models: int,
+        audio_label: str,
+        audio_ready: bool,
+    ) -> None:
+        if installed_models > 0:
+            self._models_ready_pill.setText(f"\u25cf {installed_models} Track-B AI Models Ready")
+            self._models_ready_pill.setProperty("muted", False)
+        else:
+            self._models_ready_pill.setText("\u25cb 0 AI Models Installed")
+            self._models_ready_pill.setProperty("muted", True)
+        self._models_ready_pill.setVisible(True)
+        st1 = self._models_ready_pill.style()
+        if st1 is not None:
+            st1.unpolish(self._models_ready_pill)
+            st1.polish(self._models_ready_pill)
+
+        dot = "\u25cf" if audio_ready else "\u25cb"
+        self._audio_ready_pill.setText(f"{dot} {audio_label}")
+        self._audio_ready_pill.setProperty("muted", not audio_ready)
+        self._audio_ready_pill.setVisible(True)
+        st2 = self._audio_ready_pill.style()
+        if st2 is not None:
+            st2.unpolish(self._audio_ready_pill)
+            st2.polish(self._audio_ready_pill)
 
     @property
     def card(self) -> QtWidgets.QFrame:
@@ -8584,6 +9149,7 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._timeline = timeline_widget
         self._syncing = False
+        self._has_active_phrase = False
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -8604,6 +9170,14 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
         self._playhead_lcd.setFixedWidth(140)
         self._playhead_lcd.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         row1.addWidget(self._playhead_lcd)
+
+        # Live active phrase indicator pill synced with playhead position
+        self._active_phrase_pill = QtWidgets.QLabel("—", toolbar)
+        self._active_phrase_pill.setObjectName("PhrasePill")
+        self._active_phrase_pill.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._active_phrase_pill.setToolTip("Active musical phrase at current playhead position")
+        self._active_phrase_pill.setVisible(False)
+        row1.addWidget(self._active_phrase_pill)
 
         # Zoom controls
         self._zoom_out_btn = QtWidgets.QPushButton("-", toolbar)
@@ -8641,15 +9215,15 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
 
         # Lane display mode selector
         self._lane_mode_combo = QtWidgets.QComboBox(toolbar)
-        self._lane_mode_combo.addItem("Collapsed", LaneDisplayMode.COLLAPSED)
-        self._lane_mode_combo.addItem("4-Stem", LaneDisplayMode.EXPANDED_STACKED)
-        self._lane_mode_combo.addItem("Overlaid", LaneDisplayMode.OVERLAID)
+        self._lane_mode_combo.addItem("Lanes: Mix", LaneDisplayMode.COLLAPSED)
+        self._lane_mode_combo.addItem("Lanes: 4-Stem", LaneDisplayMode.EXPANDED_STACKED)
+        self._lane_mode_combo.addItem("Lanes: Overlay", LaneDisplayMode.OVERLAID)
         self._lane_mode_combo.setSizeAdjustPolicy(
             QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self._lane_mode_combo.setMinimumContentsLength(7)
-        self._lane_mode_combo.setMinimumWidth(78)
-        self._lane_mode_combo.setMaximumWidth(96)
+        self._lane_mode_combo.setMinimumContentsLength(9)
+        self._lane_mode_combo.setMinimumWidth(96)
+        self._lane_mode_combo.setMaximumWidth(114)
         self._lane_mode_combo.setToolTip("Stem lane display mode for active track")
         row1.addWidget(self._lane_mode_combo)
 
@@ -8875,6 +9449,35 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
     def set_playhead_text(self, text: str) -> None:
         self._playhead_lcd.setText(text)
 
+    def set_active_phrase(self, label: PhraseLabel | None) -> None:
+        self._has_active_phrase = label is not None
+        if label is None:
+            self._active_phrase_pill.setText("—")
+            self._active_phrase_pill.setVisible(False)
+            return
+        phrase_styles: dict[PhraseLabel, tuple[str, str]] = {
+            PhraseLabel.INTRO: ("#7DD3FC", "#0F293B"),
+            PhraseLabel.VERSE: ("#6EE7B7", "#0D2D21"),
+            PhraseLabel.CHORUS: ("#FDBA74", "#331F0D"),
+            PhraseLabel.DROP: ("#FDA4AF", "#38121E"),
+            PhraseLabel.BRIDGE: ("#D8B4FE", "#26153A"),
+            PhraseLabel.BREAKDOWN: ("#FCD34D", "#33220B"),
+            PhraseLabel.OUTRO: ("#93C5FD", "#15233B"),
+        }
+        fg_hex, bg_hex = phrase_styles.get(label, ("#CBD5E1", "#182032"))
+        self._active_phrase_pill.setText(label.value.upper())
+        self._active_phrase_pill.setStyleSheet(
+            f"background-color: {bg_hex}; color: {fg_hex}; border: 1px solid {fg_hex}; "
+            "border-radius: 5px; padding: 2px 7px; "
+            "font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; "
+            "font-size: 10px; font-weight: 800; letter-spacing: 0.4px;"
+        )
+        self._active_phrase_pill.setVisible(self.width() >= 540)
+
+    @property
+    def active_phrase_pill(self) -> QtWidgets.QLabel:
+        return self._active_phrase_pill
+
     def set_undo_state(self, can_undo: bool, can_redo: bool) -> None:
         self._undo_btn.setEnabled(bool(can_undo))
         self._redo_btn.setEnabled(bool(can_redo))
@@ -9038,6 +9641,8 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
         super().resizeEvent(event)
         w = self.width()
         self._snap_status_label.setVisible(w >= 580)
+        if self._has_active_phrase:
+            self._active_phrase_pill.setVisible(w >= 540)
         show_compact_extras = w >= 495
         self._dup_clip_btn.setVisible(show_compact_extras)
         self._del_clip_btn.setVisible(show_compact_extras)
@@ -9235,6 +9840,15 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self._telemetry_loop_pill.setVisible(False)
         self._telemetry_clips_pill = QtWidgets.QLabel("0 clips", self)
         self._telemetry_clips_pill.setObjectName("TelemetryPill")
+        self._telemetry_audio_btn = QtWidgets.QPushButton("", self)
+        self._telemetry_audio_btn.setObjectName("TelemetryButton")
+        self._telemetry_audio_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._telemetry_audio_btn.setToolTip("Active real-time audio output backend")
+        self._telemetry_models_btn = QtWidgets.QPushButton("", self)
+        self._telemetry_models_btn.setObjectName("TelemetryButton")
+        self._telemetry_models_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._telemetry_models_btn.setToolTip("Open Track-B SHA-256 Model Manager")
+        self._telemetry_models_btn.clicked.connect(lambda: self.open_model_manager())
         self._telemetry_sr_pill = QtWidgets.QLabel(
             f"{initial_manifest.sample_rate_hz / 1000.0:.1f} kHz", self
         )
@@ -9242,6 +9856,8 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         sb = self.statusBar()
         sb.addPermanentWidget(self._status_progress_bar)
         sb.addPermanentWidget(self._telemetry_loop_pill)
+        sb.addPermanentWidget(self._telemetry_models_btn)
+        sb.addPermanentWidget(self._telemetry_audio_btn)
         sb.addPermanentWidget(self._telemetry_clips_pill)
         sb.addPermanentWidget(self._telemetry_sr_pill)
         sb.showMessage("Mashup Studio ready (Licensing Track B).")
@@ -10022,15 +10638,15 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         main_tb.setObjectName("MainStudioToolbar")
         main_tb.setMovable(False)
         main_tb.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        main_tb.setIconSize(QtCore.QSize(15, 15))
+        main_tb.setIconSize(QtCore.QSize(14, 14))
 
         brand_badge = QtWidgets.QFrame(main_tb)
         brand_badge.setObjectName("BrandBadge")
         bb_lay = QtWidgets.QHBoxLayout(brand_badge)
-        bb_lay.setContentsMargins(5, 2, 5, 2)
+        bb_lay.setContentsMargins(4, 2, 4, 2)
         bb_lay.setSpacing(4)
         brand_icon = QtWidgets.QLabel(brand_badge)
-        brand_icon.setPixmap(_make_studio_icon("brand", size=16).pixmap(16, 16))
+        brand_icon.setPixmap(_make_studio_icon("brand", size=15).pixmap(15, 15))
         bb_lay.addWidget(brand_icon)
         brand_title = QtWidgets.QLabel("MASHUP STUDIO", brand_badge)
         brand_title.setObjectName("BrandTitle")
@@ -10045,6 +10661,7 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self._act_open.setIconText("Open")
         self._act_import_audio.setIconText("Import")
         self._act_save.setIconText("Save")
+        self._act_separate_stems.setIconText("Stems")
         self._act_export.setIconText("Export")
         self._act_model_manager.setIconText("Models")
         self._act_load_demo.setIconText("Demo")
@@ -10055,12 +10672,14 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         main_tb.addAction(self._act_open)
         main_tb.addAction(self._act_import_audio)
         main_tb.addAction(self._act_save)
-        main_tb.addSeparator()
+        main_tb.addAction(self._act_separate_stems)
+        stems_btn_w = main_tb.widgetForAction(self._act_separate_stems)
+        if stems_btn_w is not None:
+            stems_btn_w.setObjectName("StemsToolButton")
         main_tb.addAction(self._act_export)
         export_btn_w = main_tb.widgetForAction(self._act_export)
         if export_btn_w is not None:
             export_btn_w.setObjectName("ExportToolButton")
-        main_tb.addSeparator()
         main_tb.addAction(self._act_model_manager)
         main_tb.addAction(self._act_load_demo)
 
@@ -10090,6 +10709,7 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         tw.context_menu_requested.connect(self._on_timeline_context_menu)
         tw.loop_region_changed.connect(self._on_loop_region_changed)
         tw.phrase_loop_requested.connect(self._on_phrase_loop_requested)
+        tw.lane_clips_mix_toggle_requested.connect(self._on_lane_clips_mix_toggle_requested)
         tw.drag_finished.connect(self._on_timeline_drag_finished)
 
         # Timeline drop + Space pan/play + Tab focus-mode arbitration
@@ -10146,6 +10766,7 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         td.mix_live_changed.connect(self._on_mix_live_changed)
         td.mix_edit_finished.connect(self._on_slider_txn_finished)
         td.slider_edit_cancelled.connect(self._on_slider_txn_cancelled)
+        td.eq_preset_requested.connect(self.apply_eq_preset)
 
     # -- Manifest Transaction Helper --
 
@@ -10219,6 +10840,18 @@ class MashupMainWindow(QtWidgets.QMainWindow):
             beat_grid=grid,
         )
         self._timeline_workspace.set_playhead_text(text)
+
+        active_phrase: PhraseLabel | None = None
+        if ref_track is not None and ref_track.phrases:
+            ref_shift = state.reference_clip_offset_frames(ref_track.track_id) + (
+                ref_track.beat_grid.slip_offset_frames if ref_track.beat_grid is not None else 0
+            )
+            ph_frame = state.playhead_frame
+            for phrase in ref_track.phrases:
+                if phrase.start_frame + ref_shift <= ph_frame < phrase.end_frame + ref_shift:
+                    active_phrase = phrase.label
+                    break
+        self._timeline_workspace.set_active_phrase(active_phrase)
         self._timeline_workspace.sync_minimap()
 
     def _refresh_status_telemetry(self, manifest: MashupProjectManifest) -> None:
@@ -10232,6 +10865,44 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         self._telemetry_sr_pill.setText(f"{manifest.sample_rate_hz / 1000.0:.1f} kHz")
         self._telemetry_loop_pill.setVisible(
             state.loop_enabled and state.loop_end_frame > state.loop_start_frame
+        )
+
+        # Studio AI Models & Audio Backend live readiness telemetry
+        installed_models = sum(
+            1
+            for entry in self._model_manager.list_models()
+            if self._model_manager.is_installed(entry.model_id)
+        )
+        self._telemetry_models_btn.setText(
+            f"\u25cf {installed_models} AI Models" if installed_models > 0 else "\u25cb 0 AI Models"
+        )
+        self._telemetry_models_btn.setProperty("ready", installed_models > 0)
+        mst = self._telemetry_models_btn.style()
+        if mst is not None:
+            mst.unpolish(self._telemetry_models_btn)
+            mst.polish(self._telemetry_models_btn)
+
+        audio_ready = (not self._no_audio) and (self._selected_audio_device_index is not None)
+        dev_txt = self._transport_dock.audio_device_combo.currentText()
+        if not audio_ready:
+            audio_short = "Headless"
+        elif "PulseAudio" in dev_txt or "PipeWire" in dev_txt:
+            audio_short = "PulseAudio"
+        else:
+            audio_short = "Audio Out"
+        self._telemetry_audio_btn.setText(
+            f"\u25cf {audio_short}" if audio_ready else f"\u25cb {audio_short}"
+        )
+        self._telemetry_audio_btn.setProperty("ready", audio_ready)
+        ast = self._telemetry_audio_btn.style()
+        if ast is not None:
+            ast.unpolish(self._telemetry_audio_btn)
+            ast.polish(self._telemetry_audio_btn)
+
+        self._timeline_workspace.empty_state_overlay.set_readiness_status(
+            installed_models=installed_models,
+            audio_label=f"{audio_short} Ready" if audio_ready else "Headless Preview",
+            audio_ready=audio_ready,
         )
 
     def _refresh_all_views(self, manifest: MashupProjectManifest) -> None:
@@ -10417,6 +11088,65 @@ class MashupMainWindow(QtWidgets.QMainWindow):
             with contextlib.suppress(ValueError):
                 self._timeline_workspace.sync_lane_mode(LaneDisplayMode(mode_str))
 
+    def _on_lane_mix_toggle_requested(self, clip_id: str, action: str) -> None:
+        self._on_lane_clips_mix_toggle_requested((clip_id,), action)
+
+    def _on_lane_clips_mix_toggle_requested(self, clip_ids_obj: object, action: str) -> None:
+        if self._disposed or not isinstance(clip_ids_obj, (tuple, list)):
+            return
+        state = self._timeline_widget.state
+        clips: list[StemClip] = []
+        seen: set[str] = set()
+        for cid in clip_ids_obj:
+            if isinstance(cid, str) and cid not in seen:
+                clip = state.clip_by_id(cid)
+                if clip is not None:
+                    seen.add(cid)
+                    clips.append(clip)
+        if not clips:
+            return
+        target_ids = frozenset(c.clip_id for c in clips)
+        if action == "mute":
+            next_muted = not all(c.muted for c in clips)
+            if len(clips) == 1:
+                self._apply_context_mix_change(clips[0].clip_id, muted=next_muted)
+                label = clips[0].stem_kind.value.upper()
+            else:
+                updated_clips = tuple(
+                    replace(c, muted=next_muted) if c.clip_id in target_ids else c
+                    for c in state.manifest.clips
+                )
+                updated_manifest = replace(state.manifest, clips=updated_clips)
+                self._commit_manifest_edit(
+                    updated_manifest,
+                    f"{'Mute' if next_muted else 'Unmute'} lane ({len(clips)} clips)",
+                )
+                label = f"{len(clips)} CLIPS"
+            self._timeline_workspace.show_toast(
+                f"{'Muted' if next_muted else 'Unmuted'} {label}",
+                severity="info",
+            )
+        elif action == "solo":
+            next_solo = not any(c.solo for c in clips)
+            if len(clips) == 1:
+                self._apply_context_mix_change(clips[0].clip_id, solo=next_solo)
+                label = clips[0].stem_kind.value.upper()
+            else:
+                updated_clips = tuple(
+                    replace(c, solo=next_solo) if c.clip_id in target_ids else c
+                    for c in state.manifest.clips
+                )
+                updated_manifest = replace(state.manifest, clips=updated_clips)
+                self._commit_manifest_edit(
+                    updated_manifest,
+                    f"{'Solo' if next_solo else 'Unsolo'} lane ({len(clips)} clips)",
+                )
+                label = f"{len(clips)} CLIPS"
+            self._timeline_workspace.show_toast(
+                f"{'Soloed' if next_solo else 'Unsoloed'} {label}",
+                severity="info",
+            )
+
     def _on_playhead_scrubbed(self, frame: int) -> None:
         if self._disposed:
             return
@@ -10537,6 +11267,8 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         finally:
             self._fast_path_clip_edit = False
         self._mark_dirty()
+        if m_val is not None or s_val is not None:
+            self._timeline_workspace.sync_minimap()
         if self._mixer is not None and not self._mixer.is_closed:
             with contextlib.suppress(KeyError, MashupStudioError):
                 self._mixer.update_lane_dsp(
@@ -11009,6 +11741,7 @@ class MashupMainWindow(QtWidgets.QMainWindow):
                         self._mixer.stop_feeder()
                     self._mixer_stream_active = False
                     self.statusBar().showMessage(f"Audio device switch failed: {err}", 4000)
+        self._refresh_status_telemetry(self._timeline_widget.manifest)
 
     # -- Master BPM, Tempo Sync, Master Key, Mono Club Check, & Cue Markers --
 
@@ -11152,12 +11885,25 @@ class MashupMainWindow(QtWidgets.QMainWindow):
                         phrase_hex.get(ph.label, "#38BDF8"),
                     )
                 )
-        return CueMarkersDialog(
+        dlg = CueMarkersDialog(
             manifest.cue_markers,
             playhead_beats=playhead_beats,
             phrase_presets=phrase_presets,
             parent=self,
         )
+        dlg.cue_jump_requested.connect(
+            lambda beats: self.set_playhead_frame(
+                round(
+                    master_beat_to_timeline_frame(
+                        beats,
+                        sample_rate_hz=self._timeline_widget.manifest.sample_rate_hz,
+                        master_bpm=self._timeline_widget.manifest.master_bpm,
+                        tempo_automation=self._timeline_widget.manifest.tempo_automation,
+                    )
+                )
+            )
+        )
+        return dlg
 
     def drop_cue_at_playhead(self, label: str | None = None) -> CueMarker | None:
         """Drop a hot cue marker at the current playhead frame as a single undoable edit."""
@@ -12349,21 +13095,32 @@ class MashupMainWindow(QtWidgets.QMainWindow):
                     )
                     stereo = _to_stereo_export_f32(decoded.audio, label=src_path.name)
                     self._track_source_paths[trk.track_id] = src_path
-                    self.register_track_stem_audio(trk.track_id, StemKind.FULL_MIX, stereo)
                     missing_cached_stems = False
                     for clip in track_clips:
-                        if self._lookup_source_audio_for_clip(clip, manifest) is not None:
-                            continue
+                        existing = self._lookup_source_audio_for_clip(clip, manifest)
                         if clip.stem_cache_key is not None:
-                            # Separated stem cache evicted: do NOT bind FULL_MIX onto each
-                            # stem lane (which would stack +12 dB duplicate mix!). FULL_MIX
-                            # remains loaded above so user can immediately re-run Separate Stems.
-                            missing_cached_stems = True
+                            if existing is None:
+                                # Separated stem cache evicted: do NOT bind FULL_MIX onto each
+                                # stem lane (which would stack +12 dB duplicate mix!). FULL_MIX
+                                # is loaded below so user can immediately re-run Separate Stems.
+                                missing_cached_stems = True
+                                continue
+                            if clip.clip_id not in self._clip_audio_buffers:
+                                self.register_clip_audio(clip.clip_id, existing)
+                            if (clip.track_id, clip.stem_kind) not in self._bound_mipmaps:
+                                self._build_and_bind_track_mipmap(trk, clip.stem_kind, existing)
                             continue
-                        self.register_track_stem_audio(clip.track_id, clip.stem_kind, stereo)
-                        self.register_clip_audio(clip.clip_id, stereo)
+                        clip_audio = stereo if existing is None else existing
+                        if (clip.track_id, clip.stem_kind) not in self._track_stem_audio_buffers:
+                            self.register_track_stem_audio(
+                                clip.track_id, clip.stem_kind, clip_audio
+                            )
+                        if clip.clip_id not in self._clip_audio_buffers:
+                            self.register_clip_audio(clip.clip_id, clip_audio)
                         if (clip.track_id, clip.stem_kind) not in self._bound_mipmaps:
-                            self._build_and_bind_track_mipmap(trk, clip.stem_kind, stereo)
+                            self._build_and_bind_track_mipmap(trk, clip.stem_kind, clip_audio)
+                    if (trk.track_id, StemKind.FULL_MIX) not in self._track_stem_audio_buffers:
+                        self.register_track_stem_audio(trk.track_id, StemKind.FULL_MIX, stereo)
                     if missing_cached_stems:
                         missing_tracks.append(
                             f"{trk.original_filename} "
@@ -12518,6 +13275,7 @@ class MashupMainWindow(QtWidgets.QMainWindow):
             self._track_source_paths.clear()
             self._timeline_widget.controller.set_selected_clip(None)
             self._timeline_widget.set_manifest(manifest, reset_undo=True, record_undo=False)
+            self._timeline_widget.zoom_to_fit()
         finally:
             self._suppress_dirty = False
         self._is_dirty = False
@@ -13032,6 +13790,7 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         try:
             result = dlg.exec()
             self._model_manager = dlg.model_manager
+            self._refresh_status_telemetry(self._timeline_widget.manifest)
             return int(result)
         finally:
             dlg.deleteLater()
@@ -13142,6 +13901,15 @@ class MashupMainWindow(QtWidgets.QMainWindow):
         elif preset_name == "pocket_carve":
             new_iso = replace(iso, vocal_pocket_carve_db=-4.0)
             msg = "Applied Vocal Pocket Carve (-4.0 dB)"
+        elif preset_name == "vocal_air":
+            new_iso = replace(
+                iso,
+                high_pass_enabled=True,
+                high_pass_hz=DEFAULT_VOCAL_HPF_HZ,
+                high_gain_db=3.0,
+                high_kill=False,
+            )
+            msg = "Applied Vocal Air (100 Hz HPF + +3.0 dB High)"
         elif preset_name == "reset_eq":
             new_iso = replace(
                 iso,

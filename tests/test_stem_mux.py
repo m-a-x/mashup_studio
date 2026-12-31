@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 from mashup_studio.contracts import (
     DEFAULT_NI_STEM_SPECS,
     AudioProcessingError,
+    ContractValidationError,
     StemContainerMuxer,
     StemMuxCodec,
     StemMuxRequest,
@@ -645,3 +646,133 @@ def test_m10_stem_mux_skips_ilst_free_box_and_rejects_nul_metadata(tmp_path: Pat
     )
     with pytest.raises(AudioProcessingError, match="NUL"):
         mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=bad_req)
+
+
+def test_bonus_inject_ni_stem_atom_validates_bpm(tmp_path: Path) -> None:
+    """Bonus: inject_ni_stem_atom rejects bool, non-finite, <=0, and >65535 bpm cleanly."""
+    sr = 48_000
+    tone = _stereo_tone(440.0, sr, 0.25)
+    out = tmp_path / "bpm_validation.stem.mp4"
+    req = StemMuxRequest(
+        output_path=out,
+        sample_rate_hz=sr,
+        codec=StemMuxCodec.ALAC,
+        title="BPM Test",
+        bpm=128.0,
+    )
+    mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=req)
+    stem_json = build_ni_stem_metadata_json()
+
+    for bad_bpm in (
+        True,
+        False,
+        0.0,
+        -128.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        65_535.1,
+        100_000.0,
+    ):
+        with pytest.raises(ContractValidationError, match="bpm"):
+            inject_ni_stem_atom(out, stem_json, bpm=bad_bpm)
+
+    # Boundary valid values succeed cleanly
+    inject_ni_stem_atom(out, stem_json, bpm=65_535.0)
+    assert read_stem_container_tags(out)["bpm"] == "65535"
+    inject_ni_stem_atom(out, stem_json, bpm=126.25)
+    assert read_stem_container_tags(out)["bpm"] == "126.25"
+
+
+def test_p2_b_2_mux_stems_colon_relative_paths_and_file_protocol_whitelist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-B-2: Relative colon & protocol-like output paths work safely via file: whitelist."""
+    from pathlib import Path as _Path
+    from typing import Any
+
+    sr = 48_000
+    tone = _stereo_tone(440.0, sr, 0.25)
+    monkeypatch.chdir(tmp_path)
+
+    captured_cmds: list[list[str]] = []
+    real_run: Any = subprocess.run
+
+    def _spy_run(cmd: list[str], *args: object, **kwargs: object) -> object:
+        captured_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _spy_run)
+
+    for rel_target in (_Path("set-12:30/mix.stem.mp4"), _Path("http:host/mix.stem.mp4")):
+        captured_cmds.clear()
+        req = StemMuxRequest(
+            output_path=rel_target,
+            sample_rate_hz=sr,
+            codec=StemMuxCodec.ALAC,
+            title="Colon Safe",
+        )
+        result_path = mux_stems(
+            master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=req
+        )
+        assert result_path.is_absolute()
+        assert result_path == (tmp_path / rel_target).resolve()
+        assert result_path.is_file()
+        assert len(captured_cmds) == 1
+        cmd = captured_cmds[0]
+
+        # Every -i WAV input must be guarded by -protocol_whitelist file and file:<abs path>
+        i_indices = [idx for idx, tok in enumerate(cmd) if tok == "-i"]
+        assert len(i_indices) == 5
+        for idx in i_indices:
+            assert cmd[idx - 2 : idx] == ["-protocol_whitelist", "file"]
+            assert cmd[idx + 1].startswith("file:")
+            assert _Path(cmd[idx + 1].removeprefix("file:")).is_absolute()
+
+        # Final output must be file:<resolved staged path> following -f mp4
+        assert cmd[-3:-1] == ["-f", "mp4"]
+        assert cmd[-1].startswith("file:")
+        assert _Path(cmd[-1].removeprefix("file:")).is_absolute()
+        stems_meta = read_ni_stem_metadata(result_path)["stems"]
+        assert isinstance(stems_meta, list)
+        assert len(stems_meta) == 4
+
+
+def test_p2_b_9_tmpo_signed_packing_above_32767(tmp_path: Path) -> None:
+    """P2-B-9: Apple tmpo packs >h for <=32767 and >i for >32767 under data_type=21."""
+    from mashup_studio.stem_mux import _decode_ilst_data_box
+
+    sr = 48_000
+    tone = _stereo_tone(440.0, sr, 0.25)
+    out = tmp_path / "tmpo_signed.stem.mp4"
+    req = StemMuxRequest(
+        output_path=out,
+        sample_rate_hz=sr,
+        codec=StemMuxCodec.ALAC,
+        bpm=128.0,
+    )
+    mux_stems(master=tone, drums=tone, bass=tone, other=tone, vocals=tone, request=req)
+    stem_json = build_ni_stem_metadata_json()
+
+    def _read_tmpo_data_payload(path: Path) -> bytes:
+        top = _parse_boxes(path.read_bytes())
+        moov = next(b for b in top if b.box_type == b"moov")
+        udta = next(b for b in _parse_boxes(moov.payload) if b.box_type == b"udta")
+        meta = next(b for b in _parse_boxes(udta.payload) if b.box_type == b"meta")
+        ilst = next(b for b in _parse_boxes(meta.payload[4:]) if b.box_type == b"ilst")
+        tmpo = next(b for b in _parse_boxes(ilst.payload) if b.box_type == b"tmpo")
+        return next(b for b in _parse_boxes(tmpo.payload) if b.box_type == b"data").payload
+
+    for bpm_val, expected_len, expected_str in (
+        (32_767.0, 2, "32767"),
+        (32_768.0, 4, "32768"),
+        (65_535.0, 4, "65535"),
+    ):
+        inject_ni_stem_atom(out, stem_json, bpm=bpm_val)
+        payload = _read_tmpo_data_payload(out)
+        (data_type,) = struct.unpack_from(">I", payload, 0)
+        assert data_type == 21
+        assert len(payload[8:]) == expected_len
+        assert _decode_ilst_data_box(payload) == expected_str
+        assert read_stem_container_tags(out)["bpm"] == expected_str

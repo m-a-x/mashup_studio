@@ -25,10 +25,14 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import json
+import math
 import os
 import re
 import shutil
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,7 +40,7 @@ import uuid
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from mashup_studio import __version__
 from mashup_studio.app import PlatformDirectoryProvider
@@ -53,7 +57,7 @@ from mashup_studio.contracts import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
     from http.client import HTTPMessage
     from typing import IO
 
@@ -102,6 +106,117 @@ _SAFE_FILENAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
 _HASH_CHUNK_BYTES: Final[int] = 1_048_576
 _DOWNLOAD_CHUNK_BYTES: Final[int] = 262_144
 _CUSTOM_REGISTRY_FILENAME: Final[str] = "custom_models.json"
+_VERIFIED_RECEIPTS_FILENAME: Final[str] = ".verified_receipts.json"
+_VERIFIED_RECEIPTS_LOCK_FILENAME: Final[str] = ".verified_receipts.lock"
+
+_INPROC_RECEIPT_LOCKS_GUARD = threading.Lock()
+_INPROC_RECEIPT_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_inproc_receipt_lock(models_dir: Path) -> threading.Lock:
+    resolved = models_dir.resolve()
+    with _INPROC_RECEIPT_LOCKS_GUARD:
+        lock = _INPROC_RECEIPT_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _INPROC_RECEIPT_LOCKS[resolved] = lock
+        return lock
+
+
+class _FcntlModuleProtocol(Protocol):
+    LOCK_EX: int
+    LOCK_UN: int
+
+    def flock(self, fd: int, operation: int) -> None: ...
+
+
+class _MsvcrtModuleProtocol(Protocol):
+    LK_NBLCK: int
+    LK_UNLCK: int
+
+    def locking(self, fd: int, mode: int, nbytes: int) -> None: ...
+
+
+@contextlib.contextmanager
+def _cross_process_receipt_lock(
+    models_dir: Path,
+    *,
+    create_dir: bool = True,
+) -> Generator[None]:
+    """Serialize ``.verified_receipts.json`` across threads and processes.
+
+    Tolerates read-only or unavailable directories gracefully by falling back
+    to the in-process lock when the lock file cannot be opened or locked.
+    """
+    thread_lock = _get_inproc_receipt_lock(models_dir)
+    with thread_lock:
+        if create_dir:
+            with contextlib.suppress(OSError):
+                models_dir.mkdir(parents=True, exist_ok=True)
+        if not models_dir.is_dir():
+            yield
+            return
+
+        lock_path = models_dir / _VERIFIED_RECEIPTS_LOCK_FILENAME
+        fcntl_mod: _FcntlModuleProtocol | None = None
+        try:
+            fcntl_mod = cast("_FcntlModuleProtocol", importlib.import_module("fcntl"))
+        except ImportError:
+            fcntl_mod = None
+
+        if fcntl_mod is not None:
+            try:
+                lock_fh = lock_path.open("a+b")
+            except OSError:
+                yield
+                return
+            with lock_fh:
+                locked = False
+                try:
+                    fcntl_mod.flock(lock_fh.fileno(), fcntl_mod.LOCK_EX)
+                    locked = True
+                except OSError:
+                    pass
+                try:
+                    yield
+                finally:
+                    if locked:
+                        with contextlib.suppress(OSError):
+                            fcntl_mod.flock(lock_fh.fileno(), fcntl_mod.LOCK_UN)
+            return
+
+        try:
+            msvcrt_mod = cast("_MsvcrtModuleProtocol", importlib.import_module("msvcrt"))
+            lock_fh = lock_path.open("a+b")
+        except (ImportError, OSError):
+            yield
+            return
+        with lock_fh:
+            locked = False
+            try:
+                if lock_fh.tell() == 0:
+                    lock_fh.write(b"\x00")
+                    lock_fh.flush()
+                lock_fh.seek(0)
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        msvcrt_mod.locking(lock_fh.fileno(), msvcrt_mod.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+            except OSError:
+                pass
+            try:
+                yield
+            finally:
+                if locked:
+                    with contextlib.suppress(OSError):
+                        lock_fh.seek(0)
+                        msvcrt_mod.locking(lock_fh.fileno(), msvcrt_mod.LK_UNLCK, 1)
 
 
 class ModelDownloadCancelledError(MashupStudioError):
@@ -169,10 +284,11 @@ class ModelInferenceProfile:
         if (
             isinstance(self.compensate, bool)
             or not isinstance(self.compensate, (int, float))
+            or not math.isfinite(self.compensate)
             or self.compensate <= 0.0
         ):
             raise ContractValidationError(
-                f"compensate must be a positive number, got {self.compensate!r}."
+                f"compensate must be a positive finite number, got {self.compensate!r}."
             )
         if self.stft_window not in ("hann", "rect"):
             raise ContractValidationError(
@@ -215,10 +331,14 @@ class ModelCatalogEntry:
             raise ContractValidationError(f"task must be a ModelTask, got {self.task!r}.")
         _validate_safe_filename(self.checkpoint.filename)
         if self.approx_size_mb is not None and (
-            isinstance(self.approx_size_mb, bool) or self.approx_size_mb <= 0.0
+            isinstance(self.approx_size_mb, bool)
+            or not isinstance(self.approx_size_mb, (int, float))
+            or not math.isfinite(self.approx_size_mb)
+            or self.approx_size_mb <= 0.0
         ):
             raise ContractValidationError(
-                f"approx_size_mb must be positive when provided, got {self.approx_size_mb!r}."
+                "approx_size_mb must be a positive finite number when provided, "
+                f"got {self.approx_size_mb!r}."
             )
 
     @property
@@ -419,8 +539,12 @@ def validate_track_b_model(
         )
 
 
-def compute_streaming_sha256(path: Path | str, *, chunk_bytes: int = _HASH_CHUNK_BYTES) -> str:
-    """Compute a file's SHA-256 hex digest using bounded streaming reads."""
+def _compute_streaming_sha256_with_stat(
+    path: Path | str,
+    *,
+    chunk_bytes: int = _HASH_CHUNK_BYTES,
+) -> tuple[str, os.stat_result]:
+    """Compute SHA-256 hex digest and ``os.fstat`` from the exact same open file descriptor."""
     if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes <= 0:
         raise ContractValidationError(f"chunk_bytes must be a positive int, got {chunk_bytes!r}.")
     file_path = Path(path)
@@ -434,9 +558,16 @@ def compute_streaming_sha256(path: Path | str, *, chunk_bytes: int = _HASH_CHUNK
                 if not block:
                     break
                 hasher.update(block)
+            stat_result = os.fstat(fh.fileno())
     except OSError as err:
         raise CacheIntegrityError(f"Failed to read checkpoint file {file_path}: {err}") from err
-    return validate_sha256(hasher.hexdigest(), field_name="sha256")
+    return validate_sha256(hasher.hexdigest(), field_name="sha256"), stat_result
+
+
+def compute_streaming_sha256(path: Path | str, *, chunk_bytes: int = _HASH_CHUNK_BYTES) -> str:
+    """Compute a file's SHA-256 hex digest using bounded streaming reads."""
+    digest, _stat = _compute_streaming_sha256_with_stat(path, chunk_bytes=chunk_bytes)
+    return digest
 
 
 # ---------------------------------------------------------------------------
@@ -993,15 +1124,237 @@ class ModelManager:
         self._allow_insecure_schemes = bool(allow_insecure_schemes)
         self._catalog: dict[str, ModelCatalogEntry] = {}
         self._unloaded_custom_entries: list[dict[str, object]] = []
+        self._receipt_lock = threading.Lock()
+        self._verified_receipts: dict[str, dict[str, int | str]] = {}
+        self._receipts_file_sig: tuple[int, int, int] | None = None
 
         if include_builtin_catalog:
             for entry in BUILTIN_MODEL_CATALOG:
                 self._catalog[entry.model_id] = entry
         self._load_persisted_custom_models()
+        self.reload_verified_receipts()
 
     @property
     def custom_registry_path(self) -> Path:
         return self._models_dir / _CUSTOM_REGISTRY_FILENAME
+
+    @property
+    def verified_receipts_path(self) -> Path:
+        return self._models_dir / _VERIFIED_RECEIPTS_FILENAME
+
+    @staticmethod
+    def _parse_verified_receipts_payload(raw: object) -> dict[str, dict[str, int | str]]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[str, dict[str, int | str]] = {}
+        for fname, rec in raw.items():
+            if not isinstance(fname, str) or not isinstance(rec, dict):
+                continue
+            size = rec.get("size")
+            mtime_ns = rec.get("mtime_ns")
+            sha = rec.get("sha256")
+            if (
+                isinstance(size, int)
+                and not isinstance(size, bool)
+                and size > 0
+                and isinstance(mtime_ns, int)
+                and not isinstance(mtime_ns, bool)
+                and isinstance(sha, str)
+                and len(sha) == 64
+            ):
+                parsed[fname] = {"size": size, "mtime_ns": mtime_ns, "sha256": sha}
+        return parsed
+
+    def _current_receipts_file_sig(self) -> tuple[int, int, int] | None:
+        receipt_path = self.verified_receipts_path
+        try:
+            st = receipt_path.stat()
+        except OSError:
+            return None
+        return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+
+    def _read_verified_receipts_from_disk_locked(
+        self,
+    ) -> tuple[dict[str, dict[str, int | str]], tuple[int, int, int] | None]:
+        receipt_path = self.verified_receipts_path
+        try:
+            with receipt_path.open("r", encoding="utf-8") as fh:
+                st = os.fstat(fh.fileno())
+                content = fh.read()
+        except OSError:
+            return {}, None
+        sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+        try:
+            raw = json.loads(content)
+        except json.JSONDecodeError:
+            return {}, sig
+        return self._parse_verified_receipts_payload(raw), sig
+
+    def _write_verified_receipts_atomic_locked(
+        self,
+        receipts: dict[str, dict[str, int | str]],
+    ) -> tuple[int, int, int] | None:
+        receipt_path = self.verified_receipts_path
+        tmp_path = (
+            self._models_dir
+            / f".{_VERIFIED_RECEIPTS_FILENAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            self._models_dir.mkdir(parents=True, exist_ok=True)
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(receipts, indent=2, sort_keys=True))
+                fh.flush()
+                os.fsync(fh.fileno())
+                st = os.fstat(fh.fileno())
+            os.replace(tmp_path, receipt_path)
+            return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            return None
+
+    def reload_verified_receipts(self) -> None:
+        """Reload ``.verified_receipts.json`` from disk with thread and cross-process locking."""
+        receipt_path = self.verified_receipts_path
+        lock_path = self._models_dir / _VERIFIED_RECEIPTS_LOCK_FILENAME
+        if not receipt_path.is_file() and not lock_path.is_file():
+            with self._receipt_lock, _get_inproc_receipt_lock(self._models_dir):
+                if not receipt_path.is_file():
+                    self._verified_receipts = {}
+                    self._receipts_file_sig = None
+                    return
+        with self._receipt_lock, _cross_process_receipt_lock(self._models_dir, create_dir=False):
+            parsed, sig = self._read_verified_receipts_from_disk_locked()
+            self._verified_receipts = parsed
+            self._receipts_file_sig = sig
+
+    def _load_verified_receipts(self) -> None:
+        self.reload_verified_receipts()
+
+    def _save_verified_receipts(self) -> None:
+        with self._receipt_lock, _cross_process_receipt_lock(self._models_dir, create_dir=True):
+            snapshot = dict(self._verified_receipts)
+            sig = self._write_verified_receipts_atomic_locked(snapshot)
+            if sig is not None:
+                self._receipts_file_sig = sig
+
+    def _record_verified_receipt(
+        self,
+        entry: ModelCatalogEntry,
+        path: Path,
+        *,
+        stat_result: os.stat_result | None = None,
+    ) -> None:
+        if stat_result is not None:
+            st = stat_result
+        else:
+            try:
+                st = path.stat()
+            except OSError:
+                return
+        if st.st_size <= 0:
+            return
+        new_rec: dict[str, int | str] = {
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "sha256": entry.sha256,
+        }
+        with self._receipt_lock, _cross_process_receipt_lock(self._models_dir, create_dir=True):
+            disk_receipts, _disk_sig = self._read_verified_receipts_from_disk_locked()
+            disk_receipts[entry.filename] = new_rec
+            new_sig = self._write_verified_receipts_atomic_locked(disk_receipts)
+            if new_sig is not None:
+                self._verified_receipts = disk_receipts
+                self._receipts_file_sig = new_sig
+            else:
+                self._verified_receipts[entry.filename] = new_rec
+
+    def _clear_verified_receipt(
+        self,
+        filename: str,
+        *,
+        keep_if_sha256: str | None = None,
+    ) -> None:
+        def _should_remove(rec: object) -> bool:
+            if keep_if_sha256 is None:
+                return True
+            return not (isinstance(rec, dict) and rec.get("sha256") == keep_if_sha256)
+
+        if not self._models_dir.is_dir():
+            with self._receipt_lock:
+                if filename in self._verified_receipts and _should_remove(
+                    self._verified_receipts[filename]
+                ):
+                    self._verified_receipts.pop(filename, None)
+                return
+        with self._receipt_lock, _cross_process_receipt_lock(self._models_dir, create_dir=False):
+            disk_receipts, disk_sig = self._read_verified_receipts_from_disk_locked()
+            if filename in disk_receipts and _should_remove(disk_receipts[filename]):
+                disk_receipts.pop(filename, None)
+                new_sig = self._write_verified_receipts_atomic_locked(disk_receipts)
+                if new_sig is not None:
+                    self._verified_receipts = disk_receipts
+                    self._receipts_file_sig = new_sig
+                else:
+                    self._verified_receipts.pop(filename, None)
+            else:
+                if disk_sig is not None:
+                    self._verified_receipts = disk_receipts
+                    self._receipts_file_sig = disk_sig
+                elif filename in self._verified_receipts and _should_remove(
+                    self._verified_receipts[filename]
+                ):
+                    self._verified_receipts.pop(filename, None)
+
+    def has_valid_verification_receipt(self, model_id: str) -> bool:
+        """Return True iff ``model_id`` is permitted, on disk, and has a valid verified receipt."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return False
+        entry = self._catalog.get(model_id)
+        if entry is None:
+            return False
+        try:
+            self._assert_entry_permitted(entry)
+        except MashupStudioError:
+            return False
+        current_sig = self._current_receipts_file_sig()
+        needs_reload = False
+        with self._receipt_lock:
+            if current_sig != self._receipts_file_sig:
+                needs_reload = True
+        if needs_reload:
+            self.reload_verified_receipts()
+        with self._receipt_lock:
+            rec = self._verified_receipts.get(entry.filename)
+        if rec is None or rec.get("sha256") != entry.sha256:
+            return False
+        dest = self._models_dir / entry.filename
+        try:
+            if not dest.is_file():
+                return False
+            st = dest.stat()
+        except OSError:
+            return False
+        return (
+            st.st_size > 0
+            and int(st.st_size) == rec.get("size")
+            and int(st.st_mtime_ns) == rec.get("mtime_ns")
+        )
+
+    def recommended_pack_status(self) -> tuple[int, int]:
+        """Return ``(installed_nonempty_count, total_pack_count)`` for the recommended pack."""
+        installed = 0
+        for mid in RECOMMENDED_PACK_MODEL_IDS:
+            entry = self._catalog.get(mid)
+            if entry is None:
+                continue
+            dest = self._models_dir / entry.filename
+            try:
+                if dest.is_file() and dest.stat().st_size > 0:
+                    installed += 1
+            except OSError:
+                continue
+        return (installed, len(RECOMMENDED_PACK_MODEL_IDS))
 
     def _load_persisted_custom_models(self) -> None:
         reg_path = self.custom_registry_path
@@ -1013,6 +1366,9 @@ class ModelManager:
             return
         if not isinstance(raw, list):
             return
+        builtin_ids = {e.model_id for e in BUILTIN_MODEL_CATALOG}
+        unloaded_ids: set[str] = set()
+        unloaded_filenames_lower: set[str] = set()
         for item in raw:
             if not isinstance(item, dict):
                 continue
@@ -1051,8 +1407,23 @@ class ModelManager:
                 )
             except (KeyError, TypeError, ValueError, MashupStudioError):
                 continue
+
+            # Never allow persisted custom entries to override built-in catalog IDs
+            # or collide (case-insensitively) with any already-loaded catalog filename.
+            fname_lower = entry.filename.lower()
+            if (
+                entry.model_id in builtin_ids
+                or entry.model_id in self._catalog
+                or entry.model_id in unloaded_ids
+                or fname_lower in unloaded_filenames_lower
+                or any(
+                    existing.filename.lower() == fname_lower for existing in self._catalog.values()
+                )
+            ):
+                continue
+
             try:
-                self._assert_entry_permitted(entry)
+                self.register_model(entry, overwrite=False)
             except LicenseComplianceError:
                 # Preserve valid opt-in custom entries (GPL_EXTERNAL_DATA / UNSTATED_VERIFY)
                 # that are only disabled in this session, without preserving hard-blocked entries.
@@ -1066,10 +1437,11 @@ class ModelManager:
                 except MashupStudioError:
                     continue
                 self._unloaded_custom_entries.append(dict(item))
+                unloaded_ids.add(entry.model_id)
+                unloaded_filenames_lower.add(fname_lower)
                 continue
             except MashupStudioError:
                 continue
-            self._catalog[entry.model_id] = entry
 
     def _save_persisted_custom_models(self) -> None:
         builtin_ids = {entry.model_id for entry in BUILTIN_MODEL_CATALOG}
@@ -1190,7 +1562,8 @@ class ModelManager:
             )
 
         self._assert_entry_permitted(entry)
-        if not overwrite and entry.model_id in self._catalog:
+        prev_entry = self._catalog.get(entry.model_id)
+        if not overwrite and prev_entry is not None:
             raise ContractValidationError(f"Model {entry.model_id!r} is already registered.")
         target_fname_lower = entry.filename.lower()
         for existing_id, existing_entry in self._catalog.items():
@@ -1203,6 +1576,14 @@ class ModelManager:
                     f"existing catalog model {existing_id!r} ({existing_entry.filename!r})."
                 )
         self._catalog[entry.model_id] = entry
+        if prev_entry is not None and (
+            prev_entry.filename != entry.filename or prev_entry.sha256 != entry.sha256
+        ):
+            if prev_entry.filename != entry.filename:
+                self._clear_verified_receipt(prev_entry.filename)
+                self._clear_verified_receipt(entry.filename, keep_if_sha256=entry.sha256)
+            else:
+                self._clear_verified_receipt(entry.filename, keep_if_sha256=entry.sha256)
         return entry
 
     def get_entry(self, model_id: str) -> ModelCatalogEntry:
@@ -1582,9 +1963,41 @@ class ModelManager:
         return (None, None, None)
 
     @staticmethod
-    def _fsync_path(path: Path) -> None:
-        with path.open("rb") as fh:
+    def _fsync_and_stat_path(path: Path) -> os.stat_result:
+        with path.open("r+b") as fh:
             os.fsync(fh.fileno())
+            return os.fstat(fh.fileno())
+
+    @staticmethod
+    def _fsync_hash_and_stat_path(
+        path: Path,
+        *,
+        chunk_bytes: int = _HASH_CHUNK_BYTES,
+    ) -> tuple[str, os.stat_result]:
+        """Fsync, stream-hash SHA-256, and ``os.fstat`` on one writable ``r+b`` descriptor."""
+        if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes <= 0:
+            raise ContractValidationError(
+                f"chunk_bytes must be a positive int, got {chunk_bytes!r}."
+            )
+        hasher = hashlib.sha256()
+        try:
+            with path.open("r+b") as fh:
+                os.fsync(fh.fileno())
+                while True:
+                    block = fh.read(chunk_bytes)
+                    if not block:
+                        break
+                    hasher.update(block)
+                stat_result = os.fstat(fh.fileno())
+        except OSError as err:
+            raise CacheIntegrityError(
+                f"Failed to fsync/read checkpoint file {path}: {err}"
+            ) from err
+        return validate_sha256(hasher.hexdigest(), field_name="sha256"), stat_result
+
+    @staticmethod
+    def _fsync_path(path: Path) -> None:
+        ModelManager._fsync_and_stat_path(path)
 
     def install_custom_onnx(
         self,
@@ -1781,6 +2194,7 @@ class ModelManager:
                     copied_bytes += len(block)
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
+                staged_stat = os.fstat(out_fh.fileno())
 
             if copied_bytes <= 0:
                 raise CacheIntegrityError(f"Local ONNX checkpoint {src} is empty (0 bytes).")
@@ -1817,8 +2231,32 @@ class ModelManager:
                     for raw in self._unloaded_custom_entries
                     if str(raw.get("model_id", "")) != resolved_id
                 ]
+            superseded_filenames: set[str] = set()
+            if prev_entry is not None and prev_entry.filename != entry.filename:
+                superseded_filenames.add(prev_entry.filename)
+            if overwrite:
+                for raw in prev_unloaded:
+                    if str(raw.get("model_id", "")) == resolved_id:
+                        old_raw_fname = raw.get("filename")
+                        if isinstance(old_raw_fname, str) and old_raw_fname != entry.filename:
+                            superseded_filenames.add(old_raw_fname)
+            for old_filename in superseded_filenames:
+                self._clear_verified_receipt(old_filename)
+                old_fname_lower = old_filename.lower()
+                still_referenced = any(
+                    e.filename.lower() == old_fname_lower for e in self._catalog.values()
+                ) or any(
+                    str(raw.get("filename", "")).lower() == old_fname_lower
+                    for raw in self._unloaded_custom_entries
+                )
+                if not still_referenced:
+                    old_path = self._models_dir / old_filename
+                    if old_path.parent == self._models_dir and old_path.suffix.lower() == ".onnx":
+                        with contextlib.suppress(OSError):
+                            old_path.unlink(missing_ok=True)
             if persist:
                 self._save_persisted_custom_models()
+            self._record_verified_receipt(entry, dest_path, stat_result=staged_stat)
             return InstalledModel(
                 entry=entry,
                 path=dest_path,
@@ -1890,18 +2328,20 @@ class ModelManager:
         self._models_dir.mkdir(parents=True, exist_ok=True)
 
         if not overwrite and dest_path.is_file():
-            if dest_path.stat().st_size > 0:
-                existing_digest = compute_streaming_sha256(dest_path)
+            existing_digest, existing_stat = _compute_streaming_sha256_with_stat(dest_path)
+            if existing_stat.st_size > 0:
                 if existing_digest == entry.sha256:
                     self._write_gpl_external_data_notice(entry, dest_path)
+                    self._record_verified_receipt(entry, dest_path, stat_result=existing_stat)
                     return InstalledModel(
                         entry=entry,
                         path=dest_path,
                         sha256=existing_digest,
-                        size_bytes=dest_path.stat().st_size,
+                        size_bytes=int(existing_stat.st_size),
                         required_credit=entry.attribution,
                         verified=True,
                     )
+                self._clear_verified_receipt(entry.filename)
                 self._quarantine_or_unlink(
                     dest_path,
                     filename=entry.filename,
@@ -1909,6 +2349,7 @@ class ModelManager:
                     quarantine=quarantine_corrupted,
                 )
             else:
+                self._clear_verified_receipt(entry.filename)
                 self._quarantine_or_unlink(
                     dest_path,
                     filename=entry.filename,
@@ -1951,7 +2392,19 @@ class ModelManager:
                     f"Downloaded checkpoint for {entry.model_id!r} is missing or empty (0 bytes)."
                 )
 
-            actual_digest = compute_streaming_sha256(tmp_path)
+            # Fsync, stream-hash SHA-256, and fstat from one writable "r+b" descriptor
+            # before os.replace (Windows-safe FlushFileBuffers + exact inode receipt).
+            actual_digest, staged_stat = self._fsync_hash_and_stat_path(tmp_path)
+            if staged_stat.st_size == 0:
+                self._quarantine_or_unlink(
+                    tmp_path,
+                    filename=entry.filename,
+                    actual_sha256=None,
+                    quarantine=quarantine_corrupted,
+                )
+                raise CacheIntegrityError(
+                    f"Downloaded checkpoint for {entry.model_id!r} is missing or empty (0 bytes)."
+                )
             if actual_digest != entry.sha256:
                 q_path = self._quarantine_or_unlink(
                     tmp_path,
@@ -1967,12 +2420,11 @@ class ModelManager:
                     f"expected {entry.sha256}, got {actual_digest}.{detail}"
                 )
 
-            # Flush checkpoint data to stable storage and publish required GPL-3.0 notice
-            # BEFORE atomically publishing dest_path.
-            self._fsync_path(tmp_path)
+            # Publish required GPL-3.0 notice BEFORE atomically publishing dest_path.
             written_notice = self._write_gpl_external_data_notice(entry, dest_path)
             os.replace(tmp_path, dest_path)
-            size_bytes = dest_path.stat().st_size
+            size_bytes = int(staged_stat.st_size)
+            self._record_verified_receipt(entry, dest_path, stat_result=staged_stat)
             return InstalledModel(
                 entry=entry,
                 path=dest_path,
@@ -1998,10 +2450,14 @@ class ModelManager:
         entry = self.get_entry(model_id)
         dest_path = self.checkpoint_path(model_id)
         if not dest_path.is_file():
+            self._clear_verified_receipt(entry.filename)
             raise CacheIntegrityError(
                 f"Model {entry.model_id!r} is not installed at expected path {dest_path}."
             )
-        if dest_path.stat().st_size == 0:
+
+        actual_digest, verified_stat = _compute_streaming_sha256_with_stat(dest_path)
+        if verified_stat.st_size == 0:
+            self._clear_verified_receipt(entry.filename)
             if remove_corrupted or quarantine_corrupted:
                 self._quarantine_or_unlink(
                     dest_path,
@@ -2013,8 +2469,8 @@ class ModelManager:
                 f"Installed checkpoint {dest_path} for {entry.model_id!r} is empty (0 bytes)."
             )
 
-        actual_digest = compute_streaming_sha256(dest_path)
         if actual_digest != entry.sha256:
+            self._clear_verified_receipt(entry.filename)
             q_path: Path | None = None
             if remove_corrupted or quarantine_corrupted:
                 q_path = self._quarantine_or_unlink(
@@ -2032,6 +2488,7 @@ class ModelManager:
                 f"SHA-256 mismatch for installed model {entry.model_id!r} ({dest_path}): "
                 f"expected {entry.sha256}, got {actual_digest}.{extra}"
             )
+        self._record_verified_receipt(entry, dest_path, stat_result=verified_stat)
         return dest_path
 
     def verify_all_installed(
@@ -2045,8 +2502,12 @@ class ModelManager:
         for entry in self.list_models():
             dest_path = self._models_dir / entry.filename
             if not dest_path.is_file():
+                self._clear_verified_receipt(entry.filename)
                 continue
-            if dest_path.stat().st_size == 0:
+
+            actual, verified_stat = _compute_streaming_sha256_with_stat(dest_path)
+            if verified_stat.st_size == 0:
+                self._clear_verified_receipt(entry.filename)
                 q_path = (
                     self._quarantine_or_unlink(
                         dest_path,
@@ -2069,8 +2530,8 @@ class ModelManager:
                 )
                 continue
 
-            actual = compute_streaming_sha256(dest_path)
             if actual == entry.sha256:
+                self._record_verified_receipt(entry, dest_path, stat_result=verified_stat)
                 results[entry.model_id] = ModelVerificationResult(
                     model_id=entry.model_id,
                     path=dest_path,
@@ -2080,6 +2541,7 @@ class ModelManager:
                     actual_sha256=actual,
                 )
             else:
+                self._clear_verified_receipt(entry.filename)
                 q_path = (
                     self._quarantine_or_unlink(
                         dest_path,

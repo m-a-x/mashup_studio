@@ -470,11 +470,14 @@ class TrackAnalysisStore:
             try:
                 yield conn
             except BaseException:
-                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint};")
-                conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                if conn.in_transaction:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint};")
+                    if conn.in_transaction:
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint};")
                 raise
             else:
-                conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                if conn.in_transaction:
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint};")
             finally:
                 self._savepoint_depth -= 1
             return
@@ -489,7 +492,12 @@ class TrackAnalysisStore:
             raise
         else:
             if conn.in_transaction:
-                conn.execute("COMMIT;")
+                try:
+                    conn.execute("COMMIT;")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
         finally:
             self._in_transaction = False
 

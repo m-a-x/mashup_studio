@@ -70,12 +70,88 @@ class _NullTextStream(io.StringIO):
         return False
 
 
+_REGISTERED_DLL_DIRECTORY_HANDLES: list[object] = []
+_REGISTERED_DLL_DIRECTORIES: set[str] = set()
+
+
+def _is_frozen_runtime() -> bool:
+    return bool(
+        getattr(sys, "frozen", False)
+        or getattr(sys, "_MEIPASS", None)
+        or "__compiled__" in globals()
+    )
+
+
 def ensure_stdio_streams() -> None:
     """Guarantee sys.stdout and sys.stderr are writable (safe for Windows --windowed builds)."""
     if sys.stdout is None:
         sys.stdout = _NullTextStream()
     if sys.stderr is None:
         sys.stderr = _NullTextStream()
+
+
+def configure_frozen_dll_search_paths() -> tuple[Path, ...]:
+    """Configure Windows DLL search paths on frozen builds before loading native libraries.
+
+    Prepends existing ``sys._MEIPASS``, ``Path(sys.executable).parent``, and their ``bin``
+    subdirectories to ``os.environ["PATH"]`` and registers them via ``os.add_dll_directory()``
+    (retaining the returned directory handles so Windows keeps them active for the process
+    lifetime). No-op on non-Windows or non-frozen runtimes.
+    """
+    platform_name: str = sys.platform
+    if platform_name != "win32" or not _is_frozen_runtime():
+        return ()
+
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, (str, Path)) and str(meipass).strip():
+        mp = Path(meipass)
+        candidates.extend((mp, mp / "bin"))
+
+    if sys.executable:
+        exe_dirs: list[Path] = [Path(sys.executable).parent]
+        with contextlib.suppress(OSError):
+            resolved_dir = Path(sys.executable).resolve().parent
+            if resolved_dir not in exe_dirs:
+                exe_dirs.append(resolved_dir)
+        for exe_dir in exe_dirs:
+            candidates.extend((exe_dir, exe_dir / "bin"))
+
+    existing_dirs: list[Path] = []
+    seen_keys: set[str] = set()
+    for cand in candidates:
+        key = os.path.normcase(str(cand))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        if cand.is_dir():
+            existing_dirs.append(cand)
+
+    if not existing_dirs:
+        return ()
+
+    prepend_strs = [str(d) for d in existing_dirs]
+    prepend_norm = {os.path.normcase(p) for p in prepend_strs}
+    current_path = os.environ.get("PATH", "")
+    tail_entries = [
+        entry
+        for entry in current_path.split(os.pathsep)
+        if entry and os.path.normcase(entry) not in prepend_norm
+    ]
+    os.environ["PATH"] = os.pathsep.join([*prepend_strs, *tail_entries])
+
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+    if callable(add_dll_dir):
+        for d in existing_dirs:
+            key = os.path.normcase(str(d))
+            if key in _REGISTERED_DLL_DIRECTORIES:
+                continue
+            with contextlib.suppress(OSError):
+                handle = add_dll_dir(str(d))
+                _REGISTERED_DLL_DIRECTORY_HANDLES.append(handle)
+                _REGISTERED_DLL_DIRECTORIES.add(key)
+
+    return tuple(existing_dirs)
 
 
 def _safe_write_stdout(text: str) -> None:
@@ -268,6 +344,7 @@ def launch_gui(
 ) -> int:
     """Launch the PySide6 + WebGPU :class:`MashupMainWindow` cleanly (lazy Qt import)."""
     ensure_stdio_streams()
+    configure_frozen_dll_search_paths()
     if (
         headless_check or (screenshot_path is not None and not has_interactive_display())
     ) and not os.environ.get("QT_QPA_PLATFORM", "").strip():
@@ -381,8 +458,9 @@ def launch_gui(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the Mashup Studio CLI / PySide6 desktop entry point."""
-    multiprocessing.freeze_support()
     ensure_stdio_streams()
+    configure_frozen_dll_search_paths()
+    multiprocessing.freeze_support()
     parser = build_parser()
     raw_args = list(argv) if argv is not None else None
     args = parser.parse_args(raw_args)
@@ -443,6 +521,7 @@ __all__ = [
     "APP_NAME",
     "PlatformDirectoryProvider",
     "build_parser",
+    "configure_frozen_dll_search_paths",
     "ensure_stdio_streams",
     "find_bundled_executable",
     "has_interactive_display",

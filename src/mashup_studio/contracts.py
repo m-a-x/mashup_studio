@@ -214,7 +214,7 @@ def tuning_offset_cents(
         )
     if reference_hz <= 0.0:
         raise ContractValidationError(f"reference_hz must be > 0, got {reference_hz}.")
-    return 1200.0 * math.log2(tuning_frequency_hz / reference_hz)
+    return 1200.0 * (math.log2(tuning_frequency_hz) - math.log2(reference_hz))
 
 
 def net_semitone_shift(
@@ -233,7 +233,9 @@ def net_semitone_shift(
     _require_finite_float(master_tuning_hz, "master_tuning_hz")
     if source_tuning_hz <= 0.0 or master_tuning_hz <= 0.0:
         raise ContractValidationError("Tuning frequencies must be strictly positive.")
-    return float(semitone_interval) + 12.0 * math.log2(master_tuning_hz / source_tuning_hz)
+    return float(semitone_interval) + 12.0 * (
+        math.log2(master_tuning_hz) - math.log2(source_tuning_hz)
+    )
 
 
 def tempo_speed_ratio(source_bpm: float, target_bpm: float) -> float:
@@ -810,8 +812,8 @@ class WarpAnchor:
 
 def _validate_monotonic_warp_anchors(anchors: tuple[WarpAnchor, ...], field_name: str) -> None:
     raw_anchors: object = anchors
-    if isinstance(raw_anchors, (str, bytes)) or not isinstance(raw_anchors, Sequence):
-        raise ContractValidationError(f"{field_name} must be a sequence of WarpAnchor.")
+    if not isinstance(raw_anchors, tuple):
+        raise ContractValidationError(f"{field_name} must be a tuple of WarpAnchor.")
     prev_source = -1
     prev_target = -1
     for idx, anchor in enumerate(anchors):
@@ -872,8 +874,8 @@ class BeatGrid:
         _require_bool(self.is_variable_tempo, "is_variable_tempo")
 
         raw_beats: object = self.beats
-        if isinstance(raw_beats, (str, bytes)) or not isinstance(raw_beats, Sequence):
-            raise ContractValidationError("beats must be a sequence of BeatMarker.")
+        if not isinstance(raw_beats, tuple):
+            raise ContractValidationError("beats must be a tuple of BeatMarker.")
         prev_time = -1.0
         prev_frame = -1
         prev_bar = -1
@@ -1008,18 +1010,16 @@ class StemSeparationParams:
         _require_bool(self.phase_exact_subtraction, "phase_exact_subtraction")
         _require_bool(self.bleed_gate_enabled, "bleed_gate_enabled")
         raw_extra: object = self.extra_options
-        if isinstance(raw_extra, (str, bytes)) or not isinstance(raw_extra, Sequence):
-            raise ContractValidationError("extra_options must be a sequence of (key, value) pairs.")
+        if not isinstance(raw_extra, tuple):
+            raise ContractValidationError("extra_options must be a tuple of (key, value) pairs.")
         seen_keys: set[str] = set()
         prev_key: str | None = None
         for idx, item in enumerate(self.extra_options):
             raw_item: object = item
-            if (
-                isinstance(raw_item, (str, bytes))
-                or not isinstance(raw_item, Sequence)
-                or len(raw_item) != 2
-            ):
-                raise ContractValidationError(f"extra_options[{idx}] must be a (key, value) pair.")
+            if not isinstance(raw_item, tuple) or len(raw_item) != 2:
+                raise ContractValidationError(
+                    f"extra_options[{idx}] must be a (key, value) tuple pair."
+                )
             key, val = raw_item[0], raw_item[1]
             _require_non_empty_str(key, f"extra_options[{idx}].key")
             if not isinstance(val, str):
@@ -1292,12 +1292,8 @@ class MipmapPyramidHeader:
                 f"< high ({self.high_crossover_hz}) < Nyquist ({nyquist_hz})."
             )
         raw_levels: object = self.levels
-        if (
-            isinstance(raw_levels, (str, bytes))
-            or not isinstance(raw_levels, Sequence)
-            or not self.levels
-        ):
-            raise ContractValidationError("levels must contain at least one MipmapLevelHeader.")
+        if not isinstance(raw_levels, tuple) or not self.levels:
+            raise ContractValidationError("levels must be a non-empty tuple of MipmapLevelHeader.")
 
         bytes_per_bucket = self.summary_channels * self.dtype.byte_width
         expected_offset = 0
@@ -1589,8 +1585,8 @@ class SourceTrackRef:
             )
 
         raw_phrases: object = self.phrases
-        if isinstance(raw_phrases, (str, bytes)) or not isinstance(raw_phrases, Sequence):
-            raise ContractValidationError("phrases must be a sequence of PhraseSegment.")
+        if not isinstance(raw_phrases, tuple):
+            raise ContractValidationError("phrases must be a tuple of PhraseSegment.")
         prev_end = 0
         prev_end_seconds = 0.0
         for idx, phrase in enumerate(self.phrases):
@@ -1618,15 +1614,13 @@ class SourceTrackRef:
 
 
 def _validate_increasing_beats(
-    points: Sequence[TempoAutomationPoint | GainEnvelopePoint | IsolatorEnvelopePoint],
+    points: tuple[TempoAutomationPoint | GainEnvelopePoint | IsolatorEnvelopePoint, ...],
     field_name: str,
     expected_type: type[TempoAutomationPoint | GainEnvelopePoint | IsolatorEnvelopePoint],
 ) -> None:
     raw_points: object = points
-    if isinstance(raw_points, (str, bytes)) or not isinstance(raw_points, Sequence):
-        raise ContractValidationError(
-            f"{field_name} must be a sequence of {expected_type.__name__}."
-        )
+    if not isinstance(raw_points, tuple):
+        raise ContractValidationError(f"{field_name} must be a tuple of {expected_type.__name__}.")
     prev = -1.0
     for idx, point in enumerate(points):
         if not isinstance(point, expected_type):
@@ -1758,8 +1752,8 @@ class MashupProjectManifest:
         _validate_increasing_beats(self.tempo_automation, "tempo_automation", TempoAutomationPoint)
 
         raw_tracks: object = self.tracks
-        if isinstance(raw_tracks, (str, bytes)) or not isinstance(raw_tracks, Sequence):
-            raise ContractValidationError("tracks must be a sequence of SourceTrackRef.")
+        if not isinstance(raw_tracks, tuple):
+            raise ContractValidationError("tracks must be a tuple of SourceTrackRef.")
         tracks_by_id: dict[str, SourceTrackRef] = {}
         for idx, track in enumerate(self.tracks):
             if not isinstance(track, SourceTrackRef):
@@ -1771,8 +1765,8 @@ class MashupProjectManifest:
             tracks_by_id[track.track_id] = track
 
         raw_clips: object = self.clips
-        if isinstance(raw_clips, (str, bytes)) or not isinstance(raw_clips, Sequence):
-            raise ContractValidationError("clips must be a sequence of StemClip.")
+        if not isinstance(raw_clips, tuple):
+            raise ContractValidationError("clips must be a tuple of StemClip.")
         seen_clip_ids: set[str] = set()
         for idx, clip in enumerate(self.clips):
             if not isinstance(clip, StemClip):
@@ -1809,8 +1803,8 @@ class MashupProjectManifest:
                 )
 
         raw_cues: object = self.cue_markers
-        if isinstance(raw_cues, (str, bytes)) or not isinstance(raw_cues, Sequence):
-            raise ContractValidationError("cue_markers must be a sequence of CueMarker.")
+        if not isinstance(raw_cues, tuple):
+            raise ContractValidationError("cue_markers must be a tuple of CueMarker.")
         seen_cue_ids: set[str] = set()
         for idx, cue in enumerate(self.cue_markers):
             if not isinstance(cue, CueMarker):

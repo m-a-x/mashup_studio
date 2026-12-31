@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import plistlib
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -828,3 +829,458 @@ class TestGoal2SliceAPackagingHardening:
         )
         assert "--noinclude-dlls=libreadline*.dylib" in mac_plan.command
         assert mac_plan.excluded_native_libs == ("libreadline*.dylib",)
+
+
+def _build_synthetic_pe(
+    imported_dlls: tuple[str, ...],
+    *,
+    pe32_plus: bool = True,
+    delay_dlls: tuple[str, ...] = (),
+) -> bytes:
+    """Build a minimal valid PE32/PE32+ image with standard & optional delay import tables."""
+    e_lfanew = 0x80
+    opt_magic = 0x20B if pe32_plus else 0x10B
+    dd_rel = 112 if pe32_plus else 96
+    num_dirs = 16
+    opt_size = dd_rel + num_dirs * 8
+    sec_off = e_lfanew + 4 + 20 + opt_size
+    rdata_raw_off = 0x200
+    rdata_rva = 0x2000
+
+    # Assemble .rdata payload: [import descriptors][delay descriptors][null-terminated DLL strings]
+    imp_desc_size = (len(imported_dlls) + 1) * 20 if imported_dlls else 0
+    delay_desc_size = (len(delay_dlls) + 1) * 32 if delay_dlls else 0
+    strings_rel = imp_desc_size + delay_desc_size
+
+    string_blob = bytearray()
+    imp_name_rvas: list[int] = []
+    for name in imported_dlls:
+        imp_name_rvas.append(rdata_rva + strings_rel + len(string_blob))
+        string_blob.extend(name.encode("ascii") + b"\x00")
+    delay_name_rvas: list[int] = []
+    for name in delay_dlls:
+        delay_name_rvas.append(rdata_rva + strings_rel + len(string_blob))
+        string_blob.extend(name.encode("ascii") + b"\x00")
+
+    rdata = bytearray()
+    if imported_dlls:
+        for name_rva in imp_name_rvas:
+            rdata.extend(struct.pack("<IIIII", 0, 0, 0, name_rva, 0))
+        rdata.extend(b"\x00" * 20)
+    if delay_dlls:
+        for name_rva in delay_name_rvas:
+            # grAttrs=1 (dlattrRva) -> name_rva is an RVA
+            rdata.extend(struct.pack("<IIIIIIII", 1, name_rva, 0, 0, 0, 0, 0, 0))
+        rdata.extend(b"\x00" * 32)
+    rdata.extend(string_blob)
+
+    image = bytearray(rdata_raw_off + len(rdata))
+    # DOS header
+    image[0:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, e_lfanew)
+    # PE signature + COFF header
+    image[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    machine = 0x8664 if pe32_plus else 0x014C
+    struct.pack_into("<HHIIIHH", image, e_lfanew + 4, machine, 1, 0, 0, 0, opt_size, 0x0002)
+    # Optional header magic + NumberOfRvaAndSizes + data directories
+    opt_off = e_lfanew + 24
+    struct.pack_into("<H", image, opt_off, opt_magic)
+    struct.pack_into("<I", image, opt_off + dd_rel - 4, num_dirs)
+    if imported_dlls:
+        struct.pack_into("<II", image, opt_off + dd_rel + 1 * 8, rdata_rva, imp_desc_size)
+    if delay_dlls:
+        struct.pack_into(
+            "<II", image, opt_off + dd_rel + 13 * 8, rdata_rva + imp_desc_size, delay_desc_size
+        )
+    # Single .rdata section header (40 bytes)
+    struct.pack_into(
+        "<8sIIII",
+        image,
+        sec_off,
+        b".rdata\x00\x00",
+        len(rdata),
+        rdata_rva,
+        len(rdata),
+        rdata_raw_off,
+    )
+    image[rdata_raw_off : rdata_raw_off + len(rdata)] = rdata
+    return bytes(image)
+
+
+class TestGoal2RemediationSliceAPackaging:
+    def test_wgpu_native_and_unix_shared_deps_bundled_on_linux(self, tmp_path: Path) -> None:
+        mod = _load_build_dist_module()
+        nuitka_plan = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.NUITKA,
+            target_platform=mod.TargetPlatform.LINUX,
+            output_dir=tmp_path / "dist_nuitka",
+        )
+        pyi_plan = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.PYINSTALLER_ONEDIR,
+            target_platform=mod.TargetPlatform.LINUX,
+            output_dir=tmp_path / "dist_pyi",
+        )
+
+        # Defect 1: libwgpu_native.so bundled into wgpu/resources for BOTH Nuitka & PyInstaller
+        assert any(
+            arg.startswith("--include-data-files=")
+            and arg.endswith("=wgpu/resources/libwgpu_native.so")
+            for arg in nuitka_plan.command
+        )
+        assert any(
+            arg.startswith("--add-binary=")
+            and "libwgpu_native.so" in arg
+            and arg.endswith(":wgpu/resources")
+            for arg in pyi_plan.command
+        )
+
+        # Defect 8: exact DT_NEEDED SONAMEs of libsndfile/libportaudio/libpulse-simple/wgpu bundled
+        bundled_names = {Path(p).name for p in nuitka_plan.bundled_binaries}
+        assert "libwgpu_native.so" in bundled_names
+        assert "libasound.so.2" in bundled_names
+        assert "libvorbis.so.0.4.9" in bundled_names
+        assert "libvorbisenc.so.2.0.12" in bundled_names
+
+        # macOS synthetic prefix bundles libwgpu_native.dylib into wgpu/resources
+        mac_env = tmp_path / "mac_env"
+        (mac_env / "lib").mkdir(parents=True)
+        (mac_env / "lib" / "libwgpu_native.dylib").write_bytes(b"macho-wgpu")
+        mac_nuitka = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.NUITKA,
+            target_platform=mod.TargetPlatform.MACOS,
+            output_dir=tmp_path / "dist_mac_nuitka",
+            installed_packages=["PySide6"],
+            env_prefix=mac_env,
+        )
+        mac_pyi = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.PYINSTALLER_ONEDIR,
+            target_platform=mod.TargetPlatform.MACOS,
+            output_dir=tmp_path / "dist_mac_pyi",
+            installed_packages=["PySide6"],
+            env_prefix=mac_env,
+        )
+        assert any(
+            arg.endswith("=wgpu/resources/libwgpu_native.dylib") for arg in mac_nuitka.command
+        )
+        assert any(
+            "libwgpu_native.dylib" in arg and arg.endswith(":wgpu/resources")
+            for arg in mac_pyi.command
+        )
+
+    def test_windows_pe_parser_transitive_dll_tracer_sndfile_and_wgpu(self, tmp_path: Path) -> None:
+        mod = _load_build_dist_module()
+
+        # Direct unit tests for PE32+, PE32, delay imports, and invalid/truncated files
+        pe64 = tmp_path / "sample64.exe"
+        pe64.write_bytes(
+            _build_synthetic_pe(
+                ("KERNEL32.dll", "avcodec-61.dll", "zlib.dll"),
+                pe32_plus=True,
+                delay_dlls=("libwinpthread-1.dll",),
+            )
+        )
+        assert mod._parse_pe_imported_dlls(pe64) == (
+            "KERNEL32.dll",
+            "avcodec-61.dll",
+            "zlib.dll",
+            "libwinpthread-1.dll",
+        )
+
+        pe32 = tmp_path / "sample32.dll"
+        pe32.write_bytes(_build_synthetic_pe(("USER32.dll", "FLAC.dll"), pe32_plus=False))
+        assert mod._parse_pe_imported_dlls(pe32) == ("USER32.dll", "FLAC.dll")
+
+        bad_pe = tmp_path / "not_a_pe.bin"
+        bad_pe.write_bytes(b"NOT-PE-DATA")
+        assert mod._parse_pe_imported_dlls(bad_pe) == ()
+        trunc_pe = tmp_path / "trunc.exe"
+        trunc_pe.write_bytes(b"MZ" + b"\x00" * 10)
+        assert mod._parse_pe_imported_dlls(trunc_pe) == ()
+
+        # Build a realistic synthetic Windows conda-forge prefix with PE import graphs
+        win_env = tmp_path / "win_env"
+        win_bin = win_env / "Library" / "bin"
+        win_bin.mkdir(parents=True)
+
+        (win_bin / "ffmpeg.exe").write_bytes(
+            _build_synthetic_pe(("KERNEL32.dll", "avcodec-61.dll"))
+        )
+        (win_bin / "avcodec-61.dll").write_bytes(
+            _build_synthetic_pe(("KERNEL32.dll", "custom_codec_dep.dll"))
+        )
+        (win_bin / "custom_codec_dep.dll").write_bytes(
+            _build_synthetic_pe(("KERNEL32.dll", "transitive_zlib.dll"))
+        )
+        (win_bin / "transitive_zlib.dll").write_bytes(_build_synthetic_pe(("KERNEL32.dll",)))
+        (win_bin / "sndfile.dll").write_bytes(
+            _build_synthetic_pe(("KERNEL32.dll", "custom_snd_dep.dll"))
+        )
+        (win_bin / "custom_snd_dep.dll").write_bytes(_build_synthetic_pe(("KERNEL32.dll",)))
+        (win_bin / "portaudio_x64.dll").write_bytes(
+            _build_synthetic_pe(("KERNEL32.dll", "custom_pa_dep.dll"))
+        )
+        (win_bin / "custom_pa_dep.dll").write_bytes(_build_synthetic_pe(("KERNEL32.dll",)))
+        (win_bin / "wgpu_native.dll").write_bytes(
+            _build_synthetic_pe(("d3d12.dll", "custom_wgpu_dep.dll"))
+        )
+        (win_bin / "custom_wgpu_dep.dll").write_bytes(_build_synthetic_pe(("KERNEL32.dll",)))
+
+        win_nuitka = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.NUITKA,
+            target_platform=mod.TargetPlatform.WINDOWS,
+            output_dir=tmp_path / "dist_win_nuitka",
+            installed_packages=["PySide6"],
+            env_prefix=win_env,
+        )
+        win_pyi = mod.build_distribution_plan(
+            backend=mod.PackagingBackend.PYINSTALLER_ONEDIR,
+            target_platform=mod.TargetPlatform.WINDOWS,
+            output_dir=tmp_path / "dist_win_pyi",
+            installed_packages=["PySide6"],
+            env_prefix=win_env,
+        )
+
+        # Transitive non-system conda-forge DLLs are bundled into bin/; system DLLs are excluded
+        for expected_dep in (
+            "custom_codec_dep.dll",
+            "transitive_zlib.dll",
+            "custom_snd_dep.dll",
+            "custom_pa_dep.dll",
+            "custom_wgpu_dep.dll",
+        ):
+            assert any(arg.endswith(f"=bin/{expected_dep}") for arg in win_nuitka.command), (
+                f"Missing {expected_dep} in Nuitka Windows plan"
+            )
+            assert any(expected_dep in arg and arg.endswith(";bin") for arg in win_pyi.command), (
+                f"Missing {expected_dep} in PyInstaller Windows plan"
+            )
+        assert not any("KERNEL32.dll" in arg for arg in win_nuitka.command)
+        assert not any("d3d12.dll" in arg for arg in win_nuitka.command)
+
+        # Defect 1 (Windows): wgpu_native.dll bundled into wgpu/resources
+        assert any(arg.endswith("=wgpu/resources/wgpu_native.dll") for arg in win_nuitka.command)
+        assert any(
+            "wgpu_native.dll" in arg and arg.endswith(";wgpu/resources") for arg in win_pyi.command
+        )
+
+        # Defect 3 (Windows soundfile): sndfile.dll in root, bin/, libsndfile.dll, _soundfile_data
+        assert any(arg.endswith("=sndfile.dll") for arg in win_nuitka.command)
+        assert any(arg.endswith("=bin/sndfile.dll") for arg in win_nuitka.command)
+        assert any(arg.endswith("=libsndfile.dll") for arg in win_nuitka.command)
+        assert any(
+            arg.endswith("=_soundfile_data/libsndfile_x64.dll") for arg in win_nuitka.command
+        )
+        assert any("sndfile.dll" in arg and arg.endswith(";.") for arg in win_pyi.command)
+        assert any("sndfile.dll" in arg and arg.endswith(";bin") for arg in win_pyi.command)
+
+        # Track-B enforcement: PE importing banned library (even if absent on disk) fails loudly
+        banned_pe = win_bin / "bad_ffmpeg.exe"
+        banned_pe.write_bytes(_build_synthetic_pe(("KERNEL32.dll", "libx264-164.dll")))
+        with pytest.raises(mod.TrackBComplianceError, match="libx264"):
+            mod._trace_windows_pe_deps(banned_pe, env_bin_dir=win_bin)
+
+    def test_build_distribution_plan_audits_env_prefix_conda_meta(self, tmp_path: Path) -> None:
+        """Defect 16: build_distribution_plan forwards env_prefix/conda-meta to Track-B audit."""
+        mod = _load_build_dist_module()
+        bad_env = tmp_path / "gpl_env"
+        conda_meta = bad_env / "conda-meta"
+        conda_meta.mkdir(parents=True)
+        (conda_meta / "ffmpeg-7.0-gpl_0.json").write_text(
+            json.dumps({"name": "ffmpeg", "build": "gpl_0", "license": "GPL-3.0-only"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(mod.TrackBComplianceError, match="ffmpeg"):
+            mod.build_distribution_plan(
+                backend=mod.PackagingBackend.NUITKA,
+                target_platform=mod.TargetPlatform.LINUX,
+                output_dir=tmp_path / "dist",
+                installed_packages=["PySide6"],
+                env_prefix=bad_env,
+            )
+
+    def test_macos_sign_script_single_depth_pass_signs_framework_inside_plugin_and_helper_first(
+        self, tmp_path: Path
+    ) -> None:
+        """Defect 17: merged -depth loop signs nested .framework inside .plugin/.app bottom-up."""
+        fake_app = tmp_path / "Mashup Studio.app"
+        # Case A: helper .app inside .framework
+        helper_in_fw = (
+            fake_app / "Contents" / "Frameworks" / "Outer.framework" / "Helpers" / "InnerHelper.app"
+        )
+        # Case B: .framework inside .plugin AND .framework inside nested .app
+        fw_in_plugin = (
+            fake_app
+            / "Contents"
+            / "PlugIns"
+            / "AudioHost.plugin"
+            / "Contents"
+            / "Frameworks"
+            / "InnerLib.framework"
+        )
+        fw_in_helper = (
+            fake_app
+            / "Contents"
+            / "PlugIns"
+            / "SubHelper.app"
+            / "Contents"
+            / "Frameworks"
+            / "SubLib.framework"
+        )
+        xpc_bundle = fake_app / "Contents" / "XPCServices" / "Worker.xpc"
+        for d in (helper_in_fw, fw_in_plugin, fw_in_helper, xpc_bundle):
+            d.mkdir(parents=True)
+
+        dry = subprocess.run(
+            [
+                "bash",
+                str(SIGN_SCRIPT_PATH),
+                "--dry-run",
+                str(fake_app),
+                str(tmp_path / "out.dmg"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry.returncode == 0, dry.stderr
+        lines = [
+            line
+            for line in dry.stdout.splitlines()
+            if line.startswith("[dry-run] codesign --force ")
+        ]
+
+        def _find_line(suffix: str) -> tuple[int, str]:
+            matches = [(i, ln) for i, ln in enumerate(lines) if ln.endswith(suffix)]
+            assert len(matches) == 1, f"Expected 1 codesign line ending with {suffix!r}: {matches}"
+            return matches[0]
+
+        idx_helper_in_fw, ln_helper_in_fw = _find_line("InnerHelper.app")
+        idx_outer_fw, ln_outer_fw = _find_line("Outer.framework")
+        idx_fw_in_plugin, ln_fw_in_plugin = _find_line("InnerLib.framework")
+        idx_plugin, ln_plugin = _find_line("AudioHost.plugin")
+        idx_fw_in_helper, ln_fw_in_helper = _find_line("SubLib.framework")
+        idx_sub_helper, ln_sub_helper = _find_line("SubHelper.app")
+        _idx_xpc, ln_xpc = _find_line("Worker.xpc")
+
+        # Strict bottom-up order for BOTH nesting directions
+        assert idx_helper_in_fw < idx_outer_fw
+        assert idx_fw_in_plugin < idx_plugin
+        assert idx_fw_in_helper < idx_sub_helper
+
+        # Entitlements ONLY on .app and .xpc; NEVER on .framework or .plugin
+        assert "--entitlements" in ln_helper_in_fw
+        assert "--entitlements" in ln_sub_helper
+        assert "--entitlements" in ln_xpc
+        assert "--entitlements" not in ln_outer_fw
+        assert "--entitlements" not in ln_fw_in_plugin
+        assert "--entitlements" not in ln_plugin
+        assert "--entitlements" not in ln_fw_in_helper
+
+    def test_pass2_slice_a_frozen_startup_order_before_freeze_support(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Pass-2 Slice A #2: stdio & DLL search paths initialize BEFORE freeze_support()."""
+        import multiprocessing
+        import runpy
+
+        import mashup_studio.app as app_mod
+
+        # 1. Verify mashup_studio.app.main() initializes stdio + DLL paths before freeze_support()
+        app_order: list[str] = []
+
+        def _app_stdio() -> None:
+            app_order.append("ensure_stdio_streams")
+
+        def _app_dlls() -> tuple[Path, ...]:
+            app_order.append("configure_frozen_dll_search_paths")
+            return ()
+
+        def _app_freeze_exit() -> None:
+            app_order.append("freeze_support")
+            raise SystemExit(0)
+
+        monkeypatch.setattr(app_mod, "ensure_stdio_streams", _app_stdio)
+        monkeypatch.setattr(app_mod, "configure_frozen_dll_search_paths", _app_dlls)
+        monkeypatch.setattr(multiprocessing, "freeze_support", _app_freeze_exit)
+
+        with pytest.raises(SystemExit) as exc_info:
+            app_mod.main([])
+        assert exc_info.value.code == 0
+        assert app_order == [
+            "ensure_stdio_streams",
+            "configure_frozen_dll_search_paths",
+            "freeze_support",
+        ]
+
+        # 2. Verify __main__.py initializes stdio + DLL paths before freeze_support()
+        main_order: list[str] = []
+
+        def _main_stdio() -> None:
+            main_order.append("ensure_stdio_streams")
+
+        def _main_dlls() -> tuple[Path, ...]:
+            main_order.append("configure_frozen_dll_search_paths")
+            return ()
+
+        def _main_freeze_exit() -> None:
+            main_order.append("freeze_support")
+            raise SystemExit(0)
+
+        def _unexpected_main(_argv: object = None) -> int:
+            main_order.append("main")
+            return 0
+
+        monkeypatch.setattr(app_mod, "ensure_stdio_streams", _main_stdio)
+        monkeypatch.setattr(app_mod, "configure_frozen_dll_search_paths", _main_dlls)
+        monkeypatch.setattr(app_mod, "main", _unexpected_main)
+        monkeypatch.setattr(multiprocessing, "freeze_support", _main_freeze_exit)
+
+        main_py = REPO_ROOT / "src" / "mashup_studio" / "__main__.py"
+        with pytest.raises(SystemExit) as exc_info:
+            runpy.run_path(str(main_py), run_name="__main__")
+        assert exc_info.value.code == 0
+        assert main_order == [
+            "ensure_stdio_streams",
+            "configure_frozen_dll_search_paths",
+            "freeze_support",
+        ]
+
+    @pytest.mark.parametrize(
+        "banned_dll",
+        [
+            "x264.dll",
+            "X264-164.DLL",
+            "x265.dll",
+            "rubberband.dll",
+            "essentia.dll",
+            "readline.dll",
+            "libx264-164.dll",
+        ],
+    )
+    def test_pass2_slice_a_audit_dist_catches_unprefixed_windows_copyleft_dlls(
+        self,
+        banned_dll: str,
+        tmp_path: Path,
+    ) -> None:
+        """Pass-2 Slice A #3: _audit_dist_native_libs catches unprefixed copyleft Windows DLLs."""
+        mod = _load_build_dist_module()
+        dist_dir = tmp_path / "dist_win"
+        bin_dir = dist_dir / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / banned_dll).write_bytes(b"MZ-fake-dll")
+
+        with pytest.raises(mod.TrackBComplianceError, match=banned_dll):
+            mod.audit_track_b_packages(["PySide6"], dist_dir=dist_dir)
+
+    def test_pass2_slice_a_audit_dist_allows_cpython_readline_so_on_unix(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Non-DLL Unix files keep BANNED_NATIVE_LIB_PREFIXES so CPython readline*.so passes."""
+        mod = _load_build_dist_module()
+        dist_dir = tmp_path / "dist_linux"
+        dist_dir.mkdir()
+        (dist_dir / "readline.cpython-313-x86_64-linux-gnu.so").write_bytes(b"fake-elf")
+
+        mod.audit_track_b_packages(["PySide6"], dist_dir=dist_dir)

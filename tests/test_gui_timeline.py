@@ -3442,3 +3442,558 @@ def test_pass4_bipolar_slider_secondary_button_and_middle_button_escape(
         slider.close()
         slider.deleteLater()
         qt_app.processEvents()
+
+
+def test_goal1_command_palette_category_chips_and_empty_nav_safety(
+    qt_app: QtWidgets.QApplication,
+) -> None:
+    """Verify Command Palette category filter chips, Tab cycling, and empty-match arrow safety."""
+    from mashup_studio.gui_widgets import CommandPaletteItem, StudioCommandPaletteDialog
+
+    ran: list[str] = []
+    cmds = (
+        CommandPaletteItem("cmd.play", "Play Mashup", "Transport", lambda: ran.append("play")),
+        CommandPaletteItem("cmd.split", "Split Key", "Harmony", lambda: ran.append("split")),
+        CommandPaletteItem("cmd.zoom", "Zoom Fit", "Timeline", lambda: ran.append("zoom")),
+    )
+    dlg = StudioCommandPaletteDialog(cmds)
+    try:
+        assert dlg.active_category == "All"
+        assert len(dlg.visible_command_ids()) == 3
+
+        # Tab cycles category filter chip from All -> Transport -> Harmony
+        dlg.eventFilter(
+            dlg.search_edit,
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Tab,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert dlg.active_category == "Transport"
+        assert dlg.visible_command_ids() == ("cmd.play",)
+
+        # Empty match query: Down/Up arrows never raise IndexError
+        dlg.search_edit.setText("zzzz_nonexistent_command")
+        qt_app.processEvents()
+        assert dlg.visible_command_ids() == ()
+        dlg.eventFilter(
+            dlg.search_edit,
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Down,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        dlg.eventFilter(
+            dlg.search_edit,
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Up,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert dlg.execute_selected() is False
+        assert ran == []
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qt_app.processEvents()
+
+
+def test_goal2_slice_c_isolator_curve_backtab_and_catalog_set_manager(
+    qt_app: QtWidgets.QApplication,
+    tmp_path: Path,
+) -> None:
+    """Goal 2 Slice C (#1, #3 standalone, #6, #8, #15): EQ curve guards, Backtab, set_manager."""
+    from mashup_studio.gui_models import ModelCatalogTableModel
+    from mashup_studio.gui_widgets import (
+        CommandPaletteItem,
+        IsolatorCurveWidget,
+        StudioCommandPaletteDialog,
+    )
+    from mashup_studio.model_manager import (
+        RECOMMENDED_PACK_MODEL_IDS,
+        ModelManager,
+        ModelVerificationResult,
+    )
+
+    # ---- #1, #3 standalone, #6: IsolatorCurveWidget drag cancellation & safety ----
+    curve = IsolatorCurveWidget()
+    curve.resize(200, 120)
+    curve.show()
+    qt_app.processEvents()
+    try:
+        finished_count = 0
+        cancelled_count = 0
+        kill_toggles: list[str] = []
+        gain_changes: list[tuple[str, float, bool]] = []
+
+        def _on_fin() -> None:
+            nonlocal finished_count
+            finished_count += 1
+
+        def _on_can() -> None:
+            nonlocal cancelled_count
+            cancelled_count += 1
+
+        def _on_gain(band: str, db: float, commit: bool) -> None:
+            gain_changes.append((band, db, commit))
+            iso_cur = curve.isolator
+            if band == "low":
+                curve.set_isolator(
+                    replace(
+                        iso_cur,
+                        low_gain_db=db,
+                        low_kill=False if (commit or abs(db) > 0.0) else iso_cur.low_kill,
+                    ),
+                    has_clip=True,
+                )
+
+        def _on_kill(band: str) -> None:
+            kill_toggles.append(band)
+            iso_cur = curve.isolator
+            if band == "low":
+                curve.set_isolator(replace(iso_cur, low_kill=not iso_cur.low_kill), has_clip=True)
+
+        curve.band_drag_finished.connect(_on_fin)
+        curve.band_drag_cancelled.connect(_on_can)
+        curve.band_gain_changed.connect(_on_gain)
+        curve.band_kill_toggled.connect(_on_kill)
+
+        def _drag_band() -> str | None:
+            return curve.active_drag_band
+
+        def _iso() -> IsolatorSettings:
+            return curve.isolator
+
+        start_iso = IsolatorSettings(low_gain_db=-3.0, low_kill=True)
+        curve.set_isolator(start_iso, has_clip=True)
+        low_pt = next(s[6] for s in curve._band_node_specs(curve._plot_rect()) if s[0] == "low")
+
+        # Start left-button drag on killed Low band
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt,
+                low_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _drag_band() == "low"
+
+        # #6: Right-click during active drag must be ignored (zero kill_toggled emissions!)
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt,
+                low_pt,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert kill_toggles == []
+        assert _drag_band() == "low"
+
+        # Drag upward -> clears kill & changes gain
+        up_pt = QtCore.QPointF(low_pt.x(), low_pt.y() - 20.0)
+        curve.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                up_pt,
+                up_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _iso().low_kill is False
+        assert _iso().low_gain_db != -3.0
+
+        # #3 standalone: Escape restores BOTH initial dB AND initial Full-Kill, emits cancelled only
+        curve.keyPressEvent(
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _drag_band() is None
+        assert cancelled_count == 1
+        assert finished_count == 0
+        assert _iso().low_gain_db == pytest.approx(-3.0, abs=1e-4)
+        assert _iso().low_kill is True
+
+        # #1: set_isolator(..., has_clip=False) mid-drag emits band_drag_finished & clears drag
+        low_pt2 = next(s[6] for s in curve._band_node_specs(curve._plot_rect()) if s[0] == "low")
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt2,
+                low_pt2,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _drag_band() == "low"
+        curve.set_isolator(IsolatorSettings(), has_clip=False)
+        assert _drag_band() is None
+        assert finished_count == 1
+
+        # #1: changeEvent (disable) mid-drag emits band_drag_finished
+        curve.set_isolator(IsolatorSettings(), has_clip=True)
+        low_pt3 = next(s[6] for s in curve._band_node_specs(curve._plot_rect()) if s[0] == "low")
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt3,
+                low_pt3,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _drag_band() == "low"
+        curve.setEnabled(False)
+        qt_app.processEvents()
+        assert _drag_band() is None
+        assert finished_count == 2
+        curve.setEnabled(True)
+
+        # #1: hideEvent mid-drag emits band_drag_finished
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt3,
+                low_pt3,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _drag_band() == "low"
+        curve.hide()
+        qt_app.processEvents()
+        assert _drag_band() is None
+        assert finished_count == 3
+
+        # #1: cancel_active_drag(emit_finished=False) suppresses finish emission
+        curve.show()
+        qt_app.processEvents()
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt3,
+                low_pt3,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        curve.cancel_active_drag(emit_finished=False)
+        assert _drag_band() is None
+        assert finished_count == 3
+    finally:
+        curve.close()
+        curve.deleteLater()
+        qt_app.processEvents()
+
+    # ---- #8: StudioCommandPaletteDialog Key_Backtab cycles categories backward ----
+    cmds = (
+        CommandPaletteItem("cmd.play", "Play Mashup", "Transport", lambda: None),
+        CommandPaletteItem("cmd.split", "Split Key", "Harmony", lambda: None),
+        CommandPaletteItem("cmd.zoom", "Zoom Fit", "Timeline", lambda: None),
+    )
+    dlg = StudioCommandPaletteDialog(cmds)
+    try:
+        assert dlg.active_category == "All"
+        # Key_Backtab (as emitted by Qt on real desktops for Shift+Tab) wraps All -> Timeline
+        assert (
+            dlg.eventFilter(
+                dlg.search_edit,
+                QtGui.QKeyEvent(
+                    QtCore.QEvent.Type.KeyPress,
+                    QtCore.Qt.Key.Key_Backtab,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+            is True
+        )
+        assert dlg.active_category == "Timeline"
+        # Shift+Key_Tab also cycles backward Timeline -> Harmony
+        assert (
+            dlg.eventFilter(
+                dlg.search_edit,
+                QtGui.QKeyEvent(
+                    QtCore.QEvent.Type.KeyPress,
+                    QtCore.Qt.Key.Key_Tab,
+                    QtCore.Qt.KeyboardModifier.ShiftModifier,
+                ),
+            )
+            is True
+        )
+        assert dlg.active_category == "Harmony"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qt_app.processEvents()
+
+    # ---- #15: ModelCatalogTableModel.set_manager clears caches on models_dir change ----
+    dir_a = tmp_path / "models_a"
+    dir_b = tmp_path / "models_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    mgr_a = ModelManager(models_dir=dir_a)
+    mgr_b = ModelManager(models_dir=dir_b)
+    cat_model = ModelCatalogTableModel(mgr_a)
+    target_mid = RECOMMENDED_PACK_MODEL_IDS[0]
+    cat_model.mark_model_status(
+        target_mid,
+        ModelStatusKind.CORRUPTED,
+        result=ModelVerificationResult(
+            model_id=target_mid,
+            path=dir_a / "fake.onnx",
+            installed=False,
+            expected_sha256="0" * 64,
+            actual_sha256="f" * 64,
+            verified=False,
+            quarantined_path=dir_a / "fake.onnx.corrupted",
+        ),
+    )
+    assert cat_model.status_for_model(target_mid) is ModelStatusKind.CORRUPTED
+    cat_model.set_manager(mgr_b)
+    assert cat_model.status_for_model(target_mid) is ModelStatusKind.NOT_INSTALLED
+    assert cat_model._results == {}
+    assert cat_model._verified_fingerprints == {}
+
+
+def test_pass2_slice_c_catalog_clear_minimap_solo_and_palette_focus(
+    qt_app: QtWidgets.QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify Pass-2 Slice C fixes #3, #5, and #6 (stale error clear, minimap solo, palette)."""
+    from mashup_studio.gui_models import ModelCatalogTableModel
+    from mashup_studio.gui_widgets import (
+        CommandPaletteItem,
+        StudioCommandPaletteDialog,
+        TimelineMinimapBar,
+    )
+    from mashup_studio.model_manager import (
+        RECOMMENDED_PACK_MODEL_IDS,
+        ModelManager,
+        ModelVerificationResult,
+    )
+
+    # ---- #3: mark_model_status(..., result=None) clears stale error unless CORRUPTED ----
+    models_dir = tmp_path / "models_clear_err"
+    models_dir.mkdir()
+    mgr = ModelManager(models_dir=models_dir)
+    cat_model = ModelCatalogTableModel(mgr)
+    mid = RECOMMENDED_PACK_MODEL_IDS[0]
+    row = cat_model.row_for_model_id(mid)
+    assert row is not None
+    idx = cat_model.index(row, 0)
+
+    bad_res = ModelVerificationResult(
+        model_id=mid,
+        path=models_dir / "bad.onnx",
+        installed=False,
+        expected_sha256="0" * 64,
+        actual_sha256="f" * 64,
+        verified=False,
+        quarantined_path=models_dir / "bad.onnx.corrupt",
+        error="SHA-256 digest mismatch",
+    )
+    cat_model.mark_model_status(mid, ModelStatusKind.CORRUPTED, result=bad_res)
+    tip_corrupt = cat_model.data(idx, int(QtCore.Qt.ItemDataRole.ToolTipRole))
+    assert isinstance(tip_corrupt, str)
+    assert "Last Error: SHA-256 digest mismatch" in tip_corrupt
+    assert cat_model.data(idx, int(ModelCatalogRole.VERIFICATION_RESULT)) is bad_res
+
+    # Re-marking CORRUPTED without a new result retains the quarantine/error details
+    cat_model.mark_model_status(mid, ModelStatusKind.CORRUPTED)
+    assert cat_model.data(idx, int(ModelCatalogRole.VERIFICATION_RESULT)) is bad_res
+
+    # Recovering to VERIFIED_OK clears stale verification result & Last Error tooltip
+    cat_model.mark_model_status(mid, ModelStatusKind.VERIFIED_OK)
+    assert cat_model.data(idx, int(ModelCatalogRole.VERIFICATION_RESULT)) is None
+    tip_ok = cat_model.data(idx, int(QtCore.Qt.ItemDataRole.ToolTipRole))
+    assert isinstance(tip_ok, str)
+    assert "Last Error:" not in tip_ok
+
+    # Transitioning to NOT_INSTALLED also clears stale error result
+    cat_model.mark_model_status(mid, ModelStatusKind.CORRUPTED, result=bad_res)
+    cat_model.mark_model_status(mid, ModelStatusKind.NOT_INSTALLED)
+    assert cat_model.data(idx, int(ModelCatalogRole.VERIFICATION_RESULT)) is None
+
+    # ---- #5: TimelineMinimapBar dims non-soloed clips consistently with muted clips ----
+    sr = DEFAULT_SAMPLE_RATE_HZ
+    trk = SourceTrackRef(
+        track_id="trk-mm-solo",
+        audio_sha256="c" * 64,
+        original_filename="Solo_Check.wav",
+        duration_frames=sr * 10,
+        sample_rate_hz=sr,
+    )
+
+    def _render_minimap_row_luma(
+        *,
+        c0_solo: bool,
+        c1_muted: bool,
+    ) -> tuple[float, float]:
+        c0 = StemClip(
+            clip_id="c0",
+            track_id=trk.track_id,
+            stem_kind=StemKind.VOCALS,
+            source_in_frame=0,
+            source_out_frame=sr * 10,
+            timeline_offset_frames=0,
+            solo=c0_solo,
+            muted=False,
+        )
+        c1 = StemClip(
+            clip_id="c1",
+            track_id=trk.track_id,
+            stem_kind=StemKind.DRUMS,
+            source_in_frame=0,
+            source_out_frame=sr * 10,
+            timeline_offset_frames=0,
+            solo=False,
+            muted=c1_muted,
+        )
+        manifest = MashupProjectManifest(
+            project_id="proj-mm-solo",
+            title="Solo Minimap Test",
+            sample_rate_hz=sr,
+            tracks=(trk,),
+            clips=(c0, c1),
+        )
+        bar = TimelineMinimapBar()
+        try:
+            bar.resize(320, 26)
+            bar.sync_state(
+                manifest,
+                max_timeline_frames=float(sr * 10),
+                visible_start_frame=0.0,
+                visible_end_frame=float(sr * 10),
+                playhead_frame=0,
+            )
+            img = QtGui.QImage(bar.size(), QtGui.QImage.Format.Format_ARGB32)
+            img.fill(QtCore.Qt.GlobalColor.transparent)
+            bar.render(img)
+            # Sample horizontal center of track rect (away from lens edges & playhead)
+            tr = bar._track_rect()
+            sample_x = round(tr.center().x())
+            clip_area_top = tr.top() + 8.0
+            clip_area_h = max(6.0, tr.height() - 10.0)
+            y0 = round(clip_area_top + 1.5)
+            y1 = round(clip_area_top + (clip_area_h / 2.0) + 1.5)
+            p0 = img.pixelColor(sample_x, y0)
+            p1 = img.pixelColor(sample_x, y1)
+            l0 = 0.2126 * p0.red() + 0.7152 * p0.green() + 0.0722 * p0.blue()
+            l1 = 0.2126 * p1.red() + 0.7152 * p1.green() + 0.0722 * p1.blue()
+            return (l0, l1)
+        finally:
+            bar.close()
+            bar.deleteLater()
+
+    l0_active, l1_active = _render_minimap_row_luma(c0_solo=False, c1_muted=False)
+    l0_solo, l1_dimmed_by_solo = _render_minimap_row_luma(c0_solo=True, c1_muted=False)
+    _l0_ref, l1_explicit_muted = _render_minimap_row_luma(c0_solo=False, c1_muted=True)
+    # Soloed clip stays full brightness; non-soloed clip dims to match explicit mute brightness
+    assert l0_solo == pytest.approx(l0_active, abs=1.0)
+    assert l1_dimmed_by_solo < l1_active - 5.0
+    assert l1_dimmed_by_solo == pytest.approx(l1_explicit_muted, abs=1.0)
+
+    # ---- #6: StudioCommandPaletteDialog list widget never steals focus from search_edit ----
+    cmds = (
+        CommandPaletteItem("cmd.enabled", "Enabled Action", "Transport", lambda: None),
+        CommandPaletteItem(
+            "cmd.disabled", "Disabled Action", "Harmony", lambda: None, enabled=False
+        ),
+    )
+    dlg = StudioCommandPaletteDialog(cmds)
+    try:
+        dlg.show()
+        qt_app.processEvents()
+        assert dlg.list_widget.focusPolicy() == QtCore.Qt.FocusPolicy.NoFocus
+        dlg.search_edit.setFocus()
+        qt_app.processEvents()
+        # Click the disabled row inside the list viewport
+        disabled_item = dlg.list_widget.item(1)
+        assert disabled_item is not None
+        item_rect = dlg.list_widget.visualItemRect(disabled_item)
+        pt = QtCore.QPointF(item_rect.center())
+        QtWidgets.QApplication.sendEvent(
+            dlg.list_widget.viewport(),
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QtWidgets.QApplication.sendEvent(
+            dlg.list_widget.viewport(),
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                pt,
+                pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        qt_app.processEvents()
+        assert dlg.executed_command_id is None
+        assert dlg.list_widget.hasFocus() is False
+        assert dlg.focusWidget() is dlg.search_edit
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qt_app.processEvents()
+
+    # ---- Pass-3 #4: ModelCatalogTableModel clears stale _results across refresh & transitions ----
+    mgr2 = ModelManager(models_dir=tmp_path / "models_p3", include_builtin_catalog=True)
+    cat2 = ModelCatalogTableModel(mgr2)
+    ent2 = mgr2.get_entry(RECOMMENDED_PACK_MODEL_IDS[0])
+    model_file = mgr2.models_dir / ent2.filename
+    model_file.parent.mkdir(parents=True, exist_ok=True)
+    model_file.write_bytes(b"corrupt-bytes")
+    cat2.refresh_from_manager()
+    bad_res = ModelVerificationResult(
+        model_id=ent2.model_id,
+        path=model_file,
+        expected_sha256=ent2.sha256,
+        actual_sha256="0" * 64,
+        installed=True,
+        verified=False,
+        error="SHA-256 digest mismatch",
+    )
+    cat2.mark_model_status(ent2.model_id, ModelStatusKind.CORRUPTED, result=bad_res)
+    row2 = cat2.row_for_model_id(ent2.model_id)
+    assert row2 is not None
+    assert cat2.data(cat2.index(row2, 0), int(ModelCatalogRole.VERIFICATION_RESULT)) == bad_res
+    # Delete file & refresh_from_manager -> status becomes NOT_INSTALLED and stale error clears
+    model_file.unlink()
+    cat2.refresh_from_manager()
+    assert cat2.status_for_model(ent2.model_id) is ModelStatusKind.NOT_INSTALLED
+    assert cat2.data(cat2.index(row2, 0), int(ModelCatalogRole.VERIFICATION_RESULT)) is None
+    # VERIFIED_OK (verified=True) -> CORRUPTED (result=None) clears stale verified=True result
+    ok_res = ModelVerificationResult(
+        model_id=ent2.model_id,
+        path=model_file,
+        expected_sha256=ent2.sha256,
+        actual_sha256=ent2.sha256,
+        installed=True,
+        verified=True,
+    )
+    cat2.mark_model_status(ent2.model_id, ModelStatusKind.VERIFIED_OK, result=ok_res)
+    cat2.mark_model_status(ent2.model_id, ModelStatusKind.CORRUPTED)
+    assert cat2.data(cat2.index(row2, 0), int(ModelCatalogRole.VERIFICATION_RESULT)) is None

@@ -577,7 +577,29 @@ def _extract_single_stem_100fps_spec(
     audio_2d: NDArray[np.float32],
     sample_rate_hz: int,
 ) -> NDArray[np.float32]:
-    mono_f32 = np.ascontiguousarray(np.mean(audio_2d, axis=1, dtype=np.float64), dtype=np.float32)
+    arr = np.asarray(audio_2d)
+    if not np.issubdtype(arr.dtype, np.floating):
+        raise AudioProcessingError(
+            f"Expected floating-point stem audio array, got dtype {arr.dtype!r}."
+        )
+    if arr.ndim == 1:
+        if arr.shape[0] <= 0:
+            raise AudioProcessingError("Stem audio array must contain at least one sample frame.")
+        if not np.all(np.isfinite(arr)):
+            raise AudioProcessingError("Stem audio array contains NaN or infinite sample values.")
+        mono_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    elif arr.ndim == 2:
+        if arr.shape[0] <= 0 or arr.shape[1] <= 0:
+            raise AudioProcessingError(
+                f"Stem audio array must be non-empty, got shape {arr.shape}."
+            )
+        if not np.all(np.isfinite(arr)):
+            raise AudioProcessingError("Stem audio array contains NaN or infinite sample values.")
+        mono_f32 = np.ascontiguousarray(np.mean(arr, axis=1, dtype=np.float64), dtype=np.float32)
+    else:
+        raise AudioProcessingError(
+            f"Expected 1D (frames,) or 2D (frames, channels) stem audio array, got {arr.ndim}D."
+        )
     mono_44k = (
         mono_f32
         if sample_rate_hz == ALLIN1_SAMPLE_RATE_HZ
@@ -1369,22 +1391,37 @@ def _run_onnx_phrase_inference(
         combined = np.asarray(raw_outputs[0], dtype=np.float32)
         if combined.ndim == 3 and combined.shape[0] == 1:
             combined = combined[0]
-        if combined.ndim == 2 and combined.shape == (n_frames, 1 + n_classes):
-            return PhraseActivations(
-                boundary_scores=np.ascontiguousarray(combined[:, 0], dtype=np.float32),
-                label_scores=np.ascontiguousarray(combined[:, 1:], dtype=np.float32),
-                fps=ALLIN1_FPS,
-                class_labels=class_labels,
-                scores_are_logits=scores_are_logits,
-            )
-        if combined.ndim == 2 and combined.shape == (1 + n_classes, n_frames):
-            return PhraseActivations(
-                boundary_scores=np.ascontiguousarray(combined[0, :], dtype=np.float32),
-                label_scores=np.ascontiguousarray(combined[1:, :], dtype=np.float32),
-                fps=ALLIN1_FPS,
-                class_labels=class_labels,
-                scores_are_logits=scores_are_logits,
-            )
+        if combined.ndim == 2:
+            is_time_first = combined.shape == (n_frames, 1 + n_classes)
+            is_channels_first = combined.shape == (1 + n_classes, n_frames)
+            prefer_cf = False
+            if is_time_first and is_channels_first and output_metas:
+                out_shape = tuple(output_metas[0].shape)
+                inner_shape = out_shape[1:] if len(out_shape) == 3 else out_shape
+                if (
+                    len(inner_shape) == 2
+                    and inner_shape[0] == 1 + n_classes
+                    and inner_shape[1] != 1 + n_classes
+                ):
+                    prefer_cf = True
+            if is_time_first and not prefer_cf:
+                return PhraseActivations(
+                    boundary_scores=np.ascontiguousarray(combined[:, 0], dtype=np.float32),
+                    label_scores=np.ascontiguousarray(combined[:, 1:], dtype=np.float32),
+                    fps=ALLIN1_FPS,
+                    class_labels=class_labels,
+                    scores_are_logits=scores_are_logits,
+                    labels_channels_first=False,
+                )
+            if is_channels_first:
+                return PhraseActivations(
+                    boundary_scores=np.ascontiguousarray(combined[0, :], dtype=np.float32),
+                    label_scores=np.ascontiguousarray(combined[1:, :], dtype=np.float32),
+                    fps=ALLIN1_FPS,
+                    class_labels=class_labels,
+                    scores_are_logits=scores_are_logits,
+                    labels_channels_first=True,
+                )
         raise AudioProcessingError(
             f"Unsupported single-output ONNX phrase shape {combined.shape}; "
             f"expected (1, T, {1 + n_classes}) or (1, {1 + n_classes}, T)."

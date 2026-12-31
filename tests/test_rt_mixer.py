@@ -3502,3 +3502,275 @@ def test_pulseaudio_backend_constant_and_live_stream_when_available() -> None:
         # Without a running PulseAudio/PipeWire server, synthetic index must fail cleanly.
         with MashupMixer(sample_rate_hz=sr) as mixer, pytest.raises(AudioProcessingError):
             mixer.start_audio_stream(device_index=_rt_audio.PULSEAUDIO_DEVICE_INDEX)
+
+
+def test_goal2_remediation_slice_a_mixer_and_rt_audio_fixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression tests for Defects 4, 6, 7, 9, 12, 13, and 14."""
+    import shutil
+    import subprocess
+    from typing import Any
+
+    from mashup_studio.mixer import _TimeMapEvaluator
+
+    sr = 48_000
+
+    # Defect 4: _TimeMapEvaluator.source_at_target clamps post-end extrapolated slope to 64.0
+    tmap = _TimeMapEvaluator(
+        10_000_000,
+        (WarpAnchor(0, 0), WarpAnchor(10_000_000, 1)),
+    )
+    assert tmap.source_at_target(1.0) == pytest.approx(10_000_000.0)
+    assert tmap.source_at_target(101.0) == pytest.approx(10_000_000.0 + 100.0 * 64.0)
+    # LivePreviewStream.read_frames on extreme end-of-clip warp does not OOM
+    small_buf = np.zeros((200_000, 2), dtype=np.float32)
+    preview = LivePreviewStream(
+        small_buf,
+        sr,
+        source_in_frame=0,
+        source_out_frame=200_000,
+        timeline_offset_frames=0,
+        time_map=(WarpAnchor(0, 0), WarpAnchor(200_000, 2)),
+        pitch_shift=PitchShiftSpec(),
+    )
+    rendered = preview.read_frames(0, 2)
+    assert rendered.shape == (2, 2)
+    assert np.all(np.isfinite(rendered))
+
+    # Defect 6: Installed _rt_audio*.so RPATH contains only relative $ORIGIN entries (no host path)
+    if sys.platform.startswith("linux") and shutil.which("readelf"):
+        rt_so = Path(_rt_audio.__file__)
+        proc = subprocess.run(
+            ["readelf", "-d", str(rt_so)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rpath_lines = [
+            ln for ln in proc.stdout.splitlines() if "(RPATH)" in ln or "(RUNPATH)" in ln
+        ]
+        assert rpath_lines, "Expected RPATH/RUNPATH entry in _rt_audio extension"
+        for line in rpath_lines:
+            bracket_start = line.index("[") + 1
+            bracket_end = line.index("]", bracket_start)
+            entries = [e for e in line[bracket_start:bracket_end].split(":") if e]
+            assert "$ORIGIN" in entries
+            assert "$ORIGIN/../../.." in entries
+            assert all(not e.startswith("/") for e in entries), (
+                f"Absolute host RPATH baked: {entries}"
+            )
+
+    # Defect 7: On Linux with PulseAudio available, default device_index=None aligns with priority
+    devices = list_audio_devices()
+    pulse_devs = [d for d in devices if d.index == _rt_audio.PULSEAUDIO_DEVICE_INDEX]
+    if sys.platform.startswith("linux") and pulse_devs:
+        with MashupMixer(sample_rate_hz=sr) as mixer:
+            mixer.add_lane("s", np.zeros((sr // 4, 2), dtype=np.float32))
+            mixer.play()
+            mixer.start_feeder()
+            mixer.start_audio_stream(device_index=None)
+            assert mixer._engine.is_stream_active is True
+            time.sleep(0.05)
+            mixer.stop_audio_stream()
+            mixer.stop_feeder()
+
+    # Defect 9: stop_feeder keeps _feeder_thread if still alive after timeout, and close() waits
+    # for the feeder thread to exit BEFORE calling _close_memmap_handle on active lane memmaps.
+    mm_path = write_stem_memmap(
+        tmp_path / "feeder_close.f32", np.full((sr, 2), 0.1, dtype=np.float32)
+    )
+    release_feeder = threading.Event()
+    feeder_entered = threading.Event()
+    events: list[str] = []
+
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane("mm", mm_path, auto_offline_render=False)
+
+        def _slow_feeder_loop() -> None:
+            feeder_entered.set()
+            release_feeder.wait(timeout=5.0)
+            events.append("feeder_exited")
+
+        monkeypatch.setattr(mixer, "_feeder_loop", _slow_feeder_loop)
+        mixer.start_feeder()
+        assert feeder_entered.wait(timeout=2.0)
+
+        # Simulate stop_feeder timing out while the feeder thread is still alive
+        thread_ref = mixer._feeder_thread
+        assert thread_ref is not None
+        orig_join = thread_ref.join
+
+        def _timeout_once_join(timeout: float | None = None) -> None:
+            if timeout is not None:
+                return  # Simulate 5.0s timeout expiry with thread still alive
+            orig_join(timeout)
+
+        monkeypatch.setattr(thread_ref, "join", _timeout_once_join)
+        mixer.stop_feeder()
+        # Thread is still alive -> _feeder_thread MUST NOT be dropped to None!
+        assert mixer._feeder_thread is thread_ref
+        assert bool(mixer.is_feeder_running)
+
+        orig_close_mm = MashupMixer._close_memmap_handle
+
+        def _tracked_close_mm(audio: NDArray[np.float32] | None) -> None:
+            events.append("memmap_closed")
+            orig_close_mm(audio)
+
+        monkeypatch.setattr(mixer, "_close_memmap_handle", _tracked_close_mm)
+
+        # Release the feeder 50 ms after close() starts and confirm feeder exits BEFORE memmap close
+        timer = threading.Timer(0.05, release_feeder.set)
+        timer.start()
+        try:
+            mixer.close()
+        finally:
+            timer.cancel()
+
+        assert not bool(mixer.is_feeder_running)
+        assert cast("threading.Thread | None", mixer._feeder_thread) is None
+        assert events.index("feeder_exited") < events.index("memmap_closed")
+        with pytest.raises(AudioProcessingError, match="closed"):
+            mixer.start_feeder()
+
+    # Defect 12: Toggling is_vocal_sidechain resets pocket_carve biquad state (zero stale tail)
+    with MashupMixer(sample_rate_hz=sr, ring_buffer_frames=4_096, smoothing_ms=5.0) as mixer:
+        vox = _make_sine_stereo(650.0, sr, sr, amplitude=0.35)
+        inst = np.zeros((sr, 2), dtype=np.float32)
+        inst[: sr // 4] = _make_sine_stereo(316.0, sr // 4, sr, amplitude=0.5)
+        mixer.add_lane("vox", vox, stem_kind=StemKind.LEAD_VOCALS)
+        mixer.add_lane(
+            "inst",
+            inst,
+            stem_kind=StemKind.OTHER,
+            isolator=IsolatorSettings(vocal_pocket_carve_db=-6.0),
+        )
+        mixer.play()
+        # Charge inst's pocket_carve biquads with loud 316 Hz tone + active vocal presence
+        for _ in range(16):
+            mixer.step_feeder(max_chunks_per_lane=4)
+            _ = mixer.render_block(512)
+        # Switch inst to vocal sidechain (pocket_carve pauses), then advance into pure silence
+        mixer.update_lane_dsp("inst", is_vocal_sidechain=True)
+        mixer.update_lane_dsp("vox", muted=True)
+        mixer.seek(sr // 2)
+        for _ in range(8):
+            mixer.step_feeder(max_chunks_per_lane=4)
+            _ = mixer.render_block(512)
+        # Flip inst back to non-vocal on pure silence: pocket_carve reset -> exact 0.0 output
+        mixer.update_lane_dsp("inst", is_vocal_sidechain=False)
+        mixer.step_feeder(max_chunks_per_lane=4)
+        after_flip = mixer.render_block(512)
+        assert float(np.max(np.abs(after_flip))) == 0.0
+
+    # Defect 13: Reject bools in MashupMixer.__init__ and set_vocal_pocket_thresholds_db
+    bool_arg: Any = True
+    with pytest.raises(ContractValidationError, match="ring_buffer_frames"):
+        MashupMixer(ring_buffer_frames=bool_arg)
+    with pytest.raises(ContractValidationError, match="smoothing_ms"):
+        MashupMixer(smoothing_ms=bool_arg)
+    with pytest.raises(ContractValidationError, match="max_lanes"):
+        MashupMixer(max_lanes=bool_arg)
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        with pytest.raises(ContractValidationError, match="threshold_db"):
+            mixer.set_vocal_pocket_thresholds_db(bool_arg, -12.0)
+        with pytest.raises(ContractValidationError, match="full_db"):
+            mixer.set_vocal_pocket_thresholds_db(-36.0, False)
+
+    # Defect 14: get_lane_audio_for_export returns None while lane is in LIVE_PREVIEW
+    tone = _make_sine_stereo(440.0, 4_096, sr, amplitude=0.3)
+    with MashupMixer(sample_rate_hz=sr) as mixer:
+        mixer.add_lane(
+            "stretched_live",
+            tone,
+            pitch_shift=PitchShiftSpec(semitone_interval=2),
+            auto_offline_render=False,
+        )
+        assert mixer.lane_state("stretched_live").stretch_mode is StretchQualityMode.LIVE_PREVIEW
+        assert mixer.get_lane_audio_for_export("stretched_live") is None
+
+        # Once offline buffer is swapped in (OFFLINE_MASTER), export succeeds
+        mixer.swap_lane_offline_buffer("stretched_live", tone)
+        exported = mixer.get_lane_audio_for_export("stretched_live")
+        assert exported is not None
+        assert exported.shape == (4_096, 2)
+
+        # Unstretched lane is immediately OFFLINE_MASTER and returns sliced source audio
+        mixer.add_lane("clean", tone, auto_offline_render=False)
+        clean_export = mixer.get_lane_audio_for_export("clean")
+        assert clean_export is not None
+        assert clean_export.shape == (4_096, 2)
+
+
+def test_pass2_slice_a_paused_seek_parks_silently_and_preserves_normal_pause_fade() -> None:
+    """Pass-2 Slice A #1: pause()+seek() parks silently at target; normal pause() still fades."""
+    sr = 48_000
+    target_a = 12_000
+    target_b = 24_000
+    # Out-of-phase stereo DC (+0.5 L, -0.5 R) so mono_club_check=True cancels to exact 0.0
+    anti_phase = np.empty((sr, 2), dtype=np.float32)
+    anti_phase[:, 0] = 0.5
+    anti_phase[:, 1] = -0.5
+
+    with MashupMixer(sample_rate_hz=sr, ring_buffer_frames=4_096, smoothing_ms=7.5) as mixer:
+        n_smooth = mixer.smooth_samples
+        assert n_smooth == 360
+        mixer.add_lane("dc", anti_phase, stem_kind=StemKind.OTHER)
+        mixer.play()
+
+        # Settle steady playback with master_gain_smoother_.current == 1.0
+        for _ in range(6):
+            mixer.step_feeder(max_chunks_per_lane=8)
+            _ = mixer.render_block(512)
+
+        # Case 1: Immediate pause() + seek(target_a) (no callback between pause and seek)
+        mixer.pause()
+        mixer.set_mono_club_check(True)
+        mixer.seek(target_a)
+        mixer.step_feeder(max_chunks_per_lane=8)
+
+        parked_1 = mixer.render_block(512)
+        parked_2 = mixer.render_block(512)
+        assert float(np.max(np.abs(parked_1))) == 0.0
+        assert float(np.max(np.abs(parked_2))) == 0.0
+        assert mixer.stats.playhead_frame == target_a
+
+        # Resuming after snapped mono_blend_smoother_ immediately cancels anti-phase L/R to 0.0
+        mixer.play()
+        mixer.step_feeder(max_chunks_per_lane=8)
+        resumed_mono = mixer.render_block(n_smooth + 128)
+        assert float(np.max(np.abs(resumed_mono))) == 0.0
+
+        # Restore stereo, settle steady non-zero output, then test Case 2: mid-fade-out seek
+        mixer.set_mono_club_check(False)
+        for _ in range(4):
+            mixer.step_feeder(max_chunks_per_lane=8)
+            _ = mixer.render_block(512)
+
+        mixer.pause()
+        mixer.step_feeder(max_chunks_per_lane=8)
+        partial_fade = mixer.render_block(128)[:, 0]  # 128 < 360 smooth samples
+        # Normal pause fade-out tail is active and click-free before seek
+        assert float(np.max(np.abs(partial_fade))) > 0.1
+        assert float(np.max(np.abs(np.diff(partial_fade)))) <= (0.5 / n_smooth) * 1.15
+
+        mixer.seek(target_b)
+        mixer.step_feeder(max_chunks_per_lane=8)
+        after_mid_seek = mixer.render_block(512)
+        assert float(np.max(np.abs(after_mid_seek))) == 0.0
+        assert mixer.stats.playhead_frame == target_b
+
+        # Case 3: Normal pause() without seek still performs smooth 7.5 ms fade-out tail
+        mixer.play()
+        for _ in range(6):
+            mixer.step_feeder(max_chunks_per_lane=8)
+            _ = mixer.render_block(512)
+
+        mixer.pause()
+        mixer.step_feeder(max_chunks_per_lane=8)
+        full_fade = mixer.render_block(n_smooth + 128)[:, 0]
+        assert float(full_fade[0]) > 0.45
+        assert float(np.max(np.abs(np.diff(full_fade)))) <= (0.5 / n_smooth) * 1.15
+        assert np.all(full_fade[n_smooth:] == 0.0)

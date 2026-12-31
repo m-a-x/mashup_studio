@@ -1214,3 +1214,184 @@ def test_pass2_static_dim_f_dynamic_dim_t_4d_onnx_respects_max_chunk_frames(
     np.testing.assert_allclose(
         res.stage1_lead_vocals[2_048:-2_048], stereo[2_048:-2_048] * 0.5, atol=2e-2
     )
+
+
+# ---------------------------------------------------------------------------
+# Slice B Regression Tests (B-SP-1 .. B-SP-3)
+# ---------------------------------------------------------------------------
+
+
+def test_b_sp_1_wiener_exponent_bounds_and_overflow_proof_normalization() -> None:
+    """B-SP-1: wiener_exponent bounded to [0.1, 16.0] and magnitude normalization avoids NaN."""
+    for bad_exp in (0.0, 0.09, -1.0, 16.01, 100.0, float("nan"), float("inf")):
+        with pytest.raises(ContractValidationError, match="wiener_exponent"):
+            WienerBleedGateConfig(wiener_exponent=bad_exp)
+
+    cfg = WienerBleedGateConfig(
+        wiener_exponent=16.0,
+        n_fft=512,
+        hop_length=128,
+        gate_enabled=False,
+    )
+    sr = 48_000
+    n_frames = 4_096
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    # Amplitude 1e25 guarantees (1e25)**16 = 1e400 = inf in float64 without max_mag normalization
+    huge_sig = np.column_stack(
+        [
+            (1e25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+            (1e25 * np.cos(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+        ]
+    )
+    huge_int = np.column_stack(
+        [
+            (0.5e25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+            (0.5e25 * np.cos(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+        ]
+    )
+
+    out_with_int = apply_wiener_bleed_gate(
+        huge_sig,
+        sample_rate_hz=sr,
+        interference_audio=huge_int,
+        config=cfg,
+    )
+    assert np.all(np.isfinite(out_with_int))
+    assert float(np.max(np.abs(out_with_int))) > 0.0
+
+    # Adaptive noise floor path with pauses at huge amplitude also stays 100% finite
+    huge_with_pause = huge_sig.copy()
+    huge_with_pause[:1_500] = 1e23
+    out_adaptive = apply_wiener_bleed_gate(
+        huge_with_pause,
+        sample_rate_hz=sr,
+        interference_audio=None,
+        config=cfg,
+    )
+    assert np.all(np.isfinite(out_adaptive))
+
+
+def test_b_sp_2_onnx_post_stage_preserves_explicit_residual_under_compensate_and_resample(
+    tmp_path: Path,
+) -> None:
+    """B-SP-2: Explicit 2nd ONNX output tensor is scaled/resampled directly, not discarded."""
+    from typing import Any
+
+    from mashup_studio.mir_rhythm import OnnxSessionHandle
+    from mashup_studio.stem_post import _run_onnx_post_stage
+
+    class _NodeArg:
+        def __init__(self, name: str, shape: list[object]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class _TwoOutputWaveformSession:
+        def get_inputs(self) -> list[_NodeArg]:
+            return [_NodeArg("audio", [1, 2, "T"])]
+
+        def get_outputs(self) -> list[_NodeArg]:
+            return [_NodeArg("target", [1, 2, "T"]), _NodeArg("residual", [1, 2, "T"])]
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        def run(
+            self,
+            output_names: object,
+            input_feed: dict[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            del output_names
+            x = input_feed["audio"]
+            # Target=0.4x, explicit residual=0.25x (deliberately != 0.6x = x - target)
+            return [
+                np.ascontiguousarray(x * np.float32(0.40), dtype=np.float32),
+                np.ascontiguousarray(x * np.float32(0.25), dtype=np.float32),
+            ]
+
+    handle = OnnxSessionHandle(
+        session=cast("Any", _TwoOutputWaveformSession()),
+        requested_providers=("CPUExecutionProvider",),
+        active_providers=("CPUExecutionProvider",),
+    )
+
+    sr = 48_000
+    n_frames = 4_096
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    audio_2d = np.column_stack(
+        [0.5 * np.sin(2.0 * np.pi * 440.0 * t), 0.3 * np.sin(2.0 * np.pi * 660.0 * t)]
+    )
+
+    # 1. compensate != 1.0 scales explicit residual directly (0.25 * 1.2 = 0.30, NOT 0.52)
+    target_comp, resid_comp = _run_onnx_post_stage(
+        handle,
+        audio_2d,
+        stage_name="karaoke",
+        sample_rate_hz=sr,
+        compensate=1.2,
+    )
+    np.testing.assert_allclose(target_comp, audio_2d * 0.48, atol=1e-5)
+    np.testing.assert_allclose(resid_comp, audio_2d * 0.30, atol=1e-5)
+
+    # 2. needs_resample + compensate != 1.0 resamples explicit residual directly
+    target_rs, resid_rs = _run_onnx_post_stage(
+        handle,
+        audio_2d,
+        stage_name="karaoke",
+        sample_rate_hz=sr,
+        model_sample_rate_hz=44_100,
+        compensate=1.2,
+    )
+    assert target_rs.shape == audio_2d.shape
+    assert resid_rs.shape == audio_2d.shape
+    np.testing.assert_allclose(target_rs[512:-512], audio_2d[512:-512] * 0.48, atol=5e-3)
+    np.testing.assert_allclose(resid_rs[512:-512], audio_2d[512:-512] * 0.30, atol=5e-3)
+    del tmp_path
+
+
+def test_b_sp_3_dry_vocal_pipeline_forwards_track_b_opt_in_flags(tmp_path: Path) -> None:
+    """B-SP-3: DryVocalPipeline and extract_dry_lead_vocal expose opt-in Track-B tier flags."""
+    model_bytes = _build_scale_onnx_bytes(input_dims=[1, 2, "T"], scale=0.8, graph_name="optin_dv")
+    model_sha = hashlib.sha256(model_bytes).hexdigest()
+    gpl_path = tmp_path / "optin_dereverb_gpl.onnx"
+    gpl_path.write_bytes(model_bytes)
+    unstated_path = tmp_path / "optin_kara_unstated.onnx"
+    unstated_path.write_bytes(model_bytes)
+
+    gpl_ckpt = ModelCheckpointRef(
+        model_id="optin-dereverb-gpl",
+        filename=gpl_path.name,
+        sha256=model_sha,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.GPL_EXTERNAL_DATA,
+    )
+    unstated_ckpt = ModelCheckpointRef(
+        model_id="optin-kara-unstated",
+        filename=unstated_path.name,
+        sha256=model_sha,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.UNSTATED_VERIFY,
+    )
+
+    # Blocked by default
+    with pytest.raises(LicenseComplianceError):
+        DryVocalPipeline(dereverb_model_path=gpl_path, dereverb_checkpoint=gpl_ckpt)
+    with pytest.raises(LicenseComplianceError):
+        DryVocalPipeline(karaoke_model_path=unstated_path, karaoke_checkpoint=unstated_ckpt)
+
+    # Allowed when explicitly opted in via DryVocalPipeline and extract_dry_lead_vocal
+    audio = np.full((1_024, 2), 0.2, dtype=np.float32)
+    res = extract_dry_lead_vocal(
+        audio,
+        sample_rate_hz=48_000,
+        karaoke_model_path=unstated_path,
+        karaoke_checkpoint=unstated_ckpt,
+        dereverb_model_path=gpl_path,
+        dereverb_checkpoint=gpl_ckpt,
+        verify_sha256=True,
+        prefer_gpu=False,
+        allow_gpl_external_data=True,
+        allow_unstated_verify=True,
+    )
+    assert res.dry_lead_vocals.shape == audio.shape
+    assert res.stages[0].backend is DryVocalStageBackend.ONNX
+    assert res.stages[1].backend is DryVocalStageBackend.ONNX

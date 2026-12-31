@@ -36,9 +36,9 @@ On headless servers without a display, prefix GUI checks with `QT_QPA_PLATFORM=o
 ## Studio Workflow & Shortcuts
 
 1. **Import & Analyze (`Ctrl+I`)** — Decodes audio (44.1/48 kHz), estimates BPM/downbeats (`beat_this` ONNX or DSP fallback), concert pitch (A440 cent detuning), Camelot key, and loudness (-16 LUFS reference), persisted in SQLite (`track_analysis.sqlite3`).
-2. **Separate Stems (`Ctrl+Shift+T`)** — Runs cancellable subprocess ONNX separation (DirectML/CUDA/CPU) with phase-exact instrumental subtraction, two-stage dry lead vocals, bleed gating, and stem-fed phrase alignment. Use one-click **Download Recommended Pack** in **Tools → Model Manager** (or directly inside **Separate Stems**) to install the 5-model Track-B starter pack (`SCNet 4-Stem`, `Kim Vocal 2`, `UVR Inst HQ 3`, `UVR Karaoke 2`, `CPJKU/beat_this small0`), or download flagship checkpoints such as `Kim Mel-Band RoFormer` individually (no weights are bundled in the repo).
-3. **Align, Warp & Mix** — Arrange stems with magnetic 4/8/16-bar phrase snapping, non-destructive edge trimming, beatgrid slipping, elastic warp anchors, interactive 24-key Camelot Wheel & Split-Transposition, 100 Hz vocal HPF, 3-band full-kill LR4 isolators (246 Hz / 2.5 kHz), dynamic Vocal Pocket Carve EQ, and Mono Club Check.
-4. **Master & Export (`Ctrl+E`)** — Applies two-pass ITU-R BS.1770-4 normalization (`-14` / `-11` / `-9` LUFS presets) with a `-1.0 dBTP` true-peak lookahead limiter and exports 24-bit WAV/FLAC, 320 kbps CBR MP3 (ID3v2.3/v2.4), 5-track `.stem.mp4`/`.stem.m4a` (Mixxx 2.6 / Traktor), and Rekordbox XML beatgrid + hot-cue sidecars.
+2. **Separate Stems (`Ctrl+Shift+T` or toolbar `Stems`)** — Runs cancellable subprocess ONNX separation (DirectML/CUDA/CPU) with phase-exact instrumental subtraction, two-stage dry lead vocals, live color-coded output stem previews, bleed gating, and stem-fed phrase alignment. Use one-click **Download Recommended Pack** in **Tools → Model Manager** (or directly inside **Separate Stems**) to install the 5-model Track-B starter pack (`SCNet 4-Stem`, `Kim Vocal 2`, `UVR Inst HQ 3`, `UVR Karaoke 2`, `CPJKU/beat_this small0`) with persistent SHA-256 verification receipts, or download flagship checkpoints such as `Kim Mel-Band RoFormer` individually (no weights are bundled in the repo).
+3. **Align, Warp & Mix** — Arrange stems with collapsible 4-stem/overlay lane modes, direct-manipulation `[M]`/`[S]` lane header controls, translucent Clip HUD telemetry pills, live Active Phrase status pill, magnetic 4/8/16-bar phrase snapping, non-destructive edge trimming, beatgrid slipping, elastic warp anchors, interactive 24-key Camelot Wheel & Split-Transposition (with A440 micro-tuning indicator), 100 Hz vocal HPF, interactive FabFilter-style 3-band full-kill LR4 EQ curve (246 Hz / 2.5 kHz) with 1-click DJ EQ preset chips (`Bass Swap`, `Vocal Clean`, `Pocket -4`, `Air +3`), dynamic Vocal Pocket Carve EQ, Stereo peak dBFS metering, and Mono Club Check.
+4. **Master & Export (`Ctrl+E`)** — Applies two-pass ITU-R BS.1770-4 normalization (`-14` / `-11` / `-9` LUFS presets) with a `-1.0 dBTP` true-peak lookahead limiter and a live Export Summary bar; exports 24-bit WAV/FLAC, 320 kbps CBR MP3 (ID3v2.3/v2.4), 5-track `.stem.mp4`/`.stem.m4a` (Mixxx 2.6 / Traktor), and Rekordbox XML beatgrid + hot-cue sidecars (with interactive Cue Jump-to-Playhead management).
 
 | Category | Shortcut / Gesture | Action |
 |---|---|---|
@@ -49,8 +49,8 @@ On headless servers without a display, prefix GUI checks with `QT_QPA_PLATFORM=o
 | **Warp Pins** | `Ctrl+Click` or `Dbl-Click` / `Right-Click` | Pin Elastic WarpAnchor · Remove WarpAnchor |
 | **Phrases** | `Shift+Click` / `Dbl-Click Phrase` | Jump to Phrase · Jump & Loop Phrase |
 | **Harmony** | `Click Wheel` / `Shift+Click Wheel` | Transpose Selected Clip · Set Master Key |
-| **Mixer** | `M` / `S` / `Shift+Fader` / `Dbl-Click Fader` | Mute · Solo · Fine 0.1 dB Drag · Reset 0.0 dB |
-| **Studio** | `Ctrl+K` / `Ctrl+Z` / `Ctrl+Y` / `Esc` | Command Palette · Undo · Redo · Cancel Drag |
+| **Mixer & EQ** | `M` / `S` / `Drag EQ` / `Right-Click EQ` / `Dbl-Click` | Mute · Solo · Sculpt Band (`Shift` = Fine) · Toggle Full-Kill · Reset 0.0 dB |
+| **Studio** | `Ctrl+K` (`Tab`/`Shift+Tab`) / `Ctrl+Z` / `Ctrl+Y` / `Esc` | Command Palette (Category Filter) · Undo · Redo · Cancel Drag |
 
 ---
 

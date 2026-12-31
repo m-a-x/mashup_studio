@@ -1537,3 +1537,51 @@ def test_goal2_slice_a_seed_folding_and_formant_semitone_bounds() -> None:
         SignalsmithStretcher(formant_semitones=120.0)
     with pytest.raises(AudioProcessingError, match="formant_semitones"):
         SignalsmithStretcher(formant_semitones=-100.0)
+
+
+def test_goal2_remediation_post_end_slope_clamp_and_stateful_thread_safety() -> None:
+    """Regression tests for Defect 5 (post-end slope clamp) and Defect 11 (stretch mutex)."""
+    sr = 48_000
+
+    # Defect 5: Extreme end-of-clip warp slope (ds/dt = 100,000 >> 64.0) must clamp post-end
+    # lookahead rate to <= 64.0 in C++ ResolvedTimeMap::source_at_target without OOM or overflow.
+    big_src = np.zeros(200_000, dtype=np.float32)
+    big_src[0] = 0.5
+    big_src[-1] = 0.5
+    out = _dsp_stretch.stretch_offline(
+        big_src,
+        sr,
+        time_map=[(0, 0), (200_000, 2)],
+        semitones=0.0,
+    )
+    assert out.shape == (2,)
+    assert np.all(np.isfinite(out))
+
+    # Defect 11: Concurrent access to a single shared PySignalsmithStretch instance must stay
+    # thread-safe with zero crashes, deadlocks, or non-finite outputs.
+    shared = _dsp_stretch.SignalsmithStretch(seed=13)
+    shared.preset_cheaper(2, float(sr), split_computation=True)
+    block = np.full((512, 2), 0.1, dtype=np.float32)
+
+    def _worker(worker_id: int) -> None:
+        for i in range(40):
+            if (i + worker_id) % 5 == 0:
+                shared.set_transpose_semitones(float((i % 3) - 1), 8_000.0 / sr)
+                shared.set_formant_semitones(0.0, compensate_pitch=True)
+                assert shared.channels == 2
+                assert shared.input_latency > 0
+            elif (i + worker_id) % 7 == 0:
+                shared.output_seek(block)
+            elif (i + worker_id) % 11 == 0:
+                flushed = shared.flush(256, playback_rate=1.0)
+                assert flushed.shape == (256, 2)
+                assert np.all(np.isfinite(flushed))
+            else:
+                proc = shared.process(block, 256)
+                assert proc.shape == (256, 2)
+                assert np.all(np.isfinite(proc))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_worker, wid) for wid in range(4)]
+        for fut in futs:
+            fut.result(timeout=15.0)

@@ -29,6 +29,7 @@ import importlib
 import math
 import multiprocessing
 import os
+import re
 import signal
 import sys
 import threading
@@ -284,6 +285,49 @@ class SeparationEngineConfig:
             validate_track_b_model_path(self.karaoke_model_path)
         if self.dereverb_model_path is not None:
             validate_track_b_model_path(self.dereverb_model_path)
+        for stage_prefix, stage_n_fft, stage_hop, stage_comp, stage_sr in (
+            (
+                "karaoke",
+                self.karaoke_n_fft,
+                self.karaoke_hop_length,
+                self.karaoke_compensate,
+                self.karaoke_model_sample_rate_hz,
+            ),
+            (
+                "dereverb",
+                self.dereverb_n_fft,
+                self.dereverb_hop_length,
+                self.dereverb_compensate,
+                self.dereverb_model_sample_rate_hz,
+            ),
+        ):
+            if stage_n_fft is not None:
+                _require_positive_int(stage_n_fft, f"{stage_prefix}_n_fft")
+                if stage_n_fft < 16 or stage_n_fft % 2 != 0:
+                    raise ContractValidationError(
+                        f"{stage_prefix}_n_fft must be an even integer >= 16, got {stage_n_fft}."
+                    )
+            if stage_hop is not None:
+                _require_positive_int(stage_hop, f"{stage_prefix}_hop_length")
+                effective_n_fft = stage_n_fft if stage_n_fft is not None else DEFAULT_STFT_N_FFT
+                if stage_hop > effective_n_fft // 2:
+                    raise ContractValidationError(
+                        f"{stage_prefix}_hop_length ({stage_hop}) must be <= "
+                        f"{stage_prefix}_n_fft // 2 ({effective_n_fft // 2}) "
+                        "for Hann COLA overlap-add."
+                    )
+            if (
+                isinstance(stage_comp, bool)
+                or not isinstance(stage_comp, (int, float))
+                or not math.isfinite(stage_comp)
+                or stage_comp <= 0.0
+            ):
+                raise ContractValidationError(
+                    f"{stage_prefix}_compensate must be a positive finite float, "
+                    f"got {stage_comp!r}."
+                )
+            if stage_sr is not None:
+                _require_positive_int(stage_sr, f"{stage_prefix}_model_sample_rate_hz")
 
 
 @dataclass(frozen=True, slots=True)
@@ -920,6 +964,7 @@ def create_separation_onnx_session(
             allow_gpl_external_data=allow_gpl_external_data,
             allow_unstated_verify=allow_unstated_verify,
         )
+    validate_track_b_model_path(model_path)
 
     path_obj = Path(model_path)
     if not path_obj.is_file():
@@ -1525,13 +1570,61 @@ _STEM_NAME_ALIASES: Final[Mapping[str, StemKind]] = {
     "piano": StemKind.KEYS,
 }
 
+# Precompiled token-boundary patterns sorted by descending alias length so compound names
+# like "no_vocals", "lead_vocals", and "backing_vocals" always match before "vocals"/"vocal",
+# and unrelated words ("another_out", "instance_0") never false-match.
+_STEM_NAME_ALIAS_PATTERNS: Final[tuple[tuple[re.Pattern[str], StemKind], ...]] = tuple(
+    (
+        re.compile(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])"),
+        stem_kind,
+    )
+    for alias, stem_kind in sorted(
+        _STEM_NAME_ALIASES.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+)
+
+
+_VOCAL_STEM_KINDS: Final[frozenset[StemKind]] = frozenset(
+    {StemKind.VOCALS, StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS}
+)
+
+
+def _select_vocal_partition(
+    *,
+    requested: tuple[StemKind, ...],
+    stitched_stems: Mapping[StemKind, NDArray[np.float32]],
+    raw_stage0_vocals: NDArray[np.float32] | None,
+    two_stage_dry_vocal: bool,
+) -> NDArray[np.float32] | None:
+    """Select the single canonical vocal partition for phase-exact residual subtraction."""
+    if two_stage_dry_vocal and StemKind.VOCALS in requested:
+        return raw_stage0_vocals
+    if StemKind.VOCALS in requested and StemKind.VOCALS in stitched_stems:
+        return stitched_stems[StemKind.VOCALS]
+    if (
+        StemKind.LEAD_VOCALS in requested
+        and StemKind.BACKING_VOCALS in requested
+        and StemKind.LEAD_VOCALS in stitched_stems
+        and StemKind.BACKING_VOCALS in stitched_stems
+    ):
+        return np.ascontiguousarray(
+            stitched_stems[StemKind.LEAD_VOCALS].astype(np.float64)
+            + stitched_stems[StemKind.BACKING_VOCALS].astype(np.float64),
+            dtype=np.float32,
+        )
+    if StemKind.LEAD_VOCALS in requested and StemKind.LEAD_VOCALS in stitched_stems:
+        return stitched_stems[StemKind.LEAD_VOCALS]
+    return raw_stage0_vocals
+
 
 def _resolve_stem_kind_from_output_name(name: str) -> StemKind | None:
     normalized = name.strip().lower().replace("-", "_")
     if normalized in _STEM_NAME_ALIASES:
         return _STEM_NAME_ALIASES[normalized]
-    for alias, stem_kind in _STEM_NAME_ALIASES.items():
-        if alias in normalized:
+    for pattern, stem_kind in _STEM_NAME_ALIAS_PATTERNS:
+        if pattern.search(normalized) is not None:
             return stem_kind
     return None
 
@@ -1770,6 +1863,7 @@ class OnnxStemEngine:
         *,
         two_stage_dry_vocal: bool = False,
         bleed_gate_enabled: bool = False,
+        model_produced_stems: set[StemKind] | None = None,
     ) -> dict[StemKind, NDArray[np.float32]]:
         inputs = self._handle.session.get_inputs()
         input_meta = inputs[0]
@@ -1799,6 +1893,7 @@ class OnnxStemEngine:
             phase_exact_subtraction=phase_exact_subtraction,
             two_stage_dry_vocal=two_stage_dry_vocal,
             bleed_gate_enabled=bleed_gate_enabled,
+            model_produced_stems=model_produced_stems,
         )
 
     def _extract_segment_stems_stft(
@@ -1809,6 +1904,7 @@ class OnnxStemEngine:
         *,
         two_stage_dry_vocal: bool = False,
         bleed_gate_enabled: bool = False,
+        model_produced_stems: set[StemKind] | None = None,
     ) -> dict[StemKind, NDArray[np.float32]]:
         seg_len, channels = segment.shape
         seg_for_stft = segment
@@ -1944,6 +2040,7 @@ class OnnxStemEngine:
             phase_exact_subtraction=phase_exact_subtraction,
             two_stage_dry_vocal=two_stage_dry_vocal,
             bleed_gate_enabled=bleed_gate_enabled,
+            model_produced_stems=model_produced_stems,
         )
 
     def _to_segment_f32(
@@ -2049,25 +2146,51 @@ class OnnxStemEngine:
             }
 
         fallback_order = self._stem_order_for_count(len(raw_outputs), requested_stems)
+        assignments = self._assign_output_stem_kinds(output_metas, len(raw_outputs), fallback_order)
         mapped: dict[StemKind, NDArray[np.float32]] = {}
         for idx, raw in enumerate(raw_outputs):
-            resolved = (
-                _resolve_stem_kind_from_output_name(output_metas[idx].name)
-                if idx < len(output_metas)
-                else None
-            )
-            stem_kind = (
-                resolved
-                if (resolved is not None and resolved not in mapped)
-                else fallback_order[idx]
-            )
-            mapped[stem_kind] = self._to_segment_f32(
+            selected_stem = assignments[idx]
+            if selected_stem is None:
+                continue
+            mapped[selected_stem] = self._to_segment_f32(
                 raw,
                 seg_len=seg_len,
                 channels=channels,
                 channels_last=channels_last,
             )
         return mapped
+
+    @staticmethod
+    def _assign_output_stem_kinds(
+        output_metas: Sequence[_OnnxNodeArgProtocol],
+        count: int,
+        fallback_order: Sequence[StemKind],
+    ) -> list[StemKind | None]:
+        """Assign ONNX outputs to stems in two passes: explicit names first, then fallbacks."""
+        assignments: list[StemKind | None] = [None] * count
+        claimed: set[StemKind] = set()
+        # Pass 1: honor every unique explicitly named output tensor before unnamed fallbacks.
+        for idx in range(count):
+            resolved = (
+                _resolve_stem_kind_from_output_name(output_metas[idx].name)
+                if idx < len(output_metas)
+                else None
+            )
+            if resolved is not None and resolved not in claimed:
+                assignments[idx] = resolved
+                claimed.add(resolved)
+        # Pass 2: assign remaining unnamed/duplicate outputs without stealing Pass-1 claims.
+        for idx in range(count):
+            if assignments[idx] is not None:
+                continue
+            if idx < len(fallback_order) and fallback_order[idx] not in claimed:
+                selected: StemKind | None = fallback_order[idx]
+            else:
+                selected = next((s for s in fallback_order if s not in claimed), None)
+            if selected is not None:
+                assignments[idx] = selected
+                claimed.add(selected)
+        return assignments
 
     def _map_stft_outputs(
         self,
@@ -2100,19 +2223,13 @@ class OnnxStemEngine:
             return {stem_kind: onnx_tensor_to_stft(arr, channels=channels)}
 
         fallback_order = self._stem_order_for_count(len(raw_outputs), requested_stems)
+        assignments = self._assign_output_stem_kinds(output_metas, len(raw_outputs), fallback_order)
         mapped: dict[StemKind, NDArray[np.complex64]] = {}
         for idx, raw in enumerate(raw_outputs):
-            resolved = (
-                _resolve_stem_kind_from_output_name(output_metas[idx].name)
-                if idx < len(output_metas)
-                else None
-            )
-            stem_kind = (
-                resolved
-                if (resolved is not None and resolved not in mapped)
-                else fallback_order[idx]
-            )
-            mapped[stem_kind] = onnx_tensor_to_stft(
+            selected_stem = assignments[idx]
+            if selected_stem is None:
+                continue
+            mapped[selected_stem] = onnx_tensor_to_stft(
                 np.asarray(raw, dtype=np.float32), channels=channels
             )
         return mapped
@@ -2126,7 +2243,10 @@ class OnnxStemEngine:
         phase_exact_subtraction: bool,
         two_stage_dry_vocal: bool = False,
         bleed_gate_enabled: bool = False,
+        model_produced_stems: set[StemKind] | None = None,
     ) -> dict[StemKind, NDArray[np.float32]]:
+        if model_produced_stems is not None:
+            model_produced_stems.update(produced.keys())
         # Enforce phase-exact polarity-inverted vocal subtraction whenever instrumental
         # is requested with phase_exact_subtraction=True (per docs/SPEC.md), even when
         # a 2-stem model also emits a direct neural instrumental output.
@@ -2270,6 +2390,7 @@ class OnnxStemEngine:
             total_passes += len(starts)
 
         per_stem_chunks: dict[StemKind, list[NDArray[np.float32]]] = {}
+        model_produced_stems: set[StemKind] = set()
         completed_passes = 0
         hop_used = seg_frames // ov
 
@@ -2294,6 +2415,7 @@ class OnnxStemEngine:
                         phase_exact_subtraction,
                         two_stage_dry_vocal=two_stage_dry_vocal,
                         bleed_gate_enabled=bleed_gate_enabled,
+                        model_produced_stems=model_produced_stems,
                     )
                 else:
                     seg_out = self._extract_segment_stems_time(
@@ -2302,6 +2424,7 @@ class OnnxStemEngine:
                         phase_exact_subtraction,
                         two_stage_dry_vocal=two_stage_dry_vocal,
                         bleed_gate_enabled=bleed_gate_enabled,
+                        model_produced_stems=model_produced_stems,
                     )
 
                 w_slice_1d = win_1d[:valid_len]
@@ -2358,21 +2481,40 @@ class OnnxStemEngine:
                     "two_stage_dry_vocal=True requires an extracted vocal stem "
                     "(vocals or lead_vocals), but none was produced."
                 )
+            eff_karaoke_hop = self._config.karaoke_hop_length
+            if (
+                eff_karaoke_hop is None
+                and self._config.karaoke_n_fft is not None
+                and self._config.karaoke_n_fft // 2 < DEFAULT_STFT_HOP_LENGTH
+            ):
+                eff_karaoke_hop = self._config.karaoke_n_fft // 2
+            eff_dereverb_hop = self._config.dereverb_hop_length
+            if (
+                eff_dereverb_hop is None
+                and self._config.dereverb_n_fft is not None
+                and self._config.dereverb_n_fft // 2 < DEFAULT_STFT_HOP_LENGTH
+            ):
+                eff_dereverb_hop = self._config.dereverb_n_fft // 2
             dry_result = extract_dry_lead_vocal(
                 vocal_audio,
                 sample_rate_hz=sr,
                 karaoke_model_path=self._config.karaoke_model_path,
                 dereverb_model_path=self._config.dereverb_model_path,
+                prefer_gpu=self._config.prefer_gpu,
+                preferred_providers=self._config.preferred_providers,
+                allow_cpu_fallback=self._config.allow_cpu_fallback,
                 karaoke_n_fft=self._config.karaoke_n_fft,
-                karaoke_hop_length=self._config.karaoke_hop_length,
+                karaoke_hop_length=eff_karaoke_hop,
                 karaoke_compensate=self._config.karaoke_compensate,
                 karaoke_invert_primary_output=self._config.karaoke_invert_primary_output,
                 karaoke_model_sample_rate_hz=self._config.karaoke_model_sample_rate_hz,
                 dereverb_n_fft=self._config.dereverb_n_fft,
-                dereverb_hop_length=self._config.dereverb_hop_length,
+                dereverb_hop_length=eff_dereverb_hop,
                 dereverb_compensate=self._config.dereverb_compensate,
                 dereverb_invert_primary_output=self._config.dereverb_invert_primary_output,
                 dereverb_model_sample_rate_hz=self._config.dereverb_model_sample_rate_hz,
+                allow_gpl_external_data=self._allow_gpl_external_data,
+                allow_unstated_verify=self._allow_unstated_verify,
             )
             stitched_stems[StemKind.LEAD_VOCALS] = dry_result.dry_lead_vocals
             # Do NOT overwrite StemKind.VOCALS with dry_lead_vocals when LEAD_VOCALS is also
@@ -2405,26 +2547,12 @@ class OnnxStemEngine:
         # is requested, subtract the full Stage-0 vocal stem so stripped backing harmonies
         # and studio vocal reverb are NOT injected back into INSTRUMENTAL.
         if phase_exact_subtraction and StemKind.INSTRUMENTAL in requested:
-            final_vocal_ref: NDArray[np.float32] | None
-            if two_stage_dry_vocal and StemKind.VOCALS in requested:
-                final_vocal_ref = raw_stage0_vocals
-            elif StemKind.VOCALS in requested and StemKind.VOCALS in stitched_stems:
-                final_vocal_ref = stitched_stems[StemKind.VOCALS]
-            elif (
-                StemKind.LEAD_VOCALS in requested
-                and StemKind.BACKING_VOCALS in requested
-                and StemKind.LEAD_VOCALS in stitched_stems
-                and StemKind.BACKING_VOCALS in stitched_stems
-            ):
-                final_vocal_ref = np.ascontiguousarray(
-                    stitched_stems[StemKind.LEAD_VOCALS].astype(np.float64)
-                    + stitched_stems[StemKind.BACKING_VOCALS].astype(np.float64),
-                    dtype=np.float32,
-                )
-            elif StemKind.LEAD_VOCALS in requested and StemKind.LEAD_VOCALS in stitched_stems:
-                final_vocal_ref = stitched_stems[StemKind.LEAD_VOCALS]
-            else:
-                final_vocal_ref = raw_stage0_vocals
+            final_vocal_ref = _select_vocal_partition(
+                requested=requested,
+                stitched_stems=stitched_stems,
+                raw_stage0_vocals=raw_stage0_vocals,
+                two_stage_dry_vocal=two_stage_dry_vocal,
+            )
             if final_vocal_ref is not None:
                 stitched_stems[StemKind.INSTRUMENTAL] = np.ascontiguousarray(
                     stereo + (-final_vocal_ref), dtype=np.float32
@@ -2446,15 +2574,52 @@ class OnnxStemEngine:
                     stereo + (-stitched_stems[StemKind.LEAD_VOCALS]), dtype=np.float32
                 )
         elif phase_exact_subtraction and StemKind.OTHER in requested:
-            other_members = [
-                stem_kind
-                for stem_kind in requested
-                if stem_kind is not StemKind.OTHER and stem_kind in stitched_stems
-            ]
-            if other_members:
+            # Recompute OTHER as mix residual ONLY when a full partition of all non-OTHER
+            # stems emitted by the model is present (never on partial subsets like
+            # (DRUMS, OTHER) omitting BASS/VOCALS), and subtract at most ONE vocal partition
+            # so VOCALS + LEAD_VOCALS/BACKING_VOCALS are never double-subtracted.
+            model_non_other = model_produced_stems - {StemKind.OTHER}
+            model_non_vocal_non_other = model_non_other - _VOCAL_STEM_KINDS
+            model_vocal_stems = model_non_other & _VOCAL_STEM_KINDS
+            model_has_vocal = bool(model_vocal_stems)
+
+            all_non_vocal_present = all(
+                stem_kind in requested and stem_kind in stitched_stems
+                for stem_kind in model_non_vocal_non_other
+            )
+            if two_stage_dry_vocal:
+                vocal_partition_requested = any(
+                    stem_kind in requested for stem_kind in _VOCAL_STEM_KINDS
+                )
+            else:
+                vocal_partition_requested = all(
+                    stem_kind in requested and stem_kind in stitched_stems
+                    for stem_kind in model_vocal_stems
+                )
+
+            vocal_partition: NDArray[np.float32] | None = None
+            if model_has_vocal and vocal_partition_requested:
+                vocal_partition = _select_vocal_partition(
+                    requested=requested,
+                    stitched_stems=stitched_stems,
+                    raw_stage0_vocals=raw_stage0_vocals,
+                    two_stage_dry_vocal=two_stage_dry_vocal,
+                )
+
+            full_partition_present = (
+                bool(model_non_other)
+                and all_non_vocal_present
+                and (
+                    not model_has_vocal
+                    or (vocal_partition_requested and vocal_partition is not None)
+                )
+            )
+            if full_partition_present:
                 residual = stereo.astype(np.float64)
-                for stem_kind in other_members:
+                for stem_kind in model_non_vocal_non_other:
                     residual -= stitched_stems[stem_kind].astype(np.float64)
+                if vocal_partition is not None:
+                    residual -= vocal_partition.astype(np.float64)
                 stitched_stems[StemKind.OTHER] = np.ascontiguousarray(residual, dtype=np.float32)
 
         final_stems = {stem: stitched_stems[stem] for stem in requested}
@@ -3078,6 +3243,11 @@ class SubprocessStemSeparator:
             raise ContractValidationError("model_manager must be a ModelManager instance.")
         if not isinstance(cache_store, DiskStemCacheStore):
             raise ContractValidationError("cache_store must be a DiskStemCacheStore instance.")
+        if cache_store.channels != 2:
+            raise ContractValidationError(
+                "SubprocessStemSeparator requires a stereo (channels=2) DiskStemCacheStore, "
+                f"got channels={cache_store.channels!r}."
+            )
 
         self._model_manager = model_manager
         self._cache_store = cache_store
@@ -3153,8 +3323,13 @@ class SubprocessStemSeparator:
         if profile is not None:
             if n_fft == DEFAULT_STFT_N_FFT and profile.n_fft is not None:
                 n_fft = profile.n_fft
-            if hop_length == DEFAULT_STFT_HOP_LENGTH and profile.hop_length is not None:
+            if (
+                hop_length == DEFAULT_STFT_HOP_LENGTH
+                and profile.hop_length is not None
+                and profile.hop_length <= n_fft // 2
+            ):
                 hop_length = profile.hop_length
+            hop_length = min(hop_length, n_fft // 2)
             if segment_frames == DEFAULT_SEGMENT_FRAMES and profile.segment_frames is not None:
                 segment_frames = profile.segment_frames
             if abs(compensate - 1.0) < 1e-9 and abs(profile.compensate - 1.0) > 1e-9:
@@ -3210,6 +3385,14 @@ class SubprocessStemSeparator:
                 validate_track_b_model_path(karaoke_path)
                 karaoke_sha = compute_streaming_sha256(Path(karaoke_path))
 
+            effective_karaoke_n_fft = (
+                karaoke_n_fft if karaoke_n_fft is not None else DEFAULT_STFT_N_FFT
+            )
+            if karaoke_hop_length is not None:
+                karaoke_hop_length = min(karaoke_hop_length, effective_karaoke_n_fft // 2)
+            elif effective_karaoke_n_fft // 2 < DEFAULT_STFT_HOP_LENGTH:
+                karaoke_hop_length = effective_karaoke_n_fft // 2
+
             if dereverb_path is None:
                 resolved_derev = self._resolve_installed_onnx_for_task(ModelTask.DEREVERB)
                 if resolved_derev is not None:
@@ -3228,6 +3411,14 @@ class SubprocessStemSeparator:
             else:
                 validate_track_b_model_path(dereverb_path)
                 dereverb_sha = compute_streaming_sha256(Path(dereverb_path))
+
+            effective_dereverb_n_fft = (
+                dereverb_n_fft if dereverb_n_fft is not None else DEFAULT_STFT_N_FFT
+            )
+            if dereverb_hop_length is not None:
+                dereverb_hop_length = min(dereverb_hop_length, effective_dereverb_n_fft // 2)
+            elif effective_dereverb_n_fft // 2 < DEFAULT_STFT_HOP_LENGTH:
+                dereverb_hop_length = effective_dereverb_n_fft // 2
 
             extra_map = dict(params.extra_options)
             extra_map["karaoke_stage"] = f"onnx:{karaoke_sha}" if karaoke_sha is not None else "dsp"
@@ -3282,6 +3473,32 @@ class SubprocessStemSeparator:
 
         return effective_params, cfg
 
+    @staticmethod
+    def _build_cache_hit_telemetry(
+        *,
+        params: StemSeparationParams,
+        engine_config: SeparationEngineConfig,
+    ) -> SeparationInferenceTelemetry:
+        return SeparationInferenceTelemetry(
+            forward_passes=0,
+            chunk_count=0,
+            overlap=params.overlap,
+            segment_frames=engine_config.segment_frames,
+            hop_frames=max(1, engine_config.segment_frames // params.overlap),
+            input_domain=engine_config.input_domain,
+            session_telemetry=SeparationSessionTelemetry(
+                requested_providers=(),
+                active_providers=("DiskCacheHit",),
+                fell_back_to_cpu=False,
+                fallback_reason=None,
+                directml_configured=False,
+                enable_mem_pattern=True,
+                execution_mode="CACHE",
+            ),
+            two_stage_dry_vocal=params.two_stage_dry_vocal,
+            bleed_gate_enabled=params.bleed_gate_enabled,
+        )
+
     def _make_cached_job(
         self,
         *,
@@ -3308,25 +3525,7 @@ class SubprocessStemSeparator:
             allow_gpl_external_data=self._model_manager.allow_gpl_external_data,
             allow_unstated_verify=self._model_manager.allow_unstated_verify,
         )
-        telemetry = SeparationInferenceTelemetry(
-            forward_passes=0,
-            chunk_count=0,
-            overlap=params.overlap,
-            segment_frames=engine_config.segment_frames,
-            hop_frames=max(1, engine_config.segment_frames // params.overlap),
-            input_domain=engine_config.input_domain,
-            session_telemetry=SeparationSessionTelemetry(
-                requested_providers=(),
-                active_providers=("DiskCacheHit",),
-                fell_back_to_cpu=False,
-                fallback_reason=None,
-                directml_configured=False,
-                enable_mem_pattern=True,
-                execution_mode="CACHE",
-            ),
-            two_stage_dry_vocal=params.two_stage_dry_vocal,
-            bleed_gate_enabled=params.bleed_gate_enabled,
-        )
+        telemetry = self._build_cache_hit_telemetry(params=params, engine_config=engine_config)
         cache_paths = {
             stem: self._cache_store.resolve_path(key) for stem, key in cached_keys.items()
         }
@@ -3477,6 +3676,10 @@ class SubprocessStemSeparator:
                 for stem in requested
             }
             if all(self._cache_store.contains(key) for key in cached_keys.values()):
+                self._last_telemetry = self._build_cache_hit_telemetry(
+                    params=effective_params,
+                    engine_config=resolved_cfg,
+                )
                 return cached_keys
 
         job = self._pool.submit(

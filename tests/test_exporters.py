@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -91,7 +92,6 @@ from mashup_studio.timeline_wgpu import create_wgpu_device
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from pathlib import Path
 
     import wgpu
     from numpy.typing import NDArray
@@ -3154,3 +3154,130 @@ def test_pass3_variable_tempo_mid_beat_trim_cross_track_phrases_and_subbar_phras
         for n in ET.parse(xml_7b).getroot().findall(".//TRACK/POSITION_MARK")
     }
     assert marks_7b["Intro"] == pytest.approx(0.0, abs=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# Slice B Regression Tests (B-EX-1 .. B-EX-3)
+# ---------------------------------------------------------------------------
+
+
+def test_b_ex_1_export_mp3_320_cbr_handles_relative_filename_with_colons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B-EX-1: Relative output MP3 filename containing colons encodes cleanly via file: URL."""
+    monkeypatch.chdir(tmp_path)
+    audio = _synth_stereo_audio(duration_seconds=0.5, sample_rate_hz=SR)
+    meta = ExportMetadata(
+        title="Midnight 12:30 Mashup",
+        artist="DJ Colon",
+        bpm=126.0,
+        camelot_key=CamelotKey.parse("8A"),
+    )
+    rel_mp3 = Path("12:30_mashup.mp3")
+    out = export_mp3_320_cbr(audio, rel_mp3, SR, meta)
+    assert out == rel_mp3
+    assert rel_mp3.is_file()
+    assert rel_mp3.stat().st_size > 1_000
+
+    tags = read_id3v2_tags(rel_mp3)
+    assert tags["TIT2"] == "Midnight 12:30 Mashup"
+    assert tags["TPE1"] == "DJ Colon"
+    assert tags["TBPM"] == "126"
+
+
+def test_b_ex_2_export_rekordbox_xml_sanitizes_xml_control_characters(tmp_path: Path) -> None:
+    """B-EX-2: Illegal XML 1.0 control characters are stripped so Rekordbox XML is well-formed."""
+    audio_path = tmp_path / "clean.wav"
+    soundfile.write(str(audio_path), _synth_stereo_audio(0.25, SR), SR, subtype="PCM_24")
+    xml_path = tmp_path / "sanitized.xml"
+    meta = ExportMetadata(
+        title="Drop\x00\x07\x0b\x0c\x1f\x7fTitle",
+        artist="DJ\x01\x08Mix",
+        album="Set\x0e2026",
+        comment="Line1\x02\x1b\tOK\nLine2",
+        bpm=128.0,
+    )
+    cues = (
+        CueMarker(
+            cue_id="cue-ctrl",
+            label="Chorus\x00\x07\x1f\x7fDrop",
+            position_beats=4.0,
+            kind=CueKind.HOT_CUE,
+            color_hex="#FF0000",
+        ),
+    )
+
+    export_rekordbox_xml(
+        xml_path,
+        audio_path=audio_path,
+        metadata=meta,
+        duration_seconds=16.0,
+        sample_rate_hz=SR,
+        cue_markers=cues,
+    )
+
+    # Must parse cleanly as well-formed XML 1.0 via both ElementTree and pyrekordbox
+    root = ET.parse(xml_path).getroot()
+    track = root.find(".//COLLECTION/TRACK")
+    assert track is not None
+    assert track.attrib["Name"] == "DropTitle"
+    assert track.attrib["Artist"] == "DJMix"
+    assert track.attrib["Album"] == "Set2026"
+    assert track.attrib["Comments"] == "Line1\tOK\nLine2"
+
+    marks = track.findall("POSITION_MARK")
+    assert any(m.attrib["Name"] == "ChorusDrop" for m in marks)
+    parsed_rb = RekordboxXml(xml_path)
+    assert len(parsed_rb.get_tracks()) == 1
+
+
+def test_b_ex_3_export_rekordbox_xml_rejects_invalid_duration_seconds(tmp_path: Path) -> None:
+    """B-EX-3: export_rekordbox_xml rejects bool, NaN, Inf, and <= 0 duration_seconds."""
+    audio_path = tmp_path / "dur.wav"
+    xml_path = tmp_path / "dur.xml"
+    meta = ExportMetadata(title="Dur Test", artist="DJ", bpm=128.0)
+
+    for bad_dur in (True, False, 0.0, -1.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ContractValidationError, match="duration_seconds"):
+            export_rekordbox_xml(
+                xml_path,
+                audio_path=audio_path,
+                metadata=meta,
+                duration_seconds=bad_dur,
+                sample_rate_hz=SR,
+            )
+
+
+def test_p2_b_8_xml_sanitizer_strips_surrogates_and_noncharacters(tmp_path: Path) -> None:
+    """P2-B-8: _XML_ILLEGAL_CONTROL_RE strips UTF-16 surrogates and U+FFFE/U+FFFF cleanly."""
+    from mashup_studio.exporters import _sanitize_xml_text
+
+    assert _sanitize_xml_text("A\ud800B\udfffC\ufffeD\uffffE\t\n\rCafé") == "ABCDE\t\n\rCafé"
+
+    audio_path = tmp_path / "surrogate_clean.wav"
+    soundfile.write(str(audio_path), _synth_stereo_audio(0.25, SR), SR, subtype="PCM_24")
+    xml_path = tmp_path / "surrogate_sanitized.xml"
+    meta = ExportMetadata(
+        title="Mix\ud800\udfff\ufffe\uffffLive",
+        artist="DJ\ud83dMix",
+        album="Club\uffff2026",
+        comment="OK\ufffe\tLine2",
+        bpm=128.0,
+    )
+    export_rekordbox_xml(
+        xml_path,
+        audio_path=audio_path,
+        metadata=meta,
+        duration_seconds=8.0,
+        sample_rate_hz=SR,
+    )
+
+    root = ET.parse(xml_path).getroot()
+    track = root.find(".//COLLECTION/TRACK")
+    assert track is not None
+    assert track.attrib["Name"] == "MixLive"
+    assert track.attrib["Artist"] == "DJMix"
+    assert track.attrib["Album"] == "Club2026"
+    assert track.attrib["Comments"] == "OK\tLine2"
+    assert len(RekordboxXml(xml_path).get_tracks()) == 1

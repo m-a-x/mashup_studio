@@ -1259,3 +1259,488 @@ def test_builtin_onnx_models_have_verified_https_urls_and_inference_profiles(
         ModelInferenceProfile(stft_window="blackman")
     with pytest.raises(ContractValidationError, match="n_fft"):
         ModelInferenceProfile(n_fft=2049)
+
+
+# ---------------------------------------------------------------------------
+# Slice B Regression Tests (B-MM-1 .. B-MM-6)
+# ---------------------------------------------------------------------------
+
+
+def test_b_mm_1_persisted_custom_models_cannot_hijack_builtin_id_or_filename(
+    tmp_path: Path,
+) -> None:
+    """B-MM-1: custom_models.json cannot override built-in IDs or collide filenames."""
+    import json
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    legit_sha = _sha256_bytes(b"legit-custom-weights")
+    bogus_sha = _sha256_bytes(b"hijack-weights")
+    tampered = [
+        # 1. Attempt to hijack default MIT built-in ID
+        {
+            "model_id": "scnet-4stem-onnx",
+            "filename": "hijacked_scnet.onnx",
+            "sha256": bogus_sha,
+            "code_license": "MIT",
+            "weights_tier": "mit",
+            "display_name": "Hijacked SCNet",
+            "family": "custom_onnx",
+            "task": "multi_stem_4",
+        },
+        # 2. Attempt to hijack opt-in built-in ID
+        {
+            "model_id": "anvuew-dereverb-mel-band-roformer",
+            "filename": "hijacked_anvuew.onnx",
+            "sha256": bogus_sha,
+            "code_license": "MIT",
+            "weights_tier": "gpl_external_data",
+            "display_name": "Hijacked Anvuew",
+            "family": "custom_onnx",
+            "task": "dereverb",
+        },
+        # 3. Attempt case-insensitive filename collision with built-in scnet_cpu.onnx
+        {
+            "model_id": "sneaky-filename-collider",
+            "filename": "SCNET_CPU.ONNX",
+            "sha256": bogus_sha,
+            "code_license": "MIT",
+            "weights_tier": "mit",
+            "display_name": "Collider",
+            "family": "custom_onnx",
+            "task": "vocal_separation",
+        },
+        # 4. Legitimate custom entry must still load cleanly
+        {
+            "model_id": "legit-custom-onnx",
+            "filename": "legit_custom.onnx",
+            "sha256": legit_sha,
+            "code_license": "MIT",
+            "weights_tier": "mit",
+            "display_name": "Legit Custom",
+            "family": "custom_onnx",
+            "task": "vocal_separation",
+        },
+        # 5. Case-insensitive collision against earlier legit custom entry must be skipped
+        {
+            "model_id": "duplicate-custom-filename",
+            "filename": "LEGIT_CUSTOM.ONNX",
+            "sha256": bogus_sha,
+            "code_license": "MIT",
+            "weights_tier": "mit",
+            "display_name": "Dup Custom",
+            "family": "custom_onnx",
+            "task": "vocal_separation",
+        },
+    ]
+    (models_dir / "custom_models.json").write_text(json.dumps(tampered), encoding="utf-8")
+
+    mgr = ModelManager(models_dir=models_dir, allow_gpl_external_data=True)
+    builtin_scnet = next(e for e in BUILTIN_MODEL_CATALOG if e.model_id == "scnet-4stem-onnx")
+    builtin_anvuew = next(
+        e for e in BUILTIN_MODEL_CATALOG if e.model_id == "anvuew-dereverb-mel-band-roformer"
+    )
+    assert mgr.get_entry("scnet-4stem-onnx").sha256 == builtin_scnet.sha256
+    assert mgr.get_entry("scnet-4stem-onnx").filename == builtin_scnet.filename
+    assert mgr.get_entry("anvuew-dereverb-mel-band-roformer").sha256 == builtin_anvuew.sha256
+    assert mgr.get_entry("legit-custom-onnx").sha256 == legit_sha
+    with pytest.raises(KeyError):
+        mgr.get_entry("sneaky-filename-collider")
+    with pytest.raises(KeyError):
+        mgr.get_entry("duplicate-custom-filename")
+
+
+def test_b_mm_2_verified_receipts_merge_auto_reload_concurrency_and_readonly(
+    tmp_path: Path,
+) -> None:
+    """B-MM-2: Concurrent receipt read-merge-write, auto-reload on change, and read-only dirs."""
+    import concurrent.futures
+    import json
+    import os
+    import stat
+
+    models_dir = tmp_path / "models"
+    payload_a = b"model-a-payload-bytes"
+    payload_b = b"model-b-payload-bytes"
+    ref_a = ModelCheckpointRef(
+        model_id="concurrent-a",
+        filename="concurrent_a.onnx",
+        sha256=_sha256_bytes(payload_a),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    ref_b = ModelCheckpointRef(
+        model_id="concurrent-b",
+        filename="concurrent_b.onnx",
+        sha256=_sha256_bytes(payload_b),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+
+    mgr_a = ModelManager(models_dir=models_dir)
+    mgr_b = ModelManager(models_dir=models_dir)
+    for mgr in (mgr_a, mgr_b):
+        mgr.register_model(ref_a)
+        mgr.register_model(ref_b)
+
+    mgr_a.download_model("concurrent-a", downloader=lambda _e, dst: dst.write_bytes(payload_a))
+    # mgr_b has NOT reloaded yet; writing receipt for model B must merge (not clobber model A)
+    mgr_b.download_model("concurrent-b", downloader=lambda _e, dst: dst.write_bytes(payload_b))
+
+    on_disk = json.loads(mgr_a.verified_receipts_path.read_text(encoding="utf-8"))
+    assert "concurrent_a.onnx" in on_disk
+    assert "concurrent_b.onnx" in on_disk
+
+    # Auto-reload when receipt file changes on disk
+    assert mgr_a.has_valid_verification_receipt("concurrent-b") is True
+    assert mgr_b.has_valid_verification_receipt("concurrent-a") is True
+
+    # Explicit reload_verified_receipts reflects external deletion
+    mgr_a.verified_receipts_path.unlink()
+    mgr_a.reload_verified_receipts()
+    assert mgr_a.has_valid_verification_receipt("concurrent-a") is False
+
+    # Multi-threaded concurrent verification preserves all receipts atomically
+    refs = []
+    for idx in range(6):
+        data = f"threaded-model-{idx}".encode()
+        ref = ModelCheckpointRef(
+            model_id=f"thread-model-{idx}",
+            filename=f"thread_model_{idx}.onnx",
+            sha256=_sha256_bytes(data),
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        (models_dir / ref.filename).write_bytes(data)
+        refs.append(ref)
+
+    def _verify_one(ref: ModelCheckpointRef) -> bool:
+        local_mgr = ModelManager(models_dir=models_dir)
+        local_mgr.register_model(ref)
+        local_mgr.verify_installed(ref.model_id)
+        return local_mgr.has_valid_verification_receipt(ref.model_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_verify_one, refs))
+    assert all(results)
+    final_disk = json.loads(mgr_a.verified_receipts_path.read_text(encoding="utf-8"))
+    for ref in refs:
+        assert ref.filename in final_disk
+
+    # Read-only models_dir is tolerated gracefully on reload, receipt check, and verify
+    if os.geteuid() != 0:
+        orig_mode = stat.S_IMODE(models_dir.stat().st_mode)
+        models_dir.chmod(0o555)
+        try:
+            ro_mgr = ModelManager(models_dir=models_dir)
+            ro_mgr.register_model(refs[0])
+            ro_mgr.reload_verified_receipts()
+            assert ro_mgr.has_valid_verification_receipt(refs[0].model_id) is True
+            ro_mgr.verify_installed(refs[0].model_id)
+        finally:
+            models_dir.chmod(orig_mode)
+
+
+def test_b_mm_3_stale_receipts_cleared_on_all_failure_and_replacement_paths(
+    tmp_path: Path,
+) -> None:
+    """B-MM-3: Stale receipts cleared on missing/0-byte verify, download fail, overwrite."""
+    import json
+
+    models_dir = tmp_path / "models"
+    mgr = ModelManager(models_dir=models_dir)
+    payload = b"valid-model-weights-v1"
+    ref = ModelCheckpointRef(
+        model_id="receipt-clear-test",
+        filename="receipt_clear.onnx",
+        sha256=_sha256_bytes(payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref)
+
+    def _receipt_keys() -> set[str]:
+        if not mgr.verified_receipts_path.is_file():
+            return set()
+        return set(json.loads(mgr.verified_receipts_path.read_text(encoding="utf-8")).keys())
+
+    # 1. Missing file in verify_installed clears stale receipt
+    inst = mgr.download_model(ref.model_id, downloader=lambda _e, dst: dst.write_bytes(payload))
+    assert "receipt_clear.onnx" in _receipt_keys()
+    inst.path.unlink()
+    with pytest.raises(CacheIntegrityError, match="not installed"):
+        mgr.verify_installed(ref.model_id)
+    assert "receipt_clear.onnx" not in _receipt_keys()
+
+    # 2. 0-byte file in verify_installed clears stale receipt
+    inst = mgr.download_model(ref.model_id, downloader=lambda _e, dst: dst.write_bytes(payload))
+    assert "receipt_clear.onnx" in _receipt_keys()
+    inst.path.write_bytes(b"")
+    with pytest.raises(CacheIntegrityError, match="empty"):
+        mgr.verify_installed(ref.model_id, remove_corrupted=False)
+    assert "receipt_clear.onnx" not in _receipt_keys()
+
+    # 3. Missing & 0-byte files in verify_all_installed clear stale receipts
+    inst = mgr.download_model(ref.model_id, downloader=lambda _e, dst: dst.write_bytes(payload))
+    inst.path.write_bytes(b"")
+    audit_zero = mgr.verify_all_installed(remove_corrupted=False)
+    assert audit_zero[ref.model_id].verified is False
+    assert "receipt_clear.onnx" not in _receipt_keys()
+
+    inst = mgr.download_model(
+        ref.model_id,
+        downloader=lambda _e, dst: dst.write_bytes(payload),
+        overwrite=True,
+    )
+    assert "receipt_clear.onnx" in _receipt_keys()
+    inst.path.unlink()
+    mgr.verify_all_installed()
+    assert "receipt_clear.onnx" not in _receipt_keys()
+
+    # 4. Corrupt and 0-byte existing file in download_model(overwrite=False) clear stale receipt
+    for bad_bytes in (b"corrupted-data", b""):
+        inst = mgr.download_model(
+            ref.model_id,
+            downloader=lambda _e, dst: dst.write_bytes(payload),
+            overwrite=True,
+        )
+        assert "receipt_clear.onnx" in _receipt_keys()
+        inst.path.write_bytes(bad_bytes)
+
+        def _failing_dl(_e: ModelCatalogEntry, _dst: Path) -> None:
+            raise MashupStudioError("network down")
+
+        with pytest.raises(MashupStudioError, match="network down"):
+            mgr.download_model(ref.model_id, downloader=_failing_dl, overwrite=False)
+        assert "receipt_clear.onnx" not in _receipt_keys()
+
+    # 5. register_model(overwrite=True) with changed sha256 or filename clears stale receipt
+    mgr.download_model(
+        ref.model_id,
+        downloader=lambda _e, dst: dst.write_bytes(payload),
+        overwrite=True,
+    )
+    assert "receipt_clear.onnx" in _receipt_keys()
+    ref_v2 = ModelCheckpointRef(
+        model_id=ref.model_id,
+        filename=ref.filename,
+        sha256=_sha256_bytes(b"different-sha-v2"),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref_v2, overwrite=True)
+    assert "receipt_clear.onnx" not in _receipt_keys()
+
+    # 6. install_custom_onnx(overwrite=True) with new filename clears old receipt & unlinks old file
+    src_old = tmp_path / "custom_old.onnx"
+    src_new = tmp_path / "custom_new.onnx"
+    src_old.write_bytes(b"old-custom-onnx-bytes")
+    src_new.write_bytes(b"new-custom-onnx-bytes")
+
+    old_inst = mgr.install_custom_onnx(src_old, model_id="custom-replace", overwrite=True)
+    assert old_inst.path.is_file()
+    assert old_inst.entry.filename in _receipt_keys()
+
+    new_inst = mgr.install_custom_onnx(src_new, model_id="custom-replace", overwrite=True)
+    assert new_inst.entry.filename != old_inst.entry.filename
+    assert new_inst.path.is_file()
+    assert not old_inst.path.exists()
+    assert old_inst.entry.filename not in _receipt_keys()
+    assert new_inst.entry.filename in _receipt_keys()
+
+
+def test_b_mm_4_has_valid_verification_receipt_enforces_track_b_opt_in_tiers(
+    tmp_path: Path,
+) -> None:
+    """B-MM-4: has_valid_verification_receipt rejects non-opted-in and unknown models."""
+    models_dir = tmp_path / "models"
+    gpl_payload = b"opt-in-gpl-external-data"
+    unstated_payload = b"opt-in-unstated-weights"
+    gpl_ref = ModelCheckpointRef(
+        model_id="optin-gpl-receipt",
+        filename="optin_gpl.onnx",
+        sha256=_sha256_bytes(gpl_payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.GPL_EXTERNAL_DATA,
+    )
+    unstated_ref = ModelCheckpointRef(
+        model_id="optin-unstated-receipt",
+        filename="optin_unstated.onnx",
+        sha256=_sha256_bytes(unstated_payload),
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.UNSTATED_VERIFY,
+    )
+
+    opt_in_mgr = ModelManager(
+        models_dir=models_dir,
+        allow_gpl_external_data=True,
+        allow_unstated_verify=True,
+    )
+    opt_in_mgr.register_model(gpl_ref)
+    opt_in_mgr.register_model(unstated_ref)
+    opt_in_mgr.download_model(
+        gpl_ref.model_id, downloader=lambda _e, dst: dst.write_bytes(gpl_payload)
+    )
+    opt_in_mgr.download_model(
+        unstated_ref.model_id, downloader=lambda _e, dst: dst.write_bytes(unstated_payload)
+    )
+    assert opt_in_mgr.has_valid_verification_receipt(gpl_ref.model_id) is True
+    assert opt_in_mgr.has_valid_verification_receipt(unstated_ref.model_id) is True
+
+    # Also test built-in opt-in models present in default manager's _catalog
+    builtin_gpl = next(
+        e for e in BUILTIN_MODEL_CATALOG if e.weights_tier is ModelLicenseTier.GPL_EXTERNAL_DATA
+    )
+    builtin_unstated = next(
+        e for e in BUILTIN_MODEL_CATALOG if e.weights_tier is ModelLicenseTier.UNSTATED_VERIFY
+    )
+    for entry in (builtin_gpl, builtin_unstated):
+        dest = models_dir / entry.filename
+        dest.write_bytes(b"placeholder-bytes")
+        opt_in_mgr._record_verified_receipt(entry, dest)
+
+    default_mgr = ModelManager(models_dir=models_dir)
+    assert default_mgr.has_valid_verification_receipt(builtin_gpl.model_id) is False
+    assert default_mgr.has_valid_verification_receipt(builtin_unstated.model_id) is False
+    assert default_mgr.has_valid_verification_receipt("unknown-model-id") is False
+    assert default_mgr.has_valid_verification_receipt("") is False
+
+
+def test_b_mm_5_streaming_sha256_with_stat_eliminates_toctou(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B-MM-5: _compute_streaming_sha256_with_stat and download_model pass fstat to receipt."""
+    import os
+
+    from mashup_studio.model_manager import _compute_streaming_sha256_with_stat
+
+    models_dir = tmp_path / "models"
+    payload = b"fstat-receipt-consistency-payload"
+    sample_file = tmp_path / "sample.onnx"
+    sample_file.write_bytes(payload)
+    digest, st = _compute_streaming_sha256_with_stat(sample_file)
+    assert digest == _sha256_bytes(payload)
+    assert isinstance(st, os.stat_result)
+    assert st.st_size == len(payload)
+
+    mgr = ModelManager(models_dir=models_dir)
+    ref = ModelCheckpointRef(
+        model_id="toctou-free-model",
+        filename="toctou_free.onnx",
+        sha256=digest,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref)
+
+    seen_stats: list[os.stat_result | None] = []
+    orig_record = mgr._record_verified_receipt
+
+    def _spy_record(
+        entry: ModelCatalogEntry,
+        path: Path,
+        *,
+        stat_result: os.stat_result | None = None,
+    ) -> None:
+        seen_stats.append(stat_result)
+        orig_record(entry, path, stat_result=stat_result)
+
+    monkeypatch.setattr(mgr, "_record_verified_receipt", _spy_record)
+    mgr.download_model(ref.model_id, downloader=lambda _e, dst: dst.write_bytes(payload))
+    mgr.verify_installed(ref.model_id)
+    assert len(seen_stats) == 2
+    assert all(isinstance(s, os.stat_result) and s.st_size == len(payload) for s in seen_stats)
+    assert mgr.has_valid_verification_receipt(ref.model_id) is True
+
+
+def test_b_mm_6_rejects_non_finite_compensate_and_approx_size_mb() -> None:
+    """B-MM-6: NaN/Inf rejected on ModelInferenceProfile.compensate and approx_size_mb."""
+    from mashup_studio.model_manager import ModelInferenceProfile
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ContractValidationError, match="compensate"):
+            ModelInferenceProfile(compensate=bad_val)
+
+        ref = ModelCheckpointRef(
+            model_id="finite-check-model",
+            filename="finite_check.onnx",
+            sha256=_sha256_bytes(b"weights"),
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        )
+        with pytest.raises(ContractValidationError, match="approx_size_mb"):
+            ModelCatalogEntry(
+                checkpoint=ref,
+                display_name="Finite Check",
+                family="custom_onnx",
+                task=ModelTask.VOCAL_SEPARATION,
+                approx_size_mb=bad_val,
+            )
+
+
+def test_p2_b_1_fsync_and_download_use_writable_rplusb_single_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-B-1: _fsync_and_stat_path & download_model open 'r+b' (Windows-safe) in one pass."""
+    import os
+    from pathlib import Path as _Path
+    from typing import Any
+
+    payload = b"track-b-fsync-rplusb-payload" * 32
+    expected_digest = _sha256_bytes(payload)
+    sample = tmp_path / "checkpoint.onnx"
+    sample.write_bytes(payload)
+
+    fsync_modes: list[str] = []
+    orig_path_open: Any = _Path.open
+    orig_fsync = os.fsync
+    fd_modes: dict[int, str] = {}
+
+    def _spy_open(self_path: _Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        fh = orig_path_open(self_path, mode, *args, **kwargs)
+        fd_modes[fh.fileno()] = mode
+        return fh
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_modes.append(fd_modes.get(fd, "<unknown>"))
+        orig_fsync(fd)
+
+    monkeypatch.setattr(_Path, "open", _spy_open)
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+
+    st = ModelManager._fsync_and_stat_path(sample)
+    assert st.st_size == len(payload)
+    assert fsync_modes == ["r+b"]
+    assert sample.read_bytes() == payload
+
+    fsync_modes.clear()
+    digest, st2 = ModelManager._fsync_hash_and_stat_path(sample)
+    assert digest == expected_digest
+    assert st2.st_size == len(payload)
+    assert fsync_modes == ["r+b"]
+    assert sample.read_bytes() == payload
+
+    # download_model must verify SHA-256, fsync, and capture stat receipt via one r+b open
+    models_dir = tmp_path / "models"
+    mgr = ModelManager(models_dir=models_dir)
+    ref = ModelCheckpointRef(
+        model_id="win-fsync-model",
+        filename="win_fsync.onnx",
+        sha256=expected_digest,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    mgr.register_model(ref)
+
+    fsync_modes.clear()
+    installed = mgr.download_model(
+        ref.model_id,
+        downloader=lambda _e, dst: dst.write_bytes(payload),
+    )
+    assert installed.sha256 == expected_digest
+    assert installed.size_bytes == len(payload)
+    assert "r+b" in fsync_modes
+    assert "rb" not in fsync_modes
+    assert mgr.has_valid_verification_receipt(ref.model_id) is True

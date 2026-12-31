@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -225,6 +226,15 @@ struct ResolvedTimeMap {
         const size_t n = points.size();
         if (n < 2) {
             return static_cast<double>(source_origin) + t;
+        }
+        if (t > static_cast<double>(points.back().target_frame)) {
+            const WarpPoint& a = points[n - 2];
+            const WarpPoint& b = points[n - 1];
+            const double ds = static_cast<double>(b.source_frame - a.source_frame);
+            const double dt = static_cast<double>(b.target_frame - a.target_frame);
+            const double rate = std::min(ds / dt, 64.0);
+            return static_cast<double>(b.source_frame)
+                + (t - static_cast<double>(b.target_frame)) * rate;
         }
         size_t seg = 0;
         if (t <= static_cast<double>(points.front().target_frame)) {
@@ -473,9 +483,23 @@ void run_stretch_offline_nogil(
         const double target_src_rel =
             tmap.source_at_target(static_cast<double>(out_next + output_latency))
             - static_cast<double>(source_origin);
+        if (!std::isfinite(target_src_rel)
+            || target_src_rel < -kMaxInt64Double
+            || target_src_rel > kMaxInt64Double) {
+            throw std::invalid_argument(
+                "Time map source position overflows int64."
+            );
+        }
+        const std::int64_t rounded_src_rel =
+            static_cast<std::int64_t>(std::llround(target_src_rel));
+        if (rounded_src_rel
+            > std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(input_latency)) {
+            throw std::invalid_argument(
+                "Time map source position overflows int64."
+            );
+        }
         const std::int64_t in_target =
-            static_cast<std::int64_t>(std::llround(target_src_rel))
-            + static_cast<std::int64_t>(input_latency);
+            rounded_src_rel + static_cast<std::int64_t>(input_latency);
 
         const std::int64_t block_in_i64 = std::max<std::int64_t>(0, in_target - in_cursor);
         if (block_in_i64 > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
@@ -580,6 +604,8 @@ public:
     void preset_default(int channels, double sample_rate_hz, bool split_computation = false) {
         validate_channels(channels);
         require_valid_sample_rate(sample_rate_hz);
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.presetDefault(channels, static_cast<float>(sample_rate_hz), split_computation);
         channels_ = channels;
         configured_ = true;
@@ -589,6 +615,8 @@ public:
     void preset_cheaper(int channels, double sample_rate_hz, bool split_computation = true) {
         validate_channels(channels);
         require_valid_sample_rate(sample_rate_hz);
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.presetCheaper(channels, static_cast<float>(sample_rate_hz), split_computation);
         channels_ = channels;
         configured_ = true;
@@ -620,6 +648,8 @@ public:
                 "channels * (block_samples + interval_samples) exceeds int32 limit."
             );
         }
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.configure(channels, block_samples, interval_samples, split_computation);
         channels_ = channels;
         configured_ = true;
@@ -627,55 +657,78 @@ public:
     }
 
     void reset() {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         stretch_.reset();
     }
 
     int channels() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return channels_;
     }
 
     int block_samples() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return stretch_.blockSamples();
     }
 
     int interval_samples() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return stretch_.intervalSamples();
     }
 
     bool split_computation() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return stretch_.splitComputation();
     }
 
     int input_latency() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return stretch_.inputLatency();
     }
 
     int output_latency() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return stretch_.outputLatency();
     }
 
     int seek_length() const {
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         require_configured();
         return stretch_.seekLength();
     }
 
     int output_seek_length(double playback_rate) const {
-        require_configured();
         require_finite_double(playback_rate, "playback_rate");
         if (playback_rate <= 0.0) {
             throw std::invalid_argument("playback_rate must be > 0.");
         }
         const float rate_f = static_cast<float>(playback_rate);
+        if (!std::isfinite(rate_f)) {
+            throw std::invalid_argument(
+                "playback_rate causes output_seek_length to overflow int32."
+            );
+        }
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
+        require_configured();
         const float raw_len_f = static_cast<float>(stretch_.inputLatency())
             + rate_f * static_cast<float>(stretch_.outputLatency());
-        if (!std::isfinite(rate_f) || !std::isfinite(raw_len_f) || raw_len_f > kMaxInt32Float) {
+        if (!std::isfinite(raw_len_f) || raw_len_f > kMaxInt32Float) {
             throw std::invalid_argument(
                 "playback_rate causes output_seek_length to overflow int32."
             );
@@ -691,6 +744,8 @@ public:
                 "tonality_limit (normalized by sample rate) must be in [0, 0.5]."
             );
         }
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.setTransposeFactor(
             static_cast<float>(multiplier), static_cast<float>(tonality_limit)
         );
@@ -704,6 +759,8 @@ public:
                 "tonality_limit (normalized by sample rate) must be in [0, 0.5]."
             );
         }
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.setTransposeSemitones(
             static_cast<float>(semitones), static_cast<float>(tonality_limit)
         );
@@ -711,11 +768,15 @@ public:
 
     void set_formant_factor(double multiplier, bool compensate_pitch = false) {
         require_valid_factor(multiplier, "multiplier");
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.setFormantFactor(static_cast<float>(multiplier), compensate_pitch);
     }
 
     void set_formant_semitones(double semitones, bool compensate_pitch = false) {
         require_valid_semitones(semitones, "semitones");
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         stretch_.setFormantSemitones(static_cast<float>(semitones), compensate_pitch);
     }
 
@@ -726,56 +787,67 @@ public:
                 "base_freq (normalized by sample rate) must be in [0, 0.5]."
             );
         }
+        nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
         requested_formant_base_ = base_freq;
         apply_formant_base();
     }
 
     void seek(const AudioInputArray& audio, double playback_rate = 1.0) {
-        require_configured();
         require_finite_double(playback_rate, "playback_rate");
         if (playback_rate <= 0.0) {
             throw std::invalid_argument("playback_rate must be > 0.");
         }
-        const AudioLayout layout = inspect_and_match_channels(audio);
+        const AudioLayout layout = inspect_audio_input(audio);
         if (layout.frames > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("seek audio length exceeds int32 limit.");
         }
         nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
+        require_configured();
+        require_matching_channels(layout.channels);
         validate_finite_audio(layout.data, layout.frames, layout.channels);
         PaddedInterleavedInput view{layout.data, layout.frames, layout.channels, 0};
         stretch_.seek(view, static_cast<int>(layout.frames), playback_rate);
     }
 
     void output_seek(const AudioInputArray& audio) {
-        require_configured();
-        const AudioLayout layout = inspect_and_match_channels(audio);
+        const AudioLayout layout = inspect_audio_input(audio);
         if (layout.frames > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("output_seek audio length exceeds int32 limit.");
         }
         nb::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
+        require_configured();
+        require_matching_channels(layout.channels);
         validate_finite_audio(layout.data, layout.frames, layout.channels);
         PaddedInterleavedInput view{layout.data, layout.frames, layout.channels, 0};
         stretch_.outputSeek(view, static_cast<int>(layout.frames));
     }
 
     AudioOutputArray process(const AudioInputArray& audio, std::int64_t output_frames) {
-        require_configured();
         if (output_frames < 0
             || output_frames > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("output_frames must be in [0, INT32_MAX].");
         }
-        const AudioLayout layout = inspect_and_match_channels(audio);
+        const AudioLayout layout = inspect_audio_input(audio);
         if (layout.frames > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("input audio length exceeds int32 limit.");
         }
-        const size_t total_elements = compute_output_element_count(output_frames, channels_);
-        auto out_buf = std::make_unique<float[]>(total_elements);
+        std::unique_ptr<float[]> out_buf;
+        int out_channels = 0;
 
         {
             nb::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            require_configured();
+            require_matching_channels(layout.channels);
+            out_channels = channels_;
+            const size_t total_elements = compute_output_element_count(output_frames, out_channels);
+            out_buf = std::make_unique<float[]>(total_elements);
             validate_finite_audio(layout.data, layout.frames, layout.channels);
             PaddedInterleavedInput in_view{layout.data, layout.frames, layout.channels, 0};
-            InterleavedOutput out_view{out_buf.get(), channels_, 0};
+            InterleavedOutput out_view{out_buf.get(), out_channels, 0};
             stretch_.process(
                 in_view,
                 static_cast<int>(layout.frames),
@@ -784,7 +856,7 @@ public:
             );
         }
 
-        return wrap_output_buffer(std::move(out_buf), output_frames, channels_, layout.is_1d);
+        return wrap_output_buffer(std::move(out_buf), output_frames, out_channels, layout.is_1d);
     }
 
     AudioOutputArray flush(
@@ -792,7 +864,6 @@ public:
         double playback_rate = 0.0,
         bool squeeze_mono = false
     ) {
-        require_configured();
         require_finite_double(playback_rate, "playback_rate");
         if (playback_rate < 0.0) {
             throw std::invalid_argument("playback_rate must be >= 0.");
@@ -807,26 +878,34 @@ public:
                 "playback_rate causes flush input length to overflow int32."
             );
         }
-        const std::int64_t output_block = std::max<std::int64_t>(
-            0, output_frames - static_cast<std::int64_t>(stretch_.intervalSamples())
-        );
-        const float needed_input_f = static_cast<float>(output_block) * rate_f;
-        if (!std::isfinite(needed_input_f) || needed_input_f > kMaxInt32Float) {
-            throw std::invalid_argument(
-                "playback_rate causes flush input length to overflow int32."
-            );
-        }
-        const size_t total_elements = compute_output_element_count(output_frames, channels_);
-        auto out_buf = std::make_unique<float[]>(total_elements);
+        std::unique_ptr<float[]> out_buf;
+        int out_channels = 0;
 
-        if (output_frames > 0) {
+        {
             nb::gil_scoped_release release;
-            InterleavedOutput out_view{out_buf.get(), channels_, 0};
-            stretch_.flush(out_view, static_cast<int>(output_frames), rate_f);
+            std::lock_guard<std::mutex> lock(mutex_);
+            require_configured();
+            const std::int64_t output_block = std::max<std::int64_t>(
+                0, output_frames - static_cast<std::int64_t>(stretch_.intervalSamples())
+            );
+            const float needed_input_f = static_cast<float>(output_block) * rate_f;
+            if (!std::isfinite(needed_input_f) || needed_input_f > kMaxInt32Float) {
+                throw std::invalid_argument(
+                    "playback_rate causes flush input length to overflow int32."
+                );
+            }
+            out_channels = channels_;
+            const size_t total_elements = compute_output_element_count(output_frames, out_channels);
+            out_buf = std::make_unique<float[]>(total_elements);
+
+            if (output_frames > 0) {
+                InterleavedOutput out_view{out_buf.get(), out_channels, 0};
+                stretch_.flush(out_view, static_cast<int>(output_frames), rate_f);
+            }
         }
 
-        const bool is_1d = squeeze_mono && channels_ == 1;
-        return wrap_output_buffer(std::move(out_buf), output_frames, channels_, is_1d);
+        const bool is_1d = squeeze_mono && out_channels == 1;
+        return wrap_output_buffer(std::move(out_buf), output_frames, out_channels, is_1d);
     }
 
 private:
@@ -847,15 +926,13 @@ private:
         }
     }
 
-    AudioLayout inspect_and_match_channels(const AudioInputArray& audio) const {
-        const AudioLayout layout = inspect_audio_input(audio);
-        if (layout.channels != channels_) {
+    void require_matching_channels(int input_channels) const {
+        if (input_channels != channels_) {
             throw std::invalid_argument(
                 "Expected " + std::to_string(channels_) + " channel(s), got "
-                + std::to_string(layout.channels) + "."
+                + std::to_string(input_channels) + "."
             );
         }
-        return layout;
     }
 
     void apply_formant_base() {
@@ -868,6 +945,7 @@ private:
         }
     }
 
+    mutable std::mutex mutex_;
     signalsmith::stretch::SignalsmithStretch<float> stretch_;
     int channels_ = 0;
     bool configured_ = false;

@@ -24,6 +24,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -93,6 +94,9 @@ _VORBIS_VENDOR: Final[str] = "Mashup Studio Track-B"
 _MAX_REKORDBOX_HOT_CUES: Final[int] = 8
 _STREAM_COPY_CHUNK_BYTES: Final[int] = 1_048_576
 _FFMPEG_MP3_TIMEOUT_SECONDS: Final[float] = 600.0
+_XML_ILLEGAL_CONTROL_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]"
+)
 
 _PHRASE_DISPLAY_DEFAULTS: Final[dict[PhraseLabel, tuple[str, str]]] = {
     PhraseLabel.INTRO: ("Intro", "#22C55E"),
@@ -1183,8 +1187,10 @@ def export_mp3_320_cbr(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_mp3 = output_path.with_name(f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.mp3")
+    resolved_tmp_mp3 = tmp_mp3.resolve()
     with tempfile.TemporaryDirectory(prefix="mashup_mp3_export_") as tmp_dir:
         tmp_wav = Path(tmp_dir) / "input.wav"
+        resolved_tmp_wav = tmp_wav.resolve()
         try:
             soundfile.write(tmp_wav, normalized, sample_rate_hz, format="WAV", subtype="FLOAT")
             cmd = [
@@ -1194,8 +1200,10 @@ def export_mp3_320_cbr(
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-i",
-                str(tmp_wav),
+                f"file:{resolved_tmp_wav}",
                 "-vn",
                 "-map_metadata",
                 "-1",
@@ -1215,7 +1223,9 @@ def export_mp3_320_cbr(
                 "0",
                 "-id3v2_version",
                 "0",
-                str(tmp_mp3),
+                "-f",
+                "mp3",
+                f"file:{resolved_tmp_mp3}",
             ]
             try:
                 completed = subprocess.run(
@@ -1233,18 +1243,18 @@ def export_mp3_320_cbr(
             if completed.returncode != 0:
                 stderr = completed.stderr.strip() or f"exit code {completed.returncode}"
                 raise AudioProcessingError(f"ffmpeg 320k CBR MP3 encoding failed: {stderr}")
-            write_mp3_id3v2_tags(tmp_mp3, metadata)
-            os.replace(tmp_mp3, output_path)
+            write_mp3_id3v2_tags(resolved_tmp_mp3, metadata)
+            os.replace(resolved_tmp_mp3, output_path)
         except (AudioProcessingError, ContractValidationError):
-            tmp_mp3.unlink(missing_ok=True)
+            resolved_tmp_mp3.unlink(missing_ok=True)
             raise
         except Exception as err:
-            tmp_mp3.unlink(missing_ok=True)
+            resolved_tmp_mp3.unlink(missing_ok=True)
             raise AudioProcessingError(
                 f"Failed to export 320 kbps CBR MP3 to {output_path}: {err}"
             ) from err
         except BaseException:
-            tmp_mp3.unlink(missing_ok=True)
+            resolved_tmp_mp3.unlink(missing_ok=True)
             raise
     return output_path
 
@@ -1491,6 +1501,11 @@ def _build_tempo_entries(
     return [(round(origin_sec, 3) or 0.0, round(float(master_bpm), 2), metro, origin_battito)]
 
 
+def _sanitize_xml_text(text: str) -> str:
+    """Remove XML 1.0 illegal control chars, surrogates, and noncharacters (keeping tab/LF/CR)."""
+    return _XML_ILLEGAL_CONTROL_RE.sub("", text)
+
+
 def _set_mark_rgb(mark: object, color_hex: str) -> None:
     element = getattr(mark, "_element", None)
     if element is None:
@@ -1520,8 +1535,15 @@ def export_rekordbox_xml(
     ``manifest.cue_markers`` and/or ``PhraseSegment``s.
     """
     _validate_sample_rate(sample_rate_hz)
-    if duration_seconds <= 0.0:
-        raise ContractValidationError(f"duration_seconds must be > 0, got {duration_seconds}.")
+    if (
+        isinstance(duration_seconds, bool)
+        or not isinstance(duration_seconds, (int, float))
+        or not math.isfinite(duration_seconds)
+        or duration_seconds <= 0.0
+    ):
+        raise ContractValidationError(
+            f"duration_seconds must be a positive finite float, got {duration_seconds!r}."
+        )
 
     resolved_grid = beat_grid
     grid_track_id: str | None = None
@@ -1599,15 +1621,15 @@ def export_rekordbox_xml(
     file_size = audio_path.stat().st_size if audio_path.is_file() else 0
 
     track_kwargs: dict[str, Any] = {
-        "Name": metadata.title,
-        "Artist": metadata.artist,
-        "Album": metadata.album,
+        "Name": _sanitize_xml_text(metadata.title),
+        "Artist": _sanitize_xml_text(metadata.artist),
+        "Album": _sanitize_xml_text(metadata.album),
         "Kind": kind,
         "Size": file_size,
         "TotalTime": max(1, round(duration_seconds)),
         "AverageBpm": round(average_bpm, 2),
         "SampleRate": sample_rate_hz,
-        "Comments": metadata.comment,
+        "Comments": _sanitize_xml_text(metadata.comment),
     }
     formatted_key = metadata.formatted_key()
     if formatted_key is not None:
@@ -1726,9 +1748,10 @@ def export_rekordbox_xml(
         else:
             num = -1
 
+        safe_cue_name = _sanitize_xml_text(cue.label)
         if end_sec is not None:
             mark = rb_track.add_mark(
-                Name=cue.label,
+                Name=safe_cue_name,
                 Type=mark_type,
                 Start=start_sec,
                 End=end_sec,
@@ -1736,13 +1759,13 @@ def export_rekordbox_xml(
             )
         else:
             mark = rb_track.add_mark(
-                Name=cue.label,
+                Name=safe_cue_name,
                 Type=mark_type,
                 Start=start_sec,
                 Num=num,
             )
         _set_mark_rgb(mark, cue.color_hex)
-        recorded_cue_times.append((start_sec, cue.label.strip().lower()))
+        recorded_cue_times.append((start_sec, safe_cue_name.strip().lower()))
 
     # 3. POSITION_MARK entries from PhraseSegments (memory cues Num=-1 + hot cues Num=0..7)
     if phrase_grid is not None:
@@ -1791,10 +1814,11 @@ def export_rekordbox_xml(
         return fallback_src_sec + phrase_shift_sec
 
     for phrase in resolved_phrases:
-        display_name, color_hex = _PHRASE_DISPLAY_DEFAULTS.get(
+        raw_display_name, color_hex = _PHRASE_DISPLAY_DEFAULTS.get(
             phrase.label,
             (phrase.label.value.replace("_", " ").title(), "#38BDF8"),
         )
+        display_name = _sanitize_xml_text(raw_display_name)
         raw_phrase_sec = _resolve_phrase_time_sec(phrase.start_bar, phrase.start_seconds)
         if phrase.end_bar > phrase.start_bar:
             raw_phrase_end_sec = _resolve_phrase_time_sec(phrase.end_bar, phrase.end_seconds)

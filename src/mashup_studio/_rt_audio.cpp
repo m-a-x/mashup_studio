@@ -1869,8 +1869,11 @@ public:
 
         auto session = std::make_unique<PortAudioSession>();
 #if defined(__linux__)
+        // Align default output selection with list_audio_devices_py() host priority:
+        // prefer PulseAudio/PipeWire (priority 85) unless a higher-priority PortAudio host API
+        // (i.e. JACK, priority 90) provides a default stereo output.
         if (!device_index.has_value()
-            && !has_portaudio_default_stereo_output()
+            && highest_portaudio_stereo_host_priority() <= kPulseAudioHostPriority
             && probe_pulseaudio_available()) {
             session.reset();
             start_pulse_stream_locked(frames_per_buffer, suggested_latency);
@@ -1950,7 +1953,15 @@ public:
             if (err != paNoError || raw_stream == nullptr) {
                 if (raw_stream != nullptr) {
                     Pa_CloseStream(raw_stream);
+                    raw_stream = nullptr;
                 }
+#if defined(__linux__)
+                if (!device_index.has_value() && probe_pulseaudio_available()) {
+                    session.reset();
+                    start_pulse_stream_locked(frames_per_buffer, suggested_latency);
+                    return;
+                }
+#endif
                 throw std::runtime_error(
                     std::string("Pa_OpenStream failed: ") + Pa_GetErrorText(err)
                 );
@@ -1959,6 +1970,14 @@ public:
             err = Pa_StartStream(raw_stream);
             if (err != paNoError) {
                 Pa_CloseStream(raw_stream);
+                raw_stream = nullptr;
+#if defined(__linux__)
+                if (!device_index.has_value() && probe_pulseaudio_available()) {
+                    session.reset();
+                    start_pulse_stream_locked(frames_per_buffer, suggested_latency);
+                    return;
+                }
+#endif
                 throw std::runtime_error(
                     std::string("Pa_StartStream failed: ") + Pa_GetErrorText(err)
                 );
@@ -2286,14 +2305,24 @@ private:
         }
     }
 
-    bool has_portaudio_default_stereo_output() const noexcept {
-        const PaDeviceIndex default_out = Pa_GetDefaultOutputDevice();
-        if (default_out == paNoDevice) {
-            return false;
+#if defined(__linux__)
+    int highest_portaudio_stereo_host_priority() const noexcept {
+        int best_priority = -1;
+        const PaHostApiIndex api_count = Pa_GetHostApiCount();
+        for (PaHostApiIndex api_idx = 0; api_idx < api_count; ++api_idx) {
+            const PaHostApiInfo* api_info = Pa_GetHostApiInfo(api_idx);
+            if (api_info == nullptr || api_info->defaultOutputDevice == paNoDevice) {
+                continue;
+            }
+            const PaDeviceInfo* dev_info = Pa_GetDeviceInfo(api_info->defaultOutputDevice);
+            if (dev_info == nullptr || dev_info->maxOutputChannels < kStereoChannels) {
+                continue;
+            }
+            best_priority = std::max(best_priority, host_api_priority(api_info->type));
         }
-        const PaDeviceInfo* info = Pa_GetDeviceInfo(default_out);
-        return info != nullptr && info->maxOutputChannels >= kStereoChannels;
+        return best_priority;
     }
+#endif
 
     PaDeviceIndex select_output_device(std::optional<int> explicit_device) const {
         const PaDeviceIndex dev_count = Pa_GetDeviceCount();
@@ -2783,6 +2812,9 @@ private:
                 slot.consumer_lane_gen = lp.lane_generation;
                 slot.dsp_initialized = true;
             } else {
+                if (lp.is_vocal_sidechain != slot.consumer_is_vocal_sidechain) {
+                    slot.pocket_carve.reset_state();
+                }
                 slot.hpf.update_if_changed(static_cast<double>(sample_rate_hz_), lp.hpf_hz);
                 slot.isolator.update_if_changed(
                     static_cast<double>(sample_rate_hz_), lp.low_crossover_hz, lp.high_crossover_hz
@@ -2904,6 +2936,10 @@ private:
                 slot.consumer_busy_mask.store(
                     (1u << slot.consumer_primary_ring), std::memory_order_release
                 );
+            }
+            if (!snap->playing) {
+                master_gain_smoother_.snap(0.0);
+                mono_blend_smoother_.snap(snap->mono_club_check ? 1.0 : 0.0);
             }
             playhead_frame_.store(audio_playhead_, std::memory_order_release);
             applied_seek_gen_.store(audio_seek_generation_, std::memory_order_release);

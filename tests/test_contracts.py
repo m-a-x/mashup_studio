@@ -1948,3 +1948,121 @@ def test_goal2_slice_a_contract_and_app_hardening(
             total_frames=48_000,
             dtype=wrong_dtype,
         )
+
+
+def test_goal2_remediation_tuning_log2_tuple_immutability_and_frozen_dll_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression tests for Defect 15 (log2 overflow + tuple fields) and Defect 3 (frozen DLLs)."""
+    import os
+    import sys
+    from typing import Any
+
+    import mashup_studio.app as app_mod
+
+    # Defect 15a: log2(a) - log2(b) prevents float overflow/underflow on extreme positive floats
+    hi_cents = tuning_offset_cents(1e300, 1e-300)
+    lo_cents = tuning_offset_cents(1e-300, 1e300)
+    assert math.isfinite(hi_cents)
+    assert hi_cents > 2_000_000.0
+    assert math.isfinite(lo_cents)
+    assert lo_cents < -2_000_000.0
+    assert hi_cents == pytest.approx(-lo_cents, rel=1e-12)
+
+    hi_semi = net_semitone_shift(0, 1e-300, 1e300)
+    lo_semi = net_semitone_shift(0, 1e300, 1e-300)
+    assert math.isfinite(hi_semi)
+    assert hi_semi > 20_000.0
+    assert math.isfinite(lo_semi)
+    assert lo_semi < -20_000.0
+    assert hi_semi == pytest.approx(-lo_semi, rel=1e-12)
+
+    # Defect 15b: frozen dataclass tuple fields strictly reject mutable lists
+    manifest = _make_sample_manifest()
+    bad_list: Any = []
+    with pytest.raises(ContractValidationError, match="tuple"):
+        BeatGrid(48_000, 48_000, 128.0, beats=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        StemSeparationParams("m", MODEL_SHA, extra_options=bad_list)
+    bad_inner: Any = (["k", "v"],)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        StemSeparationParams("m", MODEL_SHA, extra_options=bad_inner)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        StretchCacheKey(
+            SAMPLE_SHA_A,
+            48_000,
+            StretchQualityMode.OFFLINE_MASTER,
+            PitchShiftSpec(),
+            time_map=bad_list,
+        )
+    valid_hdr = MipmapPyramidHeader.for_audio(
+        source_digest=SAMPLE_SHA_A,
+        stem_kind=StemKind.FULL_MIX,
+        sample_rate_hz=48_000,
+        total_frames=48_000,
+        num_levels=1,
+    )
+    bad_levels: Any = list(valid_hdr.levels)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(valid_hdr, levels=bad_levels)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest.tracks[0], phrases=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest.clips[0], time_map=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest.clips[0], gain_envelope=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest.clips[0], isolator_envelope=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest, tempo_automation=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest, tracks=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest, clips=bad_list)
+    with pytest.raises(ContractValidationError, match="tuple"):
+        dataclasses.replace(manifest, cue_markers=bad_list)
+
+    # Defect 3: configure_frozen_dll_search_paths() no-ops on non-Windows/unfrozen and works on
+    # frozen Windows builds (prepending PATH and registering os.add_dll_directory handles).
+    assert app_mod.configure_frozen_dll_search_paths() == ()
+
+    meipass_dir = tmp_path / "meipass"
+    meipass_bin = meipass_dir / "bin"
+    exe_dir = tmp_path / "exe_root"
+    exe_bin = exe_dir / "bin"
+    for d in (meipass_dir, meipass_bin, exe_dir, exe_bin):
+        d.mkdir(parents=True)
+
+    added_dirs: list[str] = []
+
+    def _fake_add_dll_directory(path_str: str) -> object:
+        added_dirs.append(path_str)
+        return ("handle", path_str)
+
+    monkeypatch.setattr(app_mod, "_REGISTERED_DLL_DIRECTORY_HANDLES", [])
+    monkeypatch.setattr(app_mod, "_REGISTERED_DLL_DIRECTORIES", set())
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass_dir), raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe_dir / "mashup-studio.exe"))
+    monkeypatch.setattr(os, "add_dll_directory", _fake_add_dll_directory, raising=False)
+    monkeypatch.setenv("PATH", f"/existing/bin{os.pathsep}{meipass_bin}")
+
+    configured = app_mod.configure_frozen_dll_search_paths()
+    assert configured == (meipass_dir, meipass_bin, exe_dir, exe_bin)
+    path_parts = os.environ["PATH"].split(os.pathsep)
+    assert path_parts[:4] == [str(meipass_dir), str(meipass_bin), str(exe_dir), str(exe_bin)]
+    assert "/existing/bin" in path_parts
+    assert added_dirs == [str(meipass_dir), str(meipass_bin), str(exe_dir), str(exe_bin)]
+    assert len(app_mod._REGISTERED_DLL_DIRECTORY_HANDLES) == 4
+
+    # Idempotent second invocation does not duplicate PATH entries or add_dll_directory calls
+    app_mod.configure_frozen_dll_search_paths()
+    assert added_dirs == [str(meipass_dir), str(meipass_bin), str(exe_dir), str(exe_bin)]
+    assert os.environ["PATH"].split(os.pathsep).count(str(meipass_bin)) == 1
+
+    # Verify __main__.py invokes configure_frozen_dll_search_paths alongside ensure_stdio_streams
+    main_src = Path(__file__).resolve().parent.parent / "src" / "mashup_studio" / "__main__.py"
+    main_text = main_src.read_text(encoding="utf-8")
+    assert "configure_frozen_dll_search_paths" in main_text

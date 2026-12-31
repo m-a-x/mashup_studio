@@ -1081,6 +1081,20 @@ class PhraseBlockHit:
 
 
 @dataclass(frozen=True, slots=True)
+class LaneMixButtonHit:
+    """Hit-test result identifying a direct-manipulation Mute/Solo pill on a lane header."""
+
+    clip_id: str
+    track_id: str
+    action: str  # "mute" | "solo"
+    clip_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.clip_ids:
+            object.__setattr__(self, "clip_ids", (self.clip_id,))
+
+
+@dataclass(frozen=True, slots=True)
 class TimelineLayout:
     """Complete computed logical-pixel geometry for rulers, lanes, and vertical scroll bounds."""
 
@@ -1095,6 +1109,66 @@ class TimelineLayout:
         return self.phrase_ruler_rect.contains_point(px, py) or self.beat_ruler_rect.contains_point(
             px, py
         )
+
+    @staticmethod
+    def lane_mix_button_rects(lane: LaneRect) -> tuple[Rect2D, Rect2D] | None:
+        """Return ``(mute_rect, solo_rect)`` inside ``lane``'s header gutter, or ``None``."""
+        if (
+            lane.is_track_header
+            or not lane.layers
+            or lane.header_width < 108.0
+            or lane.height < 44.0
+        ):
+            return None
+        btn_w = 17.0
+        btn_h = 15.0
+        btn_y = lane.bottom - btn_h - 5.0
+        m_x = lane.header_x + lane.header_width - 56.0
+        s_x = lane.header_x + lane.header_width - 36.0
+        return (
+            Rect2D(m_x, btn_y, btn_w, btn_h),
+            Rect2D(s_x, btn_y, btn_w, btn_h),
+        )
+
+    def hit_test_lane_mix_button(
+        self,
+        px: float,
+        py: float,
+        *,
+        viewport_height_px: float | None = None,
+    ) -> LaneMixButtonHit | None:
+        """Return a :class:`LaneMixButtonHit` when ``(px, py)`` hits a visible lane's M/S pill."""
+        rulers_bottom = self.config.rulers_total_height_px
+        if py < rulers_bottom:
+            return None
+        if viewport_height_px is not None and py > viewport_height_px:
+            return None
+        for lane in self.lanes:
+            rects = self.lane_mix_button_rects(lane)
+            if rects is None:
+                continue
+            m_rect, s_rect = rects
+            if m_rect.y < rulers_bottom:
+                continue
+            if viewport_height_px is not None and m_rect.bottom > viewport_height_px:
+                continue
+            clip_ids = tuple(dict.fromkeys(layer.clip.clip_id for layer in lane.layers))
+            primary_clip_id = clip_ids[0]
+            if m_rect.contains_point(px, py):
+                return LaneMixButtonHit(
+                    clip_id=primary_clip_id,
+                    track_id=lane.track_id,
+                    action="mute",
+                    clip_ids=clip_ids,
+                )
+            if s_rect.contains_point(px, py):
+                return LaneMixButtonHit(
+                    clip_id=primary_clip_id,
+                    track_id=lane.track_id,
+                    action="solo",
+                    clip_ids=clip_ids,
+                )
+        return None
 
     def hit_test_collapse_toggle(self, px: float, py: float) -> str | None:
         """Return ``track_id`` if ``(px, py)`` hits a track's left-gutter collapse/expand header."""
@@ -1875,6 +1949,7 @@ class TimelineState:
     hovered_clip_id: str | None = None
     hovered_clip_edge: tuple[str, str] | None = None  # (clip_id, "in" | "out")
     hovered_phrase_index: int | None = None
+    hovered_lane_mix_button: tuple[str, str] | None = None  # (clip_id, "mute" | "solo")
     loop_enabled: bool = False
     loop_start_frame: int = 0
     loop_end_frame: int = 0
@@ -2031,6 +2106,7 @@ class TimelineController:
             self._state.viewport.scroll_y_px,
             layout.max_scroll_y_px,
         )
+        self._validate_transient_hover_state(layout=layout)
         self._mark_buckets_dirty()
 
     def _validate_selected_warp_anchor(self) -> None:
@@ -2042,6 +2118,47 @@ class TimelineController:
             clip = self._state.clip_by_id(clip_id)
             if clip is None or not (0 <= idx < len(clip.time_map)):
                 setattr(self._state, attr, None)
+
+    def _validate_transient_hover_state(
+        self,
+        *,
+        layout: TimelineLayout | None = None,
+        clear_all: bool = False,
+    ) -> None:
+        """Clear or revalidate transient hover targets after manifest/snapshot mutations."""
+        if clear_all:
+            self._state.hovered_lane_mix_button = None
+            self._state.hovered_clip_id = None
+            self._state.hovered_clip_edge = None
+            self._state.hovered_phrase_index = None
+            self._state.hovered_warp_anchor = None
+            return
+        if (
+            self._state.hovered_clip_id is not None
+            and self._state.clip_by_id(self._state.hovered_clip_id) is None
+        ):
+            self._state.hovered_clip_id = None
+        if self._state.hovered_clip_edge is not None:
+            edge_cid, _edge_kind = self._state.hovered_clip_edge
+            if self._state.clip_by_id(edge_cid) is None:
+                self._state.hovered_clip_edge = None
+        if self._state.hovered_lane_mix_button is not None:
+            mix_cid, _action = self._state.hovered_lane_mix_button
+            if self._state.clip_by_id(mix_cid) is None or (
+                layout is not None
+                and not any(
+                    lane.layers
+                    and lane.layers[0].clip.clip_id == mix_cid
+                    and layout.lane_mix_button_rects(lane) is not None
+                    for lane in layout.lanes
+                )
+            ):
+                self._state.hovered_lane_mix_button = None
+        if self._state.hovered_phrase_index is not None:
+            ref_track = self._state.reference_track()
+            phrase_count = len(ref_track.phrases) if ref_track is not None else 0
+            if not (0 <= self._state.hovered_phrase_index < phrase_count):
+                self._state.hovered_phrase_index = None
 
     def _replace_clip(self, updated_clip: StemClip) -> MashupProjectManifest:
         clips = tuple(
@@ -2130,6 +2247,7 @@ class TimelineController:
         ):
             self._state.selected_clip_id = None
         self._validate_selected_warp_anchor()
+        self._validate_transient_hover_state(layout=layout, clear_all=reset_undo)
         if reset_undo:
             self._undo.clear()
         elif record_undo:
@@ -2271,6 +2389,11 @@ class TimelineController:
     def set_hovered_phrase_index(self, phrase_index: int | None) -> None:
         if self._state.hovered_phrase_index != phrase_index:
             self._state.hovered_phrase_index = phrase_index
+            self._mark_uniforms_dirty()
+
+    def set_hovered_lane_mix_button(self, target: tuple[str, str] | None) -> None:
+        if self._state.hovered_lane_mix_button != target:
+            self._state.hovered_lane_mix_button = target
             self._mark_uniforms_dirty()
 
     def set_loop_region(
@@ -2632,10 +2755,12 @@ class TimelineController:
             self._state.selected_clip_id = remaining[0].clip_id if remaining else None
         self._validate_selected_warp_anchor()
         self._state.sync_max_timeline_frames()
+        layout = self._state.compute_layout()
         self._state.viewport = self._state.viewport.with_scroll_y(
             self._state.viewport.scroll_y_px,
-            self._state.compute_layout().max_scroll_y_px,
+            layout.max_scroll_y_px,
         )
+        self._validate_transient_hover_state(layout=layout)
         if record_undo:
             self._undo.push(f"Remove clip ({clip_id})", before, self._snapshot())
         self._mark_buckets_dirty()
@@ -3000,6 +3125,7 @@ __all__ = [
     "EqShaderMultipliers",
     "LaneDisplayMode",
     "LaneLayerItem",
+    "LaneMixButtonHit",
     "LaneRect",
     "MagneticSnapConfig",
     "PhraseBlockHit",

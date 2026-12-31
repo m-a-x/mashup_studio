@@ -6276,7 +6276,801 @@ def test_one_click_recommended_pack_download_in_model_manager_and_separation_dia
             mdlg.catalog_model.status_for_model(RECOMMENDED_PACK_MODEL_IDS[0])
             is ModelStatusKind.VERIFIED_OK
         )
+        assert "Ready (5/5)" in mdlg.download_recommended_pack_button.text()
+        assert mdlg.download_recommended_pack_button.objectName() == "ReadyPackButton"
     finally:
         mdlg.close()
         mdlg.deleteLater()
+        qt_app.processEvents()
+
+
+def test_goal1_premier_ux_direct_manipulation_interactive_eq_and_dialogs(
+    qt_app: QtWidgets.QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify Goal 1 premier UX upgrades end-to-end across widgets, timeline, & dialogs."""
+    from mashup_studio.gui_models import ModelCatalogTableModel
+    from mashup_studio.model_manager import RECOMMENDED_PACK_MODEL_IDS
+
+    provider = _TmpDirectoryProvider(tmp_path / "goal1_ux")
+    win = MashupMainWindow(directory_provider=provider, no_audio=True)
+    try:
+        win.resize(1440, 900)
+        win.show()
+        qt_app.processEvents()
+
+        # 1. Empty workspace shows guided workflow & live readiness telemetry pills
+        assert win.timeline_workspace.empty_state_overlay.isVisible() is True
+        assert "0 AI Models" in win._telemetry_models_btn.text()
+        assert "Headless" in win._telemetry_audio_btn.text()
+
+        # 2. Load demo showcase: live Active Phrase Pill updates across Intro -> Verse -> Drop
+        win.load_demo_showcase(tmp_path / "demo_mm")
+        qt_app.processEvents()
+        win.set_playhead_frame(48_000 * 1)
+        qt_app.processEvents()
+        assert win.timeline_workspace.active_phrase_pill.text() == "INTRO"
+        win.set_playhead_frame(48_000 * 10)
+        qt_app.processEvents()
+        assert win.timeline_workspace.active_phrase_pill.text() == "VERSE"
+
+        # 3. Direct-manipulation WebGPU [M] / [S] lane header buttons toggle clip mix + undo
+        layout = win.timeline_widget.state.compute_layout()
+        drums_lane = next(
+            (
+                ln
+                for ln in layout.lanes
+                if not ln.is_track_header and ln.stem_kind is StemKind.DRUMS
+            ),
+            None,
+        )
+        assert drums_lane is not None
+        mix_rects = layout.lane_mix_button_rects(drums_lane)
+        assert mix_rects is not None
+        m_rect, s_rect = mix_rects
+        assert s_rect.right < 118.0  # Strictly inside dark right margin scissor invariant
+        m_center = QtCore.QPointF(m_rect.x + 0.5 * m_rect.width, m_rect.y + 0.5 * m_rect.height)
+        win.timeline_widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                m_center,
+                m_center,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        drums_clip_id = drums_lane.layers[0].clip.clip_id
+        drums_after = win.timeline_widget.state.clip_by_id(drums_clip_id)
+        assert drums_after is not None
+        assert drums_after.muted is True
+        win.timeline_widget.undo()
+        qt_app.processEvents()
+        drums_undone = win.timeline_widget.state.clip_by_id(drums_clip_id)
+        assert drums_undone is not None
+        assert drums_undone.muted is False
+
+        # 4. FabFilter-style interactive EQ curve node drag + right-click kill + DJ EQ presets
+        win.timeline_widget.controller.set_selected_clip("clip-vox-lead")
+        win.timeline_widget.clip_selected.emit("clip-vox-lead")
+        qt_app.processEvents()
+        curve = win.transport_dock.isolator_curve
+        curve.resize(200, 120)
+        plot = curve._plot_rect()
+        high_spec = next(spec for spec in curve._band_node_specs(plot) if spec[0] == "high")
+        high_pt = high_spec[6]
+        assert curve.hit_test_band_node(high_pt) == "high"
+        # Drag High node up -> boosts High gain & updates slider + manifest
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                high_pt,
+                high_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        up_pt = QtCore.QPointF(high_pt.x(), high_pt.y() - 18.0)
+        curve.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                up_pt,
+                up_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        curve.mouseReleaseEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                up_pt,
+                up_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        vox_boosted = win.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_boosted is not None
+        assert vox_boosted.isolator.high_gain_db > 1.0
+        # Right-click High node -> toggles HIGH KILL
+        plot2 = curve._plot_rect()
+        high_pt2 = next(spec for spec in curve._band_node_specs(plot2) if spec[0] == "high")[6]
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                high_pt2,
+                high_pt2,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        vox_killed = win.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_killed is not None
+        assert vox_killed.isolator.high_kill is True
+        # One-click DJ EQ preset "vocal_air" sets +3.0 dB high & clears kill
+        assert win.apply_eq_preset("vocal_air") is True
+        vox_air = win.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_air is not None
+        assert vox_air.isolator.high_kill is False
+        assert vox_air.isolator.high_gain_db == pytest.approx(3.0, abs=1e-4)
+
+        # 5. CueMarkersDialog renders Title Case kinds, auto-selects row 0, and jumps playhead
+        cues_dlg = win.create_cue_markers_dialog()
+        try:
+            assert cues_dlg.table.rowCount() >= 3
+            assert cues_dlg.table.currentRow() == 0
+            kind_cell = cues_dlg.table.item(0, 2)
+            assert kind_cell is not None
+            assert kind_cell.text() == "Vocal In"
+            cues_dlg.table.selectRow(2)  # Drop @ beat 48
+            cues_dlg._jump_to_selected_cue()
+            qt_app.processEvents()
+            assert win.timeline_widget.state.playhead_frame > 48_000 * 15
+        finally:
+            cues_dlg.close()
+            cues_dlg.deleteLater()
+
+        # 6. Searchable Shortcuts Dialog filters cards cleanly
+        sc_dlg = win.create_shortcuts_dialog()
+        try:
+            sc_dlg.search_edit.setText("Camelot")
+            qt_app.processEvents()
+            assert "1 matching" in sc_dlg._match_lbl.text()
+            sc_dlg.search_edit.clear()
+            qt_app.processEvents()
+            assert "26 shortcuts" in sc_dlg._match_lbl.text()
+        finally:
+            sc_dlg.close()
+            sc_dlg.deleteLater()
+
+        # 7. ExportMashupDialog live summary reflects mastering & Rekordbox XML toggles
+        exp_dlg = win.create_export_dialog()
+        try:
+            assert "WAV 24-bit" in exp_dlg._export_summary_label.text()
+            assert "-14.0 LUFS" in exp_dlg._export_summary_label.text()
+            exp_dlg.rekordbox_xml_check.setChecked(True)
+            qt_app.processEvents()
+            assert "Rekordbox XML" in exp_dlg._export_summary_label.text()
+        finally:
+            exp_dlg.close()
+            exp_dlg.deleteLater()
+
+        # 8. Verified SHA-256 receipt persistence + tamper invalidation in ModelManager
+        mm = ModelManager(layout=provider.resolve())
+        first_mid = RECOMMENDED_PACK_MODEL_IDS[0]
+        ent = mm.get_entry(first_mid)
+        payload = b"goal1-verified-onnx-receipt-payload"
+        patched_sha = hashlib.sha256(payload).hexdigest()
+        mm.register_model(
+            replace(ent, checkpoint=replace(ent.checkpoint, sha256=patched_sha)),
+            overwrite=True,
+        )
+        src_onnx = tmp_path / "receipt_test.onnx"
+        src_onnx.write_bytes(payload)
+        mm.install_from_file(first_mid, src_onnx)
+        assert mm.has_valid_verification_receipt(first_mid) is True
+        # Fresh ModelManager + ModelCatalogTableModel immediately shows VERIFIED_OK via receipt
+        mm_reloaded = ModelManager(layout=provider.resolve())
+        mm_reloaded.register_model(
+            replace(ent, checkpoint=replace(ent.checkpoint, sha256=patched_sha)),
+            overwrite=True,
+        )
+        cat_reloaded = ModelCatalogTableModel(mm_reloaded)
+        assert cat_reloaded.status_for_model(first_mid) is ModelStatusKind.VERIFIED_OK
+        # Modifying file on disk immediately invalidates receipt -> INSTALLED_UNVERIFIED
+        (mm_reloaded.models_dir / ent.filename).write_bytes(payload + b"-tampered")
+        assert mm_reloaded.has_valid_verification_receipt(first_mid) is False
+        cat_reloaded.refresh_from_manager()
+        assert cat_reloaded.status_for_model(first_mid) is ModelStatusKind.INSTALLED_UNVERIFIED
+    finally:
+        win.dispose()
+        win.close()
+        qt_app.processEvents()
+
+
+def test_goal2_slice_c_shell_regressions_all_fixes(
+    qt_app: QtWidgets.QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Goal 2 Slice C shell fixes (#1, #2, #3, #4, #9, #10, #11, #12, #13, #16)."""
+    from mashup_studio.contracts import CueMarker, MasteringPreset
+    from mashup_studio.gui_main import CueMarkersDialog
+    from mashup_studio.model_manager import RECOMMENDED_PACK_MODEL_IDS, ModelManager
+
+    provider = _TmpDirectoryProvider(tmp_path / "goal2_slice_c")
+    win = MashupMainWindow(directory_provider=provider, no_audio=True)
+    try:
+        win.resize(1440, 900)
+        win.show()
+        qt_app.processEvents()
+        win.load_demo_showcase(tmp_path / "demo_slice_c")
+        qt_app.processEvents()
+
+        # ---- #13: set_active_phrase(None) resets active_phrase_pill text to "—" ----
+        win.timeline_workspace.set_active_phrase(PhraseLabel.DROP)
+        assert win.timeline_workspace.active_phrase_pill.text() == "DROP"
+        win.timeline_workspace.set_active_phrase(None)
+        assert win.timeline_workspace.active_phrase_pill.text() == "—"
+        assert win.timeline_workspace.active_phrase_pill.isVisible() is False
+
+        # ---- #16: Mute/Solo from TransportIsolatorDock immediately syncs minimap ----
+        win.timeline_widget.controller.set_selected_clip("clip-vox-lead")
+        win.timeline_widget.clip_selected.emit("clip-vox-lead")
+        qt_app.processEvents()
+        win.transport_dock.mute_button.setChecked(True)
+        qt_app.processEvents()
+        mm_manifest = win.timeline_workspace.minimap_bar._manifest
+        assert mm_manifest is not None
+        mm_vox = next(c for c in mm_manifest.clips if c.clip_id == "clip-vox-lead")
+        assert mm_vox.muted is True
+        win.transport_dock.mute_button.setChecked(False)
+        qt_app.processEvents()
+
+        # ---- #3 end-to-end: Escape during EQ curve drag cancels transaction & restores Kill ----
+        # First set low_gain_db=-2.0 and low_kill=True on clip-vox-lead
+        win.timeline_widget.set_clip_isolator(
+            "clip-vox-lead",
+            IsolatorSettings(low_gain_db=-2.0, low_kill=True),
+            record_undo=False,
+        )
+        win.timeline_widget.clip_selected.emit("clip-vox-lead")
+        qt_app.processEvents()
+        undo_before = win.timeline_widget.controller.undo_stack.undo_count
+        curve = win.transport_dock.isolator_curve
+        curve.resize(200, 120)
+        low_pt = next(s[6] for s in curve._band_node_specs(curve._plot_rect()) if s[0] == "low")
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt,
+                low_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        up_pt = QtCore.QPointF(low_pt.x(), low_pt.y() - 22.0)
+        curve.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                up_pt,
+                up_pt,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+
+        def _in_txn() -> bool:
+            return win.timeline_widget.controller.undo_stack.in_transaction
+
+        def _curve_band() -> str | None:
+            return curve.active_drag_band
+
+        assert _in_txn() is True
+        vox_mid = win.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_mid is not None
+        assert vox_mid.isolator.low_kill is False
+
+        # Send Escape via Qt event system so TransportIsolatorDock.eventFilter handles it
+        esc_ev = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress,
+            QtCore.Qt.Key.Key_Escape,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        QtWidgets.QApplication.sendEvent(curve, esc_ev)
+        qt_app.processEvents()
+        assert _in_txn() is False
+        assert win.timeline_widget.controller.undo_stack.undo_count == undo_before
+        assert _curve_band() is None
+        vox_restored = win.timeline_widget.state.clip_by_id("clip-vox-lead")
+        assert vox_restored is not None
+        assert vox_restored.isolator.low_kill is True
+        assert vox_restored.isolator.low_gain_db == pytest.approx(-2.0, abs=1e-4)
+
+        # ---- #2: Switching selected clip mid-drag on EQ curve clears _drag_band safely ----
+        all_clip_ids = [c.clip_id for c in win.timeline_widget.manifest.clips]
+        other_cid = next(cid for cid in all_clip_ids if cid != "clip-vox-lead")
+        other_before = win.timeline_widget.state.clip_by_id(other_cid)
+        assert other_before is not None
+        other_orig_iso = other_before.isolator
+
+        low_pt2 = next(s[6] for s in curve._band_node_specs(curve._plot_rect()) if s[0] == "low")
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt2,
+                low_pt2,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _curve_band() == "low"
+        # Switch selected clip mid-drag!
+        win.timeline_widget.controller.set_selected_clip(other_cid)
+        win.timeline_widget.clip_selected.emit(other_cid)
+        qt_app.processEvents()
+        assert _curve_band() is None
+        assert _in_txn() is False
+        # Stray mouseMoveEvent on curve must NOT mutate the newly selected clip
+        curve.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(low_pt2.x(), low_pt2.y() - 30.0),
+                QtCore.QPointF(low_pt2.x(), low_pt2.y() - 30.0),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        other_after = win.timeline_widget.state.clip_by_id(other_cid)
+        assert other_after is not None
+        assert other_after.isolator == other_orig_iso
+
+        # ---- #1 end-to-end: Hiding EQ curve (resize < 1060px) mid-drag closes transaction ----
+        win.timeline_widget.controller.set_selected_clip("clip-vox-lead")
+        win.timeline_widget.clip_selected.emit("clip-vox-lead")
+        qt_app.processEvents()
+        curve.show()
+        qt_app.processEvents()
+        low_pt3 = next(s[6] for s in curve._band_node_specs(curve._plot_rect()) if s[0] == "low")
+        curve.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                low_pt3,
+                low_pt3,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert _in_txn() is True
+        win.transport_dock.resize(980, win.transport_dock.height())
+        qt_app.processEvents()
+        assert _curve_band() is None
+        assert _in_txn() is False
+        win.transport_dock.resize(1440, win.transport_dock.height())
+        qt_app.processEvents()
+
+        # ---- #4 end-to-end: COLLAPSED multi-stem lane [M]/[S] toggles ALL clips atomically ----
+        # Find a track with >1 clips in demo showcase and collapse it
+        track_clip_counts: dict[str, list[str]] = {}
+        for clip in win.timeline_widget.manifest.clips:
+            track_clip_counts.setdefault(clip.track_id, []).append(clip.clip_id)
+        multi_tid, multi_cids = next(
+            (tid, cids) for tid, cids in track_clip_counts.items() if len(cids) >= 2
+        )
+        win.timeline_widget.set_track_lane_mode(multi_tid, LaneDisplayMode.COLLAPSED)
+        qt_app.processEvents()
+        layout = win.timeline_widget.state.compute_layout()
+        multi_lane = next(
+            ln for ln in layout.lanes if (not ln.is_track_header) and ln.track_id == multi_tid
+        )
+        m_rect, s_rect = layout.lane_mix_button_rects(multi_lane) or (None, None)
+        assert m_rect is not None
+        assert s_rect is not None
+        # Partially mute only first clip; clicking [M] must mute ALL clips in one undo step
+        win.timeline_widget.set_clip_mix_state(multi_cids[0], muted=True, record_undo=False)
+        undo_depth_m = win.timeline_widget.controller.undo_stack.undo_count
+        m_center = QtCore.QPointF(m_rect.x + 6.0, m_rect.y + 6.0)
+        win.timeline_widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                m_center,
+                m_center,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        assert all(
+            (c := win.timeline_widget.state.clip_by_id(cid)) is not None and c.muted
+            for cid in multi_cids
+        )
+        assert win.timeline_widget.controller.undo_stack.undo_count == undo_depth_m + 1
+        # Clicking [M] again when all are muted -> unmutes ALL clips in one undo step
+        win.timeline_widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                m_center,
+                m_center,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        assert all(
+            (c := win.timeline_widget.state.clip_by_id(cid)) is not None and (not c.muted)
+            for cid in multi_cids
+        )
+        # Single undo restores all-muted state atomically!
+        win.timeline_widget.undo()
+        qt_app.processEvents()
+        assert all(
+            (c := win.timeline_widget.state.clip_by_id(cid)) is not None and c.muted
+            for cid in multi_cids
+        )
+        # Now test [S]: solo all -> unsolo all when any soloed
+        s_center = QtCore.QPointF(s_rect.x + 6.0, s_rect.y + 6.0)
+        win.timeline_widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                s_center,
+                s_center,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        assert all(
+            (c := win.timeline_widget.state.clip_by_id(cid)) is not None and c.solo
+            for cid in multi_cids
+        )
+        # Unsolo all except one; clicking [S] must unsolo all (since any(solo) is True)
+        win.timeline_widget.set_clip_mix_state(multi_cids[0], solo=False, record_undo=False)
+        win.timeline_widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                s_center,
+                s_center,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        assert all(
+            (c := win.timeline_widget.state.clip_by_id(cid)) is not None and (not c.solo)
+            for cid in multi_cids
+        )
+
+        # ---- #11: ExportMashupDialog._on_target_lufs_edited updates summary under CUSTOM ----
+        exp_dlg = win.create_export_dialog()
+        try:
+            exp_dlg.set_selected_mastering_preset(MasteringPreset.CUSTOM)
+            exp_dlg.target_lufs_spin.setValue(-11.5)
+            qt_app.processEvents()
+            assert "-11.5 LUFS" in exp_dlg._export_summary_label.text()
+            exp_dlg.target_lufs_spin.setValue(-8.5)
+            qt_app.processEvents()
+            assert "-8.5 LUFS" in exp_dlg._export_summary_label.text()
+        finally:
+            exp_dlg.close()
+            exp_dlg.deleteLater()
+
+        # ---- #12: CueMarkersDialog keeps selection/form synced on sort, add, & delete ----
+        cues = (
+            CueMarker("cue-a", "Alpha", 8.0, CueKind.HOT_CUE, "#38BDF8"),
+            CueMarker("cue-b", "Beta", 32.0, CueKind.PHRASE, "#F87171"),
+        )
+        cdlg = CueMarkersDialog(cues, playhead_beats=0.0)
+        try:
+            assert cdlg.table.currentRow() == 0
+            assert cdlg.label_edit.text() == "Alpha"
+            assert cdlg._jump_btn.isEnabled() is True
+            # Move Alpha past Beta (beat 64.0) -> sort puts Alpha at row 1, selection follows!
+            cdlg.beat_spin.setValue(64.0)
+            assert cdlg.update_selected_cue_from_inputs() is True
+            assert cdlg.table.currentRow() == 1
+            assert cdlg.label_edit.text() == "Alpha"
+            assert cdlg.beat_spin.value() == pytest.approx(64.0)
+            # Add a new cue at beat 16.0 -> sorted to row 0, selected & form synced
+            cdlg.label_edit.setText("Gamma")
+            cdlg.beat_spin.setValue(16.0)
+            assert cdlg.add_cue_from_inputs() is True
+            assert cdlg.table.currentRow() == 0
+            assert cdlg.label_edit.text() == "Gamma"
+            # Delete all cues -> jump button disabled and no valid row
+            while cdlg.cue_markers:
+                assert cdlg.delete_selected_cue() is True
+            assert cdlg.table.currentRow() == -1
+            assert cdlg._jump_btn.isEnabled() is False
+        finally:
+            cdlg.close()
+            cdlg.deleteLater()
+
+        # ---- #9 & #10: ModelManagerDialog pack button refresh & custom ONNX receipt reload ----
+        mm_dir = tmp_path / "mm_pack_dir"
+        mm = ModelManager(models_dir=mm_dir)
+        mm_dir.mkdir(parents=True, exist_ok=True)
+        # Patch SHA-256 of all recommended pack models so local files verify cleanly
+        payloads: dict[str, bytes] = {}
+        for idx, mid in enumerate(RECOMMENDED_PACK_MODEL_IDS):
+            ent = mm.get_entry(mid)
+            data = f"pack-payload-{idx}".encode()
+            payloads[mid] = data
+            mm.register_model(
+                replace(
+                    ent,
+                    checkpoint=replace(ent.checkpoint, sha256=hashlib.sha256(data).hexdigest()),
+                ),
+                overwrite=True,
+            )
+            (mm_dir / ent.filename).write_bytes(data)
+
+        mm_dlg = ModelManagerDialog(mm)
+        try:
+            total = len(RECOMMENDED_PACK_MODEL_IDS)
+            # Installed unverified -> "Verify Recommended Pack (N/N)"
+            assert f"Verify Recommended Pack ({total}/{total})" in (
+                mm_dlg.download_recommended_pack_button.text()
+            )
+            # Bulk verify via synchronous verify_all_installed_models -> auto-refreshes to Ready!
+            assert mm_dlg.verify_all_installed_models() == total
+            assert f"Recommended Pack Ready ({total}/{total})" in (
+                mm_dlg.download_recommended_pack_button.text()
+            )
+            assert mm_dlg.download_recommended_pack_button.objectName() == "ReadyPackButton"
+
+            # #10: start_register_custom_onnx_async calls reload_verified_receipts before refresh
+            call_order: list[str] = []
+            orig_refresh = mm_dlg.catalog_model.refresh_from_manager
+
+            def _tracked_reload() -> None:
+                call_order.append("reload_verified_receipts")
+
+            def _tracked_refresh() -> None:
+                call_order.append("refresh_from_manager")
+                orig_refresh()
+
+            monkeypatch.setattr(
+                mm_dlg.model_manager, "reload_verified_receipts", _tracked_reload, raising=False
+            )
+            monkeypatch.setattr(mm_dlg.catalog_model, "refresh_from_manager", _tracked_refresh)
+
+            custom_onnx = tmp_path / "custom_trackb_model.onnx"
+            custom_onnx.write_bytes(b"custom-onnx-weights-slice-c")
+            monkeypatch.setattr(
+                QtWidgets.QFileDialog,
+                "getOpenFileName",
+                lambda *_args, **_kwargs: (str(custom_onnx), "ONNX Model (*.onnx)"),
+            )
+            done_events: list[tuple[bool, str]] = []
+            mm_dlg.download_finished.connect(lambda ok, mid: done_events.append((ok, mid)))
+            assert mm_dlg.start_register_custom_onnx_async() is True
+            deadline = time.monotonic() + 10.0
+            while not done_events and time.monotonic() < deadline:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            assert done_events
+            assert done_events[0][0] is True
+            assert "reload_verified_receipts" in call_order
+            assert "refresh_from_manager" in call_order
+            assert call_order.index("reload_verified_receipts") < call_order.index(
+                "refresh_from_manager"
+            )
+        finally:
+            mm_dlg.close()
+            mm_dlg.deleteLater()
+            qt_app.processEvents()
+    finally:
+        win.dispose()
+        win.close()
+        qt_app.processEvents()
+
+
+def test_pass2_slice_c_rehydrate_pack_reconcile_and_new_project(
+    qt_app: QtWidgets.QApplication,
+    tmp_path: Path,
+) -> None:
+    """Verify Pass-2 Slice C fixes #1, #2, and #4 (rehydrate, pack reconciliation, new_project)."""
+    import shutil
+
+    from mashup_studio.contracts import StemCacheKey, StemSeparationParams
+    from mashup_studio.model_manager import RECOMMENDED_PACK_MODEL_IDS, ModelManager
+    from mashup_studio.sep_worker import DiskStemCacheStore
+
+    provider = _TmpDirectoryProvider(tmp_path / "pass2_slice_c")
+    win = MashupMainWindow(directory_provider=provider, no_audio=True)
+    try:
+        win.resize(1440, 900)
+        win.show()
+        qt_app.processEvents()
+
+        # ---- #1: _rehydrate_manifest_audio binds FULL_MIX mipmap & clip audio when uncached ----
+        sr = 48_000
+        t = np.linspace(0.0, 0.5, sr // 2, endpoint=False, dtype=np.float32)
+        mix_wave = np.stack([0.45 * np.sin(2.0 * np.pi * 220.0 * t)] * 2, axis=1)
+        wav_path = tmp_path / "rehydrate_full_mix.wav"
+        soundfile.write(str(wav_path), mix_wave, sr, subtype="FLOAT")
+
+        clip = win.import_audio_file_to_timeline(wav_path)
+        assert clip is not None
+        assert clip.stem_kind is StemKind.FULL_MIX
+        proj_path = tmp_path / "rehydrate_full_mix.mashup"
+        assert win.save_project(proj_path) is True
+
+        # Wipe cached .msmp mipmaps so open_project must rebuild via _rehydrate_manifest_audio
+        mm_dir = provider.resolve().mipmaps_cache_dir
+        if mm_dir.is_dir():
+            shutil.rmtree(mm_dir)
+
+        assert win.open_project(proj_path) is True
+        assert clip.clip_id in win._clip_audio_buffers
+        assert (clip.track_id, StemKind.FULL_MIX) in win._bound_mipmaps
+
+        # Cached separated stem clip must retain its stem audio (never overwritten with FULL_MIX)
+        trk = win.timeline_widget.state.track_by_id(clip.track_id)
+        assert trk is not None
+        stem_params = StemSeparationParams(
+            model_id="scnet-4stem-onnx",
+            model_sha256="b" * 64,
+            sample_rate_hz=sr,
+        )
+        vox_key = StemCacheKey(
+            source_audio_sha256=trk.audio_sha256,
+            stem_kind=StemKind.VOCALS,
+            params=stem_params,
+        )
+        vox_audio = np.full((sr // 2, 2), 0.125, dtype=np.float32)
+        cache_dir = provider.resolve().cache_dir
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        DiskStemCacheStore(cache_dir=cache_dir).put_stem(vox_key, vox_audio)
+
+        vox_clip = StemClip(
+            clip_id="clip-cached-vox",
+            track_id=trk.track_id,
+            stem_kind=StemKind.VOCALS,
+            source_in_frame=0,
+            source_out_frame=sr // 2,
+            timeline_offset_frames=0,
+            stem_cache_key=vox_key,
+        )
+        evicted_key = StemCacheKey(
+            source_audio_sha256=trk.audio_sha256,
+            stem_kind=StemKind.DRUMS,
+            params=stem_params,
+        )
+        evicted_clip = StemClip(
+            clip_id="clip-evicted-drums",
+            track_id=trk.track_id,
+            stem_kind=StemKind.DRUMS,
+            source_in_frame=0,
+            source_out_frame=sr // 2,
+            timeline_offset_frames=0,
+            stem_cache_key=evicted_key,
+        )
+        mixed_manifest = replace(
+            win.timeline_widget.manifest,
+            clips=(clip, vox_clip, evicted_clip),
+        )
+        win.timeline_widget.set_manifest(mixed_manifest, reset_undo=False, record_undo=False)
+        mixed_proj = tmp_path / "rehydrate_mixed.mashup"
+        assert win.save_project(mixed_proj) is True
+        if mm_dir.is_dir():
+            shutil.rmtree(mm_dir)
+
+        assert win.open_project(mixed_proj) is True
+        assert clip.clip_id in win._clip_audio_buffers
+        assert (trk.track_id, StemKind.FULL_MIX) in win._bound_mipmaps
+        assert vox_clip.clip_id in win._clip_audio_buffers
+        assert np.allclose(win._clip_audio_buffers[vox_clip.clip_id], 0.125, atol=1e-5)
+        assert (trk.track_id, StemKind.VOCALS) in win._bound_mipmaps
+        assert evicted_clip.clip_id not in win._clip_audio_buffers
+        assert (trk.track_id, StemKind.DRUMS) not in win._track_stem_audio_buffers
+
+        # ---- #4: new_project resets horizontal pan/zoom back to frame 0 via zoom_to_fit ----
+        win.timeline_widget.set_viewport_range(500_000.0, 520_000.0)
+        assert win.timeline_widget.state.viewport.start_frame > 100_000.0
+        old_fpp = win.timeline_widget.state.viewport.frames_per_pixel
+        win.new_project()
+        qt_app.processEvents()
+        assert win.timeline_widget.state.viewport.start_frame == pytest.approx(0.0)
+        assert win.timeline_widget.state.viewport.frames_per_pixel > old_fpp
+
+        # ---- #2: Pack button gating & start_download_recommended_pack_async reconciliation ----
+        models_dir = tmp_path / "pack_reconcile_models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        mm = ModelManager(models_dir=models_dir)
+        payloads: dict[str, bytes] = {}
+        for idx, mid in enumerate(RECOMMENDED_PACK_MODEL_IDS):
+            ent = mm.get_entry(mid)
+            raw = f"slice-c-pack-{idx}".encode()
+            payloads[mid] = raw
+            mm.register_model(
+                replace(
+                    ent,
+                    checkpoint=replace(ent.checkpoint, sha256=hashlib.sha256(raw).hexdigest()),
+                ),
+                overwrite=True,
+            )
+            (models_dir / ent.filename).write_bytes(raw)
+
+        dl_mode = {"fail_mode": "io"}
+
+        def _failing_downloader(entry: ModelCatalogEntry, _dst: Path) -> None:
+            if dl_mode["fail_mode"] == "runtime":
+                raise RuntimeError(f"unexpected crash for {entry.model_id}")
+            raise OSError(f"offline network error for {entry.model_id}")
+
+        dlg = ModelManagerDialog(mm, downloader=_failing_downloader)
+        try:
+            total = len(RECOMMENDED_PACK_MODEL_IDS)
+            assert dlg.verify_all_installed_models() == total
+            assert dlg.download_recommended_pack_button.objectName() == "ReadyPackButton"
+
+            # Delete file 0 on disk while catalog still says VERIFIED_OK: button must NOT stay Ready
+            mid0 = RECOMMENDED_PACK_MODEL_IDS[0]
+            ent0 = mm.get_entry(mid0)
+            (models_dir / ent0.filename).unlink()
+            dlg._refresh_recommended_pack_button()
+            assert dlg.download_recommended_pack_button.objectName() != "ReadyPackButton"
+            assert dlg.download_recommended_pack_button.text() == "Download Recommended Pack"
+
+            # Restore & verify, then tamper file 0 and fail download (_on_ok failure path)
+            (models_dir / ent0.filename).write_bytes(payloads[mid0])
+            assert dlg.verify_all_installed_models() == total
+            assert dlg.download_recommended_pack_button.objectName() == "ReadyPackButton"
+            (models_dir / ent0.filename).write_bytes(b"tampered-bytes-on-disk")
+
+            done_events: list[tuple[bool, str]] = []
+            dlg.download_finished.connect(lambda ok, mid: done_events.append((ok, mid)))
+            assert dlg.start_download_recommended_pack_async() is True
+            deadline = time.monotonic() + 5.0
+            while not done_events and time.monotonic() < deadline:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            assert done_events == [(False, "__recommended_pack__")]
+            assert dlg.catalog_model.status_for_model(mid0) is ModelStatusKind.CORRUPTED
+            for other_mid in RECOMMENDED_PACK_MODEL_IDS[1:]:
+                assert dlg.catalog_model.status_for_model(other_mid) is ModelStatusKind.VERIFIED_OK
+            assert dlg.download_recommended_pack_button.objectName() != "ReadyPackButton"
+
+            # Restore & verify, then tamper file 1 and crash downloader (_on_err path)
+            (models_dir / ent0.filename).write_bytes(payloads[mid0])
+            assert dlg.verify_all_installed_models() == total
+            mid1 = RECOMMENDED_PACK_MODEL_IDS[1]
+            ent1 = mm.get_entry(mid1)
+            (models_dir / ent1.filename).write_bytes(b"tampered-for-err-path")
+            dl_mode["fail_mode"] = "runtime"
+            done_events.clear()
+            assert dlg.start_download_recommended_pack_async() is True
+            deadline = time.monotonic() + 5.0
+            while not done_events and time.monotonic() < deadline:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            assert done_events == [(False, "__recommended_pack__")]
+            assert dlg.catalog_model.status_for_model(mid1) is ModelStatusKind.CORRUPTED
+            assert dlg.download_recommended_pack_button.objectName() != "ReadyPackButton"
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            qt_app.processEvents()
+    finally:
+        win.dispose()
+        win.close()
         qt_app.processEvents()

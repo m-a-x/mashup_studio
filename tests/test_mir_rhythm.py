@@ -1902,3 +1902,96 @@ def test_beat_this_onnx_chunks_tracks_longer_than_1500_frames() -> None:
     assert all(n <= BEAT_THIS_MAX_CHUNK_FRAMES for n in chunk_lengths)
     np.testing.assert_allclose(act.beat_logits, mel[:, 0], atol=1e-6)
     np.testing.assert_allclose(act.downbeat_logits, mel[:, 1], atol=1e-6)
+
+
+def test_b_mr_1_torch_gpu_checkpoint_chunks_long_spectrograms_with_keep_first_stitching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B-MR-1: _run_torch_gpu_checkpoint chunks >1500-frame mels with 6-frame border trim."""
+    import contextlib
+    import sys
+    from types import ModuleType
+
+    from mashup_studio.mir_rhythm import (
+        BEAT_THIS_CHUNK_BORDER_FRAMES,
+        BEAT_THIS_MAX_CHUNK_FRAMES,
+        _run_torch_gpu_checkpoint,
+    )
+
+    class _FakeTensor:
+        def __init__(self, arr: NDArray[np.float32]) -> None:
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def unsqueeze(self, axis: int) -> _FakeTensor:
+            return _FakeTensor(np.expand_dims(self._arr, axis=axis))
+
+        def squeeze(self, axis: int) -> _FakeTensor:
+            return _FakeTensor(np.squeeze(self._arr, axis=axis))
+
+        def to(self, _device: str) -> _FakeTensor:
+            return self
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> NDArray[np.float32]:
+            return self._arr.copy()
+
+    chunk_lengths: list[int] = []
+    call_idx = 0
+
+    def _fake_model(spect_tensor: _FakeTensor) -> dict[str, _FakeTensor]:
+        nonlocal call_idx
+        arr = spect_tensor.numpy()  # (1, T_chunk, 128)
+        frames = int(arr.shape[1])
+        assert frames <= BEAT_THIS_MAX_CHUNK_FRAMES
+        chunk_lengths.append(frames)
+        # Corrupt left/right border frames on interior edges to verify border trimming
+        # and mark chunk index on bin 2 to verify keep-first aggregation in overlap region.
+        beat_out = arr[:, :, 0].copy()
+        db_out = arr[:, :, 1].copy()
+        if call_idx > 0:
+            beat_out[:, :BEAT_THIS_CHUNK_BORDER_FRAMES] = -999.0
+        beat_out[:, -BEAT_THIS_CHUNK_BORDER_FRAMES:] = (
+            beat_out[:, -BEAT_THIS_CHUNK_BORDER_FRAMES:] if call_idx == 2 else 999.0
+        )
+        call_idx += 1
+        return {"beat": _FakeTensor(beat_out), "downbeat": _FakeTensor(db_out)}
+
+    class _FakeTorchModule(ModuleType):
+        def from_numpy(self, arr: NDArray[np.float32]) -> _FakeTensor:
+            return _FakeTensor(arr)
+
+        def inference_mode(self) -> contextlib.AbstractContextManager[None]:
+            return contextlib.nullcontext()
+
+    class _FakeBeatThisInferenceModule(ModuleType):
+        def load_model(self, _path: str, device: str = "cuda") -> object:
+            del device
+            return _fake_model
+
+    fake_torch = _FakeTorchModule("torch")
+    fake_bt_pkg = ModuleType("beat_this")
+    fake_bt_inf = _FakeBeatThisInferenceModule("beat_this.inference")
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "beat_this", fake_bt_pkg)
+    monkeypatch.setitem(sys.modules, "beat_this.inference", fake_bt_inf)
+
+    total_frames = 3_400
+    mel = np.zeros((total_frames, BEAT_THIS_N_MELS), dtype=np.float32)
+    mel[:, 0] = np.arange(total_frames, dtype=np.float32) * 0.01
+    mel[:, 1] = np.arange(total_frames, dtype=np.float32) * -0.02
+
+    ckpt = tmp_path / "beat_this_final0.ckpt"
+    ckpt.write_bytes(b"fake-ckpt")
+    act = _run_torch_gpu_checkpoint(ckpt, mel, device_name="cuda")
+    assert len(chunk_lengths) == 3
+    assert all(n <= BEAT_THIS_MAX_CHUNK_FRAMES for n in chunk_lengths)
+    # No border corruption (-999 or +999) leaked into stitched activations!
+    np.testing.assert_allclose(act.beat_logits, mel[:, 0], atol=1e-6)
+    np.testing.assert_allclose(act.downbeat_logits, mel[:, 1], atol=1e-6)

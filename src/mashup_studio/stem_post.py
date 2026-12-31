@@ -201,7 +201,7 @@ class WienerBleedGateConfig:
                 f"({0.5 * self.chunk_seconds})."
             )
         _validate_stft_params(self.n_fft, self.hop_length)
-        _require_finite_positive_float(self.wiener_exponent, "wiener_exponent")
+        _require_finite_range(self.wiener_exponent, "wiener_exponent", low=0.1, high=16.0)
         _require_finite_non_negative_float(self.interference_scale, "interference_scale")
         _require_finite_range(self.wiener_floor, "wiener_floor", low=0.0, high=1.0)
         _require_finite_range(self.noise_percentile, "noise_percentile", low=1.0, high=50.0)
@@ -1158,6 +1158,26 @@ def _ola_chunked_stage_runner(
     return target_acc * inv_w, (resid_acc * inv_w if resid_acc is not None else None)
 
 
+def _resample_stage_back(
+    arr_2d: NDArray[np.float64],
+    *,
+    model_sample_rate_hz: int,
+    sample_rate_hz: int,
+    orig_frames: int,
+) -> NDArray[np.float64]:
+    back = resample_audio(
+        np.ascontiguousarray(arr_2d, dtype=np.float32),
+        model_sample_rate_hz,
+        sample_rate_hz,
+    ).astype(np.float64)
+    if back.shape[0] > orig_frames:
+        return back[:orig_frames]
+    if back.shape[0] < orig_frames:
+        pad_n = orig_frames - int(back.shape[0])
+        return np.pad(back, ((0, pad_n), (0, 0)), mode="constant")
+    return back
+
+
 def _run_onnx_post_stage(
     handle: OnnxSessionHandle,
     audio_2d: NDArray[np.float64],
@@ -1189,7 +1209,7 @@ def _run_onnx_post_stage(
     else:
         proc_in = audio_2d
 
-    target_2d, residual_2d = _run_onnx_post_stage_native(
+    target_2d, residual_2d, has_explicit_residual = _run_onnx_post_stage_native(
         handle,
         proc_in,
         stage_name=stage_name,
@@ -1199,23 +1219,27 @@ def _run_onnx_post_stage(
     )
 
     if abs(compensate - 1.0) > 1e-9:
-        target_2d = target_2d * float(compensate)
-        residual_2d = proc_in - target_2d
+        comp = float(compensate)
+        target_2d = target_2d * comp
+        residual_2d = (residual_2d * comp) if has_explicit_residual else (proc_in - target_2d)
 
     if needs_resample:
         assert model_sample_rate_hz is not None
-        t_back = resample_audio(
-            np.ascontiguousarray(target_2d, dtype=np.float32),
-            model_sample_rate_hz,
-            sample_rate_hz,
-        ).astype(np.float64)
-        if t_back.shape[0] > orig_frames:
-            t_back = t_back[:orig_frames]
-        elif t_back.shape[0] < orig_frames:
-            pad_n = orig_frames - int(t_back.shape[0])
-            t_back = np.pad(t_back, ((0, pad_n), (0, 0)), mode="constant")
-        target_2d = t_back
-        residual_2d = audio_2d - target_2d
+        target_2d = _resample_stage_back(
+            target_2d,
+            model_sample_rate_hz=model_sample_rate_hz,
+            sample_rate_hz=sample_rate_hz,
+            orig_frames=orig_frames,
+        )
+        if has_explicit_residual:
+            residual_2d = _resample_stage_back(
+                residual_2d,
+                model_sample_rate_hz=model_sample_rate_hz,
+                sample_rate_hz=sample_rate_hz,
+                orig_frames=orig_frames,
+            )
+        else:
+            residual_2d = audio_2d - target_2d
 
     if invert_primary_output:
         # E.g. UVR_MDXNET_KARA_2.onnx outputs the karaoke/backing stem as its primary tensor;
@@ -1232,7 +1256,7 @@ def _run_onnx_post_stage_native(
     n_fft: int = DEFAULT_STFT_N_FFT,
     hop_length: int = DEFAULT_STFT_HOP_LENGTH,
     max_chunk_frames: int | None = None,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+) -> tuple[NDArray[np.float64], NDArray[np.float64], bool]:
     """Execute an ONNX Runtime post-processing stage at the model's native sample rate."""
     session = handle.session
     inputs = session.get_inputs()
@@ -1279,6 +1303,7 @@ def _run_onnx_post_stage_native(
                 dim_t=dim_t,
                 max_chunk_frames=chunk_limit,
             )
+            has_explicit_residual = resid_work is not None
             if promoted_mono:
                 target_2d = np.mean(target_work, axis=1, keepdims=True)
                 residual_2d = (
@@ -1289,7 +1314,7 @@ def _run_onnx_post_stage_native(
             else:
                 target_2d = target_work
                 residual_2d = resid_work if resid_work is not None else (audio_2d - target_2d)
-            return target_2d, residual_2d
+            return target_2d, residual_2d, has_explicit_residual
 
         # Dynamic spectrogram model: run pure-NumPy STFT outside ONNX Runtime with bounded chunking.
         target_work, resid_work = _ola_chunked_stage_runner(
@@ -1306,14 +1331,15 @@ def _run_onnx_post_stage_native(
                 hop_length=eff_hop,
             ),
         )
+        has_explicit_residual = resid_work is not None
         if resid_work is None:
             resid_work = work_2d - target_work
 
         if promoted_mono:
             target_2d = np.mean(target_work, axis=1, keepdims=True)
             residual_2d = np.mean(resid_work, axis=1, keepdims=True)
-            return target_2d, residual_2d
-        return target_work, resid_work
+            return target_2d, residual_2d, has_explicit_residual
+        return target_work, resid_work, has_explicit_residual
 
     if len(input_shape) == 3:
         # Waveform model: (1, C, T) or (1, T, C) with mono->stereo promotion and OLA chunking.
@@ -1358,6 +1384,7 @@ def _run_onnx_post_stage_native(
                 channels_first=channels_first,
             ),
         )
+        has_explicit_residual = resid_work is not None
         if promoted_mono:
             target_2d = np.mean(target_work, axis=1, keepdims=True)
             residual_2d = (
@@ -1365,8 +1392,12 @@ def _run_onnx_post_stage_native(
                 if resid_work is not None
                 else (audio_2d - target_2d)
             )
-            return target_2d, residual_2d
-        return target_work, (resid_work if resid_work is not None else (audio_2d - target_work))
+            return target_2d, residual_2d, has_explicit_residual
+        return (
+            target_work,
+            (resid_work if resid_work is not None else (audio_2d - target_work)),
+            has_explicit_residual,
+        )
 
     raise AudioProcessingError(
         f"Unsupported ONNX {stage_name} input rank {len(input_shape)} (shape {input_shape}); "
@@ -1508,6 +1539,8 @@ class DryVocalPipeline:
         dereverb_compensate: float = 1.0,
         dereverb_invert_primary_output: bool = False,
         dereverb_model_sample_rate_hz: int | None = None,
+        allow_gpl_external_data: bool = False,
+        allow_unstated_verify: bool = False,
     ) -> None:
         _validate_stft_params(n_fft, hop_length)
         self._n_fft = n_fft
@@ -1549,15 +1582,34 @@ class DryVocalPipeline:
                 "Specify either dereverb_model_path or dereverb_fn, not both."
             )
 
+        allow_gpl = bool(allow_gpl_external_data)
+        allow_unstated = bool(allow_unstated_verify)
+
         # Enforce Track-B compliance on all provided checkpoint/model metadata and full paths.
         if karaoke_checkpoint is not None:
-            validate_track_b_model(karaoke_checkpoint)
+            validate_track_b_model(
+                karaoke_checkpoint,
+                allow_gpl_external_data=allow_gpl,
+                allow_unstated_verify=allow_unstated,
+            )
         if dereverb_checkpoint is not None:
-            validate_track_b_model(dereverb_checkpoint)
+            validate_track_b_model(
+                dereverb_checkpoint,
+                allow_gpl_external_data=allow_gpl,
+                allow_unstated_verify=allow_unstated,
+            )
         if karaoke_model_id is not None:
-            validate_track_b_model(karaoke_model_id)
+            validate_track_b_model(
+                karaoke_model_id,
+                allow_gpl_external_data=allow_gpl,
+                allow_unstated_verify=allow_unstated,
+            )
         if dereverb_model_id is not None:
-            validate_track_b_model(dereverb_model_id)
+            validate_track_b_model(
+                dereverb_model_id,
+                allow_gpl_external_data=allow_gpl,
+                allow_unstated_verify=allow_unstated,
+            )
         if karaoke_model_path is not None:
             validate_track_b_model_path(karaoke_model_path)
             if verify_sha256 and karaoke_checkpoint is None:
@@ -1587,6 +1639,8 @@ class DryVocalPipeline:
                 allow_cpu_fallback=allow_cpu_fallback,
                 expected_sha256=expected_sha,
                 checkpoint=ref,
+                allow_gpl_external_data=allow_gpl,
+                allow_unstated_verify=allow_unstated,
             )
 
         self._dereverb_onnx: OnnxSessionHandle | None = None
@@ -1600,6 +1654,8 @@ class DryVocalPipeline:
                 allow_cpu_fallback=allow_cpu_fallback,
                 expected_sha256=expected_sha,
                 checkpoint=ref,
+                allow_gpl_external_data=allow_gpl,
+                allow_unstated_verify=allow_unstated,
             )
 
         self._karaoke_info = self._build_stage_info(
@@ -1782,6 +1838,8 @@ def extract_dry_lead_vocal(
     dereverb_compensate: float = 1.0,
     dereverb_invert_primary_output: bool = False,
     dereverb_model_sample_rate_hz: int | None = None,
+    allow_gpl_external_data: bool = False,
+    allow_unstated_verify: bool = False,
 ) -> DryVocalResult:
     """Convenience wrapper executing ``DryVocalPipeline`` (Karaoke -> Dereverb)."""
     pipeline = DryVocalPipeline(
@@ -1809,6 +1867,8 @@ def extract_dry_lead_vocal(
         dereverb_compensate=dereverb_compensate,
         dereverb_invert_primary_output=dereverb_invert_primary_output,
         dereverb_model_sample_rate_hz=dereverb_model_sample_rate_hz,
+        allow_gpl_external_data=allow_gpl_external_data,
+        allow_unstated_verify=allow_unstated_verify,
     )
     return pipeline.process(vocal_stem, sample_rate_hz=sample_rate_hz)
 
@@ -1827,12 +1887,11 @@ def _wiener_soft_mask_chunk(
     num_frames = int(chunk_2d.shape[0])
     z_sig = _stft_2d(chunk_2d, n_fft=config.n_fft, hop_length=config.hop_length)
     sig_mag = np.abs(z_sig)
-    sig_pow = np.power(sig_mag, config.wiener_exponent)
 
+    int_mag: NDArray[np.float64] | None
     if interference_2d is not None:
         z_int = _stft_2d(interference_2d, n_fft=config.n_fft, hop_length=config.hop_length)
         int_mag = np.abs(z_int)
-        noise_pow = config.interference_scale * np.power(int_mag, config.wiener_exponent)
     else:
         # Adaptive spectral noise floor estimation from quietest frames in the chunk.
         # Compute stereo-linked broadband frame energy to identify genuine pauses vs. steady voice.
@@ -1856,21 +1915,36 @@ def _wiener_soft_mask_chunk(
                 smoothed_f[:, 0, :] = noise_mag_f[:, 0, :]
                 smoothed_f[:, -1, :] = noise_mag_f[:, -1, :]
                 noise_mag_f = smoothed_f
-            noise_pow = config.interference_scale * np.power(noise_mag_f, config.wiener_exponent)
+            int_mag = noise_mag_f
         elif chunk_rms_db < config.threshold_db:
             # Entire chunk sits below vocal threshold (extended pause with ghost bleed).
-            noise_mag_f = np.median(sig_mag, axis=2, keepdims=True)
-            noise_pow = config.interference_scale * np.power(noise_mag_f, config.wiener_exponent)
+            int_mag = np.median(sig_mag, axis=2, keepdims=True)
         else:
             # Continuous active vocal with no pauses in this chunk: pass through cleanly.
-            noise_pow = np.zeros_like(sig_pow)
+            int_mag = None
 
-    denom = sig_pow + noise_pow
-    wiener_gain = np.where(
-        noise_pow <= 0.0,
-        1.0,
-        np.where(denom > 0.0, sig_pow / np.maximum(denom, 1e-300), config.wiener_floor),
-    )
+    if int_mag is None or config.interference_scale <= 0.0:
+        wiener_gain = np.ones_like(sig_mag)
+    else:
+        # Normalize magnitudes by max(sig_mag, int_mag) before raising to wiener_exponent
+        # so values stay in [0.0, 1.0] and overflow to inf/inf = NaN is impossible.
+        max_mag = np.maximum(sig_mag, int_mag)
+        safe_max = np.where(max_mag > 0.0, max_mag, 1.0)
+        norm_sig = np.where(max_mag > 0.0, sig_mag / safe_max, 0.0)
+        norm_int = np.where(max_mag > 0.0, int_mag / safe_max, 0.0)
+        sig_pow = np.power(norm_sig, config.wiener_exponent)
+        noise_pow = config.interference_scale * np.power(norm_int, config.wiener_exponent)
+        denom = sig_pow + noise_pow
+        ratio = np.where(
+            np.isposinf(denom),
+            0.0,
+            sig_pow / np.maximum(denom, 1e-300),
+        )
+        wiener_gain = np.where(
+            noise_pow <= 0.0,
+            1.0,
+            np.where(denom > 0.0, ratio, config.wiener_floor),
+        )
     wiener_gain = np.clip(wiener_gain, config.wiener_floor, 1.0)
     # Gently smooth the soft mask across time/freq per channel to eliminate musical noise.
     for ch in range(wiener_gain.shape[0]):

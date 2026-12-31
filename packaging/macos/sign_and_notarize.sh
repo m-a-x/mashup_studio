@@ -137,24 +137,21 @@ if [[ -d "$APP_BUNDLE" ]]; then
         find "$APP_BUNDLE/Contents" -depth -type f ! -name "*.dylib" ! -name "*.so" -print0
     )
 
-    # Sign nested helper bundles (.app, .xpc, .plugin, .bundle) deepest-first BEFORE
-    # signing enclosing .framework bundles and the outer .app bundle.
+    # Sign nested bundles (.framework, .app, .xpc, .plugin, .bundle) in a single deepest-first
+    # (-depth) pass so frameworks inside helpers and helpers inside frameworks are signed
+    # strictly bottom-up before the outer .app bundle.
     while IFS= read -r -d '' nested_bundle; do
-        if [[ "$nested_bundle" == *.app || "$nested_bundle" == *.xpc ]]; then
-            sign_executable "$nested_bundle"
-        else
-            sign_library "$nested_bundle"
-        fi
+        case "$nested_bundle" in
+            *.app|*.xpc)
+                sign_executable "$nested_bundle"
+                ;;
+            *)
+                sign_library "$nested_bundle"
+                ;;
+        esac
     done < <(
         find "$APP_BUNDLE/Contents" -depth -type d \
-            \( -name "*.app" -o -name "*.xpc" -o -name "*.plugin" -o -name "*.bundle" \) -print0
-    )
-
-    # Sign nested .framework bundles after their internal binaries and helper bundles (no app entitlements)
-    while IFS= read -r -d '' fw_path; do
-        sign_library "$fw_path"
-    done < <(
-        find "$APP_BUNDLE" -depth -type d -name "*.framework" -print0
+            \( -name "*.framework" -o -name "*.app" -o -name "*.xpc" -o -name "*.plugin" -o -name "*.bundle" \) -print0
     )
 else
     echo "    (dry-run: app bundle not yet built on disk; nested binary scan skipped)"

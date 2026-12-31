@@ -1703,6 +1703,10 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
 
     def set_manager(self, manager: ModelManager) -> None:
         """Swap the backing ``ModelManager`` (e.g. after toggling opt-in tiers) and refresh."""
+        if manager.models_dir != self._manager.models_dir:
+            self._statuses.clear()
+            self._results.clear()
+            self._verified_fingerprints.clear()
         self._manager = manager
         self.refresh_from_manager()
 
@@ -1736,17 +1740,27 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
                 if st.st_size == 0:
                     next_statuses[entry.model_id] = ModelStatusKind.CORRUPTED
                     self._verified_fingerprints.pop(entry.model_id, None)
+                    if prev_status is not ModelStatusKind.CORRUPTED or (
+                        prev_res is not None and prev_res.verified
+                    ):
+                        self._results.pop(entry.model_id, None)
                 elif (
                     prev_status in (ModelStatusKind.VERIFIED_OK, ModelStatusKind.CORRUPTED)
                     and self._verified_fingerprints.get(entry.model_id) == fp
                 ):
                     next_statuses[entry.model_id] = prev_status
+                elif self._manager.has_valid_verification_receipt(entry.model_id):
+                    next_statuses[entry.model_id] = ModelStatusKind.VERIFIED_OK
+                    self._verified_fingerprints[entry.model_id] = fp
+                    self._results.pop(entry.model_id, None)
                 else:
                     next_statuses[entry.model_id] = ModelStatusKind.INSTALLED_UNVERIFIED
                     self._verified_fingerprints.pop(entry.model_id, None)
+                    self._results.pop(entry.model_id, None)
             elif (
                 prev_status is ModelStatusKind.CORRUPTED
                 and prev_res is not None
+                and not prev_res.verified
                 and prev_res.quarantined_path is not None
             ):
                 next_statuses[entry.model_id] = ModelStatusKind.CORRUPTED
@@ -1754,6 +1768,7 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
             else:
                 next_statuses[entry.model_id] = ModelStatusKind.NOT_INSTALLED
                 self._verified_fingerprints.pop(entry.model_id, None)
+                self._results.pop(entry.model_id, None)
 
         self.beginResetModel()
         self._entries = entries
@@ -1793,6 +1808,14 @@ class ModelCatalogTableModel(QtCore.QAbstractTableModel):
             self._verified_fingerprints.pop(model_id, None)
         if result is not None:
             self._results[model_id] = result
+        else:
+            existing_res = self._results.get(model_id)
+            if not (
+                status is ModelStatusKind.CORRUPTED
+                and existing_res is not None
+                and not existing_res.verified
+            ):
+                self._results.pop(model_id, None)
         row_idx = self.row_for_model_id(model_id)
         if row_idx is not None:
             left = self.index(row_idx, 0)

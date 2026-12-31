@@ -3659,3 +3659,290 @@ def test_pass4_begin_edit_transaction_failure_preserves_drag_transaction_ownersh
         widget.close()
         widget.deleteLater()
         qt_app.processEvents()
+
+
+def test_goal2_slice_c_multiclip_mix_buttons_viewport_clip_sticky_text_and_hover_clear(
+    qt_app: QtWidgets.QApplication,
+    wgpu_device: tuple[wgpu.GPUAdapter, wgpu.GPUDevice],
+) -> None:
+    """Goal 2 Slice C (#4, #5, #7, #14): Multi-clip M/S, viewport clipping, text clamp & hover."""
+    from mashup_studio.timeline_wgpu import (
+        _MIX_BTN_IDLE_FILL_RGBA,
+        _MIX_BTN_MUTE_FILL_RGBA,
+        _MIX_BTN_SOLO_FILL_RGBA,
+    )
+
+    adapter, device = wgpu_device
+    frames = SR * 8
+    phrases = (
+        PhraseSegment(PhraseLabel.INTRO, 0.0, 4.0, 0, SR * 4, 1, 3, 0.95),
+        PhraseSegment(PhraseLabel.VERSE, 4.0, 8.0, SR * 4, SR * 8, 3, 5, 0.95),
+    )
+    t1 = SourceTrackRef(
+        track_id="t-multi",
+        audio_sha256=_digest("c"),
+        original_filename="super_long_track_title_for_sticky_overlap_check.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+        phrases=phrases,
+    )
+    t2 = SourceTrackRef(
+        track_id="t-second",
+        audio_sha256=_digest("d"),
+        original_filename="second_track.wav",
+        duration_frames=frames,
+        sample_rate_hz=SR,
+    )
+    # 3 stems on t1 (1 muted, 1 soloed -> M should be OFF because not all muted, S ON because any)
+    c_drums = StemClip("c-drums", "t-multi", StemKind.DRUMS, frames, muted=True, solo=False)
+    c_bass = StemClip("c-bass", "t-multi", StemKind.BASS, frames, muted=False, solo=True)
+    c_vox = StemClip("c-vox", "t-multi", StemKind.VOCALS, frames, muted=False, solo=False)
+    c_t2 = StemClip("c-t2", "t-second", StemKind.FULL_MIX, frames)
+    manifest = MashupProjectManifest(
+        project_id="p-slice-c",
+        title="Slice C Timeline",
+        sample_rate_hz=SR,
+        tracks=(t1, t2),
+        clips=(c_drums, c_bass, c_vox, c_t2),
+    )
+    state = TimelineState(
+        manifest=manifest,
+        viewport=TimelineViewport(
+            sample_rate_hz=SR,
+            viewport_width_px=640.0,
+            viewport_height_px=180.0,
+            max_timeline_frames=frames * 2,
+        ),
+        lane_modes={"t-multi": LaneDisplayMode.COLLAPSED, "t-second": LaneDisplayMode.COLLAPSED},
+    )
+    widget = WaveformTimelineWidget(state, device=device, adapter=adapter)
+    widget.resize(640, 180)
+    widget.show()
+    qt_app.processEvents()
+    try:
+        # ---- #4: Multi-clip LaneMixButtonHit.clip_ids + all(muted)/any(solo) render + signal ----
+        layout = widget.state.compute_layout()
+        lane1 = layout.lanes[0]
+        mix_rects = layout.lane_mix_button_rects(lane1)
+        assert mix_rects is not None
+        m_rect, s_rect = mix_rects
+
+        hit_m = layout.hit_test_lane_mix_button(
+            m_rect.x + 4.0, m_rect.y + 4.0, viewport_height_px=180.0
+        )
+        assert hit_m is not None
+        assert hit_m.action == "mute"
+        assert hit_m.clip_id == "c-drums"
+        assert hit_m.clip_ids == ("c-drums", "c-bass", "c-vox")
+
+        # Verify GPU rect fill colors: M is IDLE (not all muted), S is SOLO ON (any solo)
+        bg_rects, _, _ = widget._engine._build_rect_instances(
+            widget.state, widget.state.viewport, layout, logical_w=640.0, logical_h=180.0
+        )
+        m_fill = next(
+            r[4:8]
+            for r in bg_rects
+            if math.isclose(r[0], m_rect.x, abs_tol=0.1)
+            and math.isclose(r[1], m_rect.y, abs_tol=0.1)
+        )
+        s_fill = next(
+            r[4:8]
+            for r in bg_rects
+            if math.isclose(r[0], s_rect.x, abs_tol=0.1)
+            and math.isclose(r[1], s_rect.y, abs_tol=0.1)
+        )
+        assert m_fill == pytest.approx(_MIX_BTN_IDLE_FILL_RGBA, abs=1e-4)
+        assert s_fill == pytest.approx(_MIX_BTN_SOLO_FILL_RGBA, abs=1e-4)
+
+        # When ALL clips in lane1 are muted, [M] lights up with _MIX_BTN_MUTE_FILL_RGBA
+        all_muted_manifest = MashupProjectManifest(
+            project_id="p-slice-c",
+            title="Slice C Timeline",
+            sample_rate_hz=SR,
+            tracks=(t1, t2),
+            clips=(
+                StemClip("c-drums", "t-multi", StemKind.DRUMS, frames, muted=True),
+                StemClip("c-bass", "t-multi", StemKind.BASS, frames, muted=True),
+                StemClip("c-vox", "t-multi", StemKind.VOCALS, frames, muted=True),
+                c_t2,
+            ),
+        )
+        widget.set_manifest(all_muted_manifest, reset_undo=True)
+        layout_m = widget.state.compute_layout()
+        bg_m, _, _ = widget._engine._build_rect_instances(
+            widget.state, widget.state.viewport, layout_m, logical_w=640.0, logical_h=180.0
+        )
+        m_fill_all = next(
+            r[4:8]
+            for r in bg_m
+            if math.isclose(r[0], m_rect.x, abs_tol=0.1)
+            and math.isclose(r[1], m_rect.y, abs_tol=0.1)
+        )
+        assert m_fill_all == pytest.approx(_MIX_BTN_MUTE_FILL_RGBA, abs=1e-4)
+
+        # Clicking [M] emits both backwards-compat single signal and multi-clip tuple signal
+        legacy_hits: list[tuple[str, str]] = []
+        batch_hits: list[tuple[object, str]] = []
+        widget.lane_mix_toggle_requested.connect(lambda cid, act: legacy_hits.append((cid, act)))
+        widget.lane_clips_mix_toggle_requested.connect(
+            lambda cids, act: batch_hits.append((cids, act))
+        )
+        m_pt = QtCore.QPointF(m_rect.x + 5.0, m_rect.y + 5.0)
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                m_pt,
+                m_pt,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert legacy_hits == [("c-drums", "mute")]
+        assert batch_hits == [(("c-drums", "c-bass", "c-vox"), "mute")]
+
+        # ---- #5: Viewport-clipped [M]/[S] buttons cannot be clicked or hovered ----
+        # Scroll lane1 upward so its [M]/[S] button sits partially under the bottom of the rulers
+        rulers_bottom = layout_m.config.rulers_total_height_px
+        scroll_for_top_clip = (m_rect.y - rulers_bottom) + 5.0
+        widget.controller.scroll_y_by_pixels(scroll_for_top_clip)
+        clipped_layout = widget.state.compute_layout()
+        lane1_clipped = clipped_layout.lanes[0]
+        clipped_rects = clipped_layout.lane_mix_button_rects(lane1_clipped)
+        assert clipped_rects is not None
+        cm_rect, _cs_rect = clipped_rects
+        assert cm_rect.y < rulers_bottom < cm_rect.bottom
+        # Bottom-half of the scrolled-off [M] pill is below rulers_bottom, but must NOT hit!
+        probe_y = rulers_bottom + 2.0
+        vp_h = widget.state.viewport.viewport_height_px
+        assert (
+            clipped_layout.hit_test_lane_mix_button(
+                cm_rect.x + 5.0, probe_y, viewport_height_px=vp_h
+            )
+            is None
+        )
+        # Hovering there must not set hovered_lane_mix_button
+        widget.mouseMoveEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(cm_rect.x + 5.0, probe_y),
+                QtCore.QPointF(cm_rect.x + 5.0, probe_y),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert widget.state.hovered_lane_mix_button is None
+        # Clicking there falls through to collapse/expand toggle instead of mix toggle!
+        batch_hits.clear()
+        prev_mode = widget.state.lane_modes["t-multi"]
+        widget.mousePressEvent(
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                QtCore.QPointF(cm_rect.x + 5.0, probe_y),
+                QtCore.QPointF(cm_rect.x + 5.0, probe_y),
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert batch_hits == []
+        assert widget.state.lane_modes["t-multi"] is not prev_mode
+
+        # Also check bottom viewport clipping (m_rect.bottom > viewport_height_px)
+        widget.set_track_lane_mode("t-multi", LaneDisplayMode.COLLAPSED)
+        widget.controller.set_scroll_y(0.0)
+        unscrolled = widget.state.compute_layout()
+        lane2 = unscrolled.lanes[1]
+        lane2_rects = unscrolled.lane_mix_button_rects(lane2)
+        assert lane2_rects is not None
+        l2_m, _ = lane2_rects
+        assert l2_m.bottom > widget.state.viewport.viewport_height_px
+        assert (
+            unscrolled.hit_test_lane_mix_button(
+                l2_m.x + 5.0,
+                l2_m.y + 2.0,
+                viewport_height_px=widget.state.viewport.viewport_height_px,
+            )
+            is None
+        )
+
+        # ---- #7: Sticky header text never overlaps visible [M]/[S] when scrolled ----
+        # Use viewport height 160 so max_scroll_y_px allows scrolling sc_m.y to rulers_bottom + 10
+        # where line1_y (= vis_y + 10) directly shares the vertical band of visible [M]/[S]!
+        widget.resize(640, 160)
+        qt_app.processEvents()
+        widget.controller.set_scroll_y(0.0)
+        base_layout = widget.state.compute_layout()
+        base_m = base_layout.lane_mix_button_rects(base_layout.lanes[0])
+        assert base_m is not None
+        desired_scroll = max(0.0, (base_m[0].y - rulers_bottom) - 10.0)
+        widget.controller.set_scroll_y(desired_scroll)
+        sc_layout = widget.state.compute_layout()
+        sc_lane = sc_layout.lanes[0]
+        sc_rects = sc_layout.lane_mix_button_rects(sc_lane)
+        assert sc_rects is not None
+        sc_m, sc_s = sc_rects
+        assert sc_m.y >= rulers_bottom
+        assert sc_m.bottom <= 160.0
+        # Confirm line1_y genuinely intersects [sc_m.y - 2, sc_m.bottom + 2]
+        assert (rulers_bottom + 10.0) <= (sc_m.bottom + 2.0)
+        assert (rulers_bottom + 17.0) >= (sc_m.y - 2.0)
+        header_glyphs, _, _ = widget._engine._build_text_instances(
+            widget.state, widget.state.viewport, sc_layout, logical_w=640.0, logical_h=160.0
+        )
+        clamped_title_glyphs = 0
+        for g in header_glyphs:
+            gx, gy, gw, gh = g[0], g[1], g[2], g[3]
+            if (gy + gh) >= (sc_m.y - 2.0) and gy <= (sc_m.bottom + 2.0):
+                in_m_btn = sc_m.x <= gx and (gx + gw) <= sc_m.right
+                in_s_btn = sc_s.x <= gx and (gx + gw) <= sc_s.right
+                if not (in_m_btn or in_s_btn):
+                    clamped_title_glyphs += 1
+                    assert (gx + gw) <= sc_m.x - 3.5
+        assert clamped_title_glyphs > 0
+
+        # ---- #14: TimelineController clears stale hover on remove_clip, undo, set_manifest ----
+        ctrl = widget.controller
+
+        def _hover_snapshot() -> tuple[
+            str | None,
+            tuple[str, str] | None,
+            tuple[str, str] | None,
+            int | None,
+        ]:
+            st = ctrl.state
+            return (
+                st.hovered_clip_id,
+                st.hovered_clip_edge,
+                st.hovered_lane_mix_button,
+                st.hovered_phrase_index,
+            )
+
+        ctrl.set_hovered_clip("c-drums")
+        ctrl.set_hovered_clip_edge(("c-drums", "in"))
+        ctrl.set_hovered_lane_mix_button(("c-drums", "mute"))
+        ctrl.set_hovered_phrase_index(1)
+        ctrl.remove_clip("c-drums", record_undo=True)
+        assert _hover_snapshot() == (None, None, None, 1)  # Phrase 1 still valid
+
+        # Undo via _apply_snapshot clears stale hover targets for missing clips/phrases
+        ctrl.set_hovered_clip("nonexistent-clip")
+        ctrl.set_hovered_clip_edge(("nonexistent-clip", "out"))
+        ctrl.set_hovered_lane_mix_button(("nonexistent-clip", "solo"))
+        ctrl.set_hovered_phrase_index(99)
+        assert ctrl.undo() is True
+        assert _hover_snapshot() == (None, None, None, None)
+
+        # set_manifest with reset_undo=True clears all transient hover state
+        ctrl.set_hovered_clip("c-drums")
+        ctrl.set_hovered_clip_edge(("c-drums", "in"))
+        ctrl.set_hovered_lane_mix_button(("c-drums", "mute"))
+        ctrl.set_hovered_phrase_index(0)
+        ctrl.set_manifest(all_muted_manifest, reset_undo=True)
+        assert _hover_snapshot() == (None, None, None, None)
+    finally:
+        widget.dispose()
+        widget.close()
+        widget.deleteLater()
+        qt_app.processEvents()

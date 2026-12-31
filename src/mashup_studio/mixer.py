@@ -394,6 +394,13 @@ class _TimeMapEvaluator:
         n = len(self._tgt_points)
         if n < 2:
             return float(self.source_origin) + t
+        if t > float(self._tgt_points[-1]):
+            s_a = self._src_points[n - 2]
+            s_b = self._src_points[n - 1]
+            t_a = self._tgt_points[n - 2]
+            t_b = self._tgt_points[n - 1]
+            rate = min(float(s_b - s_a) / float(t_b - t_a), 64.0)
+            return float(s_b) + (t - float(t_b)) * rate
         if t <= float(self._tgt_points[0]):
             seg = 0
         elif t >= float(self._tgt_points[-1]):
@@ -710,6 +717,14 @@ class MashupMixer:
                 f"sample_rate_hz must be one of {SUPPORTED_PROJECT_SAMPLE_RATES}, "
                 f"got {sample_rate_hz!r}."
             )
+        if isinstance(ring_buffer_frames, bool) or not isinstance(ring_buffer_frames, int):
+            raise ContractValidationError(
+                f"ring_buffer_frames must be an int, got {ring_buffer_frames!r}."
+            )
+        if isinstance(smoothing_ms, bool) or not isinstance(smoothing_ms, (int, float)):
+            raise ContractValidationError(f"smoothing_ms must be a number, got {smoothing_ms!r}.")
+        if isinstance(max_lanes, bool) or not isinstance(max_lanes, int):
+            raise ContractValidationError(f"max_lanes must be an int, got {max_lanes!r}.")
         if (
             isinstance(offline_workers, bool)
             or not isinstance(offline_workers, int)
@@ -774,6 +789,7 @@ class MashupMixer:
             thread_name_prefix="mashup-offline-stretch",
         )
 
+        self._feeder_lock = threading.Lock()
         self._feeder_stop = threading.Event()
         self._feeder_thread: threading.Thread | None = None
         self._feeder_errors_lock = threading.Lock()
@@ -817,7 +833,9 @@ class MashupMixer:
 
     @property
     def is_feeder_running(self) -> bool:
-        return self._feeder_thread is not None and self._feeder_thread.is_alive()
+        with self._feeder_lock:
+            thread = self._feeder_thread
+        return thread is not None and thread.is_alive()
 
     @property
     def feeder_errors(self) -> dict[str, AudioProcessingError]:
@@ -1569,7 +1587,12 @@ class MashupMixer:
         if lane is None:
             return None
         with lane.lock:
-            if lane.removed or lane.faulted:
+            if (
+                lane.removed
+                or lane.faulted
+                or lane.stretch_mode is not StretchQualityMode.OFFLINE_MASTER
+                or (lane.needs_stretch and lane.offline_audio is None)
+            ):
                 return None
             if lane.offline_audio is not None:
                 return _to_stereo_f32(lane.offline_audio).copy()
@@ -1723,6 +1746,12 @@ class MashupMixer:
 
     def set_vocal_pocket_thresholds_db(self, threshold_db: float, full_db: float) -> None:
         self._require_open()
+        if isinstance(threshold_db, bool) or not isinstance(threshold_db, (int, float)):
+            raise ContractValidationError(
+                f"threshold_db must be a finite number, got {threshold_db!r}."
+            )
+        if isinstance(full_db, bool) or not isinstance(full_db, (int, float)):
+            raise ContractValidationError(f"full_db must be a finite number, got {full_db!r}.")
         try:
             self._engine.set_vocal_pocket_thresholds_db(threshold_db, full_db)
         except ValueError as err:
@@ -1832,26 +1861,31 @@ class MashupMixer:
 
     def start_feeder(self) -> None:
         """Start the background feeder thread reading numpy.memmap -> SPSC ring buffers."""
-        self._require_open()
-        if self.is_feeder_running:
-            return
-        self._feeder_stop.clear()
-        self._feeder_thread = threading.Thread(
-            target=self._feeder_loop,
-            name="mashup-memmap-feeder",
-            daemon=True,
-        )
-        self._feeder_thread.start()
+        with self._feeder_lock:
+            self._require_open()
+            if self._feeder_thread is not None and self._feeder_thread.is_alive():
+                return
+            self._feeder_stop.clear()
+            thread = threading.Thread(
+                target=self._feeder_loop,
+                name="mashup-memmap-feeder",
+                daemon=True,
+            )
+            self._feeder_thread = thread
+            thread.start()
 
     def stop_feeder(self) -> None:
         """Stop and join the background feeder thread cleanly."""
-        thread = self._feeder_thread
-        if thread is None:
-            return
-        self._feeder_stop.set()
+        with self._feeder_lock:
+            thread = self._feeder_thread
+            if thread is None:
+                return
+            self._feeder_stop.set()
         if thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=5.0)
-        self._feeder_thread = None
+        with self._feeder_lock:
+            if self._feeder_thread is thread and not thread.is_alive():
+                self._feeder_thread = None
 
     def _feeder_loop(self) -> None:
         while not self._feeder_stop.is_set() and not self._closed:
@@ -1922,11 +1956,23 @@ class MashupMixer:
 
     def close(self) -> None:
         """Stop all threads/streams and release resources idempotently."""
-        with self._lanes_lock:
+        with self._lanes_lock, self._feeder_lock:
             if self._closed:
                 return
             self._closed = True
+            self._feeder_stop.set()
         self.stop_feeder()
+        with self._feeder_lock:
+            lingering_feeder = self._feeder_thread
+        if (
+            lingering_feeder is not None
+            and lingering_feeder.is_alive()
+            and lingering_feeder is not threading.current_thread()
+        ):
+            lingering_feeder.join()
+            with self._feeder_lock:
+                if self._feeder_thread is lingering_feeder and not lingering_feeder.is_alive():
+                    self._feeder_thread = None
         self._engine.stop_headless_stream()
         self._engine.stop_stream()
         with self._executor_lock:

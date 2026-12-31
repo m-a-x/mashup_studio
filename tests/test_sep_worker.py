@@ -2720,3 +2720,553 @@ def test_scnet_rect_ortho_stft_standardization_resampling_and_invert_primary(
         float(np.sqrt(np.mean(dry_res.backing_vocals**2))) * 2.0
     )
     np.testing.assert_allclose(dry_res.stage1_lead_vocals + dry_res.backing_vocals, sig, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Slice B Regression Tests (B-SW-1 .. B-SW-5)
+# ---------------------------------------------------------------------------
+
+
+def test_b_sw_1_create_separation_onnx_session_blocks_excluded_paths_without_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """B-SW-1: Excluded non-commercial filenames/paths blocked even when checkpoint is None."""
+    blocked_paths = (
+        tmp_path / "htdemucs.onnx",
+        tmp_path / "htdemucs_ft.onnx",
+        tmp_path / "becruily_mel_band_roformer.onnx",
+        tmp_path / "sucial_dereverb.onnx",
+        tmp_path / "deformer_v2.onnx",
+        tmp_path / "madmom_beats.onnx",
+        tmp_path / "htdemucs" / "clean_name.onnx",
+    )
+    for bad_path in blocked_paths:
+        with pytest.raises(LicenseComplianceError):
+            create_separation_onnx_session(bad_path, checkpoint=None, prefer_gpu=False)
+
+
+def test_b_sw_2_stage3_other_residual_full_partition_and_no_vocal_double_subtraction(
+    tmp_path: Path,
+) -> None:
+    """B-SW-2: OTHER residual only on full partition, never double-subtracting dry vocals."""
+    # Build a 4-stem time-domain ONNX model emitting DRUMS(0.2x), BASS(0.15x), OTHER(0.25x),
+    # VOCALS(0.30x) -> sum=0.90x so residual (0.35x) differs clearly from direct OTHER (0.25x).
+    k_drums = np.full((1, 1, 1), 0.20, dtype=np.float32)
+    k_bass = np.full((1, 1, 1), 0.15, dtype=np.float32)
+    k_other = np.full((1, 1, 1), 0.25, dtype=np.float32)
+    k_vocals = np.full((1, 1, 1), 0.30, dtype=np.float32)
+    graph = (
+        _pb_field_bytes(1, _onnx_node("Mul", ["mix", "kd"], ["drums"], "mul_d"))
+        + _pb_field_bytes(1, _onnx_node("Mul", ["mix", "kb"], ["bass"], "mul_b"))
+        + _pb_field_bytes(1, _onnx_node("Mul", ["mix", "ko"], ["other"], "mul_o"))
+        + _pb_field_bytes(1, _onnx_node("Mul", ["mix", "kv"], ["vocals"], "mul_v"))
+        + _pb_field_str(2, "four_stem_gain")
+        + _pb_field_bytes(5, _onnx_tensor_f32("kd", k_drums))
+        + _pb_field_bytes(5, _onnx_tensor_f32("kb", k_bass))
+        + _pb_field_bytes(5, _onnx_tensor_f32("ko", k_other))
+        + _pb_field_bytes(5, _onnx_tensor_f32("kv", k_vocals))
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("drums", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("bass", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("other", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "T"]))
+    )
+    model_path = tmp_path / "four_stem_gain.onnx"
+    model_path.write_bytes(_wrap_onnx_model(graph))
+
+    sr = 48_000
+    n_frames = 4_096
+    t = np.arange(n_frames, dtype=np.float64) / float(sr)
+    mix = np.column_stack(
+        [0.4 * np.sin(2.0 * np.pi * 440.0 * t), 0.4 * np.sin(2.0 * np.pi * 440.0 * t)]
+    ).astype(np.float32)
+
+    engine = OnnxStemEngine(
+        model_path,
+        config=SeparationEngineConfig(segment_frames=4_096, prefer_gpu=False),
+    )
+
+    # 1. Partial subset (DRUMS, OTHER) omitting BASS/VOCALS MUST NOT absorb BASS/VOCALS into OTHER
+    partial_1 = engine.separate_array(
+        mix,
+        stems=(StemKind.DRUMS, StemKind.OTHER),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+    )
+    np.testing.assert_allclose(partial_1.stems[StemKind.OTHER], mix * 0.25, atol=1e-4)
+
+    # 2. Partial subset (DRUMS, BASS, OTHER) omitting VOCALS MUST NOT absorb VOCALS into OTHER
+    partial_2 = engine.separate_array(
+        mix,
+        stems=(StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+    )
+    np.testing.assert_allclose(partial_2.stems[StemKind.OTHER], mix * 0.25, atol=1e-4)
+
+    # 3. Full partition (DRUMS, BASS, OTHER, VOCALS) recomputes OTHER as phase-exact mix residual
+    full = engine.separate_array(
+        mix,
+        stems=(StemKind.DRUMS, StemKind.BASS, StemKind.OTHER, StemKind.VOCALS),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+    )
+    np.testing.assert_allclose(full.stems[StemKind.OTHER], mix * 0.35, atol=1e-4)
+    np.testing.assert_allclose(
+        full.stems[StemKind.DRUMS]
+        + full.stems[StemKind.BASS]
+        + full.stems[StemKind.OTHER]
+        + full.stems[StemKind.VOCALS],
+        mix,
+        atol=1e-5,
+    )
+
+    # 4. two_stage_dry_vocal=True with VOCALS + LEAD_VOCALS + BACKING_VOCALS: NO double-subtraction
+    dry_all = engine.separate_array(
+        mix,
+        stems=(
+            StemKind.DRUMS,
+            StemKind.BASS,
+            StemKind.OTHER,
+            StemKind.VOCALS,
+            StemKind.LEAD_VOCALS,
+            StemKind.BACKING_VOCALS,
+        ),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+    )
+    np.testing.assert_allclose(dry_all.stems[StemKind.OTHER], mix * 0.35, atol=1e-4)
+    np.testing.assert_allclose(
+        dry_all.stems[StemKind.DRUMS]
+        + dry_all.stems[StemKind.BASS]
+        + dry_all.stems[StemKind.OTHER]
+        + dry_all.stems[StemKind.VOCALS],
+        mix,
+        atol=1e-5,
+    )
+
+    # 5. two_stage_dry_vocal=True with VOCALS + LEAD_VOCALS: also subtracts ONE vocal partition
+    dry_voc_lead = engine.separate_array(
+        mix,
+        stems=(
+            StemKind.DRUMS,
+            StemKind.BASS,
+            StemKind.OTHER,
+            StemKind.VOCALS,
+            StemKind.LEAD_VOCALS,
+        ),
+        sample_rate_hz=sr,
+        overlap=2,
+        phase_exact_subtraction=True,
+        two_stage_dry_vocal=True,
+    )
+    np.testing.assert_allclose(dry_voc_lead.stems[StemKind.OTHER], mix * 0.35, atol=1e-4)
+
+
+def test_b_sw_3_b_sw_4_b_sw_5_separator_profile_clamp_mono_store_and_cache_telemetry(
+    tmp_path: Path,
+) -> None:
+    """B-SW-3, B-SW-4, B-SW-5: hop_length clamp, channels==2 guard, and DiskCacheHit telemetry."""
+    from mashup_studio.model_manager import ModelInferenceProfile
+
+    models_dir = tmp_path / "models"
+    mgr = ModelManager(models_dir=models_dir)
+    model_bytes = _wrap_onnx_model(
+        _pb_field_bytes(1, _onnx_node("Identity", ["mix"], ["vocals"], "id_v"))
+        + _pb_field_str(2, "id_model")
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "T"]))
+    )
+    model_sha = hashlib.sha256(model_bytes).hexdigest()
+
+    # B-SW-4: Mono DiskStemCacheStore is rejected by SubprocessStemSeparator.__init__
+    mono_store = DiskStemCacheStore(cache_dir=tmp_path / "mono_cache", channels=1)
+    with pytest.raises(ContractValidationError, match="channels=2"):
+        SubprocessStemSeparator(model_manager=mgr, cache_store=mono_store)
+
+    # B-SW-3: Profile hop_length > n_fft // 2 is never adopted / clamped cleanly
+    stereo_store = DiskStemCacheStore(cache_dir=tmp_path / "stereo_cache", channels=2)
+    entry_big_hop = ModelCatalogEntry(
+        checkpoint=ModelCheckpointRef(
+            model_id="profile-big-hop",
+            filename="profile_big_hop.onnx",
+            sha256=model_sha,
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        ),
+        display_name="Profile Big Hop",
+        family="mdx_net",
+        task=ModelTask.VOCAL_SEPARATION,
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        inference_profile=ModelInferenceProfile(n_fft=4_096, hop_length=1_024),
+    )
+    entry_small_fft = ModelCatalogEntry(
+        checkpoint=ModelCheckpointRef(
+            model_id="profile-small-fft",
+            filename="profile_small_fft.onnx",
+            sha256=model_sha,
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        ),
+        display_name="Profile Small FFT",
+        family="mdx_net",
+        task=ModelTask.VOCAL_SEPARATION,
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        inference_profile=ModelInferenceProfile(n_fft=512, hop_length=None),
+    )
+    mgr.register_model(entry_big_hop)
+    mgr.register_model(entry_small_fft)
+    inst_big = mgr.download_model(
+        entry_big_hop.model_id, downloader=lambda _e, dst: dst.write_bytes(model_bytes)
+    )
+    inst_small = mgr.download_model(
+        entry_small_fft.model_id, downloader=lambda _e, dst: dst.write_bytes(model_bytes)
+    )
+
+    params_big = StemSeparationParams(
+        model_id=entry_big_hop.model_id,
+        model_sha256=model_sha,
+        sample_rate_hz=48_000,
+        overlap=2,
+    )
+    params_small = StemSeparationParams(
+        model_id=entry_small_fft.model_id,
+        model_sha256=model_sha,
+        sample_rate_hz=48_000,
+        overlap=2,
+    )
+
+    with SubprocessStemSeparator(
+        model_manager=mgr,
+        cache_store=stereo_store,
+        max_workers=1,
+    ) as sep:
+        # Caller sets n_fft=1024 with default hop_length=512 while profile wants hop=1024
+        _, resolved_big = sep._resolve_effective_params_and_config(
+            inst_big,
+            params_big,
+            SeparationEngineConfig(n_fft=1_024, hop_length=512, prefer_gpu=False),
+        )
+        assert resolved_big.n_fft == 1_024
+        assert resolved_big.hop_length <= resolved_big.n_fft // 2
+
+        # Profile narrows n_fft=512 while default hop_length=512 -> clamped to 256
+        _, resolved_small = sep._resolve_effective_params_and_config(
+            inst_small,
+            params_small,
+            SeparationEngineConfig(prefer_gpu=False),
+        )
+        assert resolved_small.n_fft == 512
+        assert resolved_small.hop_length == 256
+
+        # B-SW-5: separate() updates last_telemetry with DiskCacheHit on cache hit
+        src_wav = tmp_path / "src.wav"
+        tone = np.full((1_024, 2), 0.1, dtype=np.float32)
+        soundfile.write(str(src_wav), tone, 48_000, subtype="FLOAT")
+        src_sha = compute_file_sha256(src_wav)
+        key_voc = StemCacheKey(src_sha, StemKind.VOCALS, params_big)
+        stereo_store.put_stem(key_voc, tone)
+
+        initial_telemetry = sep.last_telemetry
+        assert initial_telemetry is None
+        keys = sep.separate(src_wav, src_sha, params_big, (StemKind.VOCALS,))
+        assert keys == {StemKind.VOCALS: key_voc}
+        cache_telemetry = sep.last_telemetry
+        assert cache_telemetry is not None
+        assert cache_telemetry.session_telemetry.active_providers == ("DiskCacheHit",)
+        assert cache_telemetry.session_telemetry.execution_mode == "CACHE"
+        assert cache_telemetry.forward_passes == 0
+
+
+def test_p2_b_3_resolve_stem_kind_token_boundaries_and_precedence() -> None:
+    """P2-B-3: Token-boundary regexes prioritize compound aliases and avoid substring collisions."""
+    from mashup_studio.sep_worker import _resolve_stem_kind_from_output_name
+
+    # Compound vocal aliases must match before "vocals"/"vocal"
+    assert _resolve_stem_kind_from_output_name("no_vocals") is StemKind.INSTRUMENTAL
+    assert _resolve_stem_kind_from_output_name("out_no_vocals") is StemKind.INSTRUMENTAL
+    assert _resolve_stem_kind_from_output_name("stem-no-vocals-0") is StemKind.INSTRUMENTAL
+    assert _resolve_stem_kind_from_output_name("out_lead_vocals") is StemKind.LEAD_VOCALS
+    assert _resolve_stem_kind_from_output_name("stem_backing_vocals_1") is StemKind.BACKING_VOCALS
+    assert _resolve_stem_kind_from_output_name("out_vocals_0") is StemKind.VOCALS
+    assert _resolve_stem_kind_from_output_name("vocal_track") is StemKind.VOCALS
+
+    # Unrelated words containing alias substrings must NOT false-match
+    assert _resolve_stem_kind_from_output_name("another_out") is None
+    assert _resolve_stem_kind_from_output_name("instance_0") is None
+    assert _resolve_stem_kind_from_output_name("leader_head") is None
+    assert _resolve_stem_kind_from_output_name("keyboard_0") is None
+
+
+def _p2_identity_onnx_bytes() -> bytes:
+    return _wrap_onnx_model(
+        _pb_field_bytes(1, _onnx_node("Identity", ["mix"], ["vocals"], "id_v"))
+        + _pb_field_str(2, "p2_id_model")
+        + _pb_field_bytes(11, _onnx_value_info("mix", [1, 2, "T"]))
+        + _pb_field_bytes(12, _onnx_value_info("vocals", [1, 2, "T"]))
+    )
+
+
+def test_p2_b_4_multi_output_mapping_never_overwrites_or_drops(tmp_path: Path) -> None:
+    """P2-B-4: Mixed named + unnamed multi-output tensors never overwrite or drop stems."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    dummy_onnx = tmp_path / "identity_2stem.onnx"
+    dummy_onnx.write_bytes(_p2_identity_onnx_bytes())
+    engine = OnnxStemEngine(
+        dummy_onnx,
+        config=SeparationEngineConfig(
+            segment_frames=16,
+            chunk_frames=64,
+            crossfade_frames=0,
+            prefer_gpu=False,
+        ),
+    )
+
+    # Time domain: output 0 is named "instrumental", output 1 is unnamed "out_1"
+    raw_0 = np.full((1, 2, 16), 0.2, dtype=np.float32)
+    raw_1 = np.full((1, 2, 16), 0.8, dtype=np.float32)
+    metas_rev: list[Any] = [SimpleNamespace(name="instrumental"), SimpleNamespace(name="out_1")]
+    mapped_time = engine._map_time_outputs(
+        [raw_0, raw_1],
+        metas_rev,
+        seg_len=16,
+        channels=2,
+        channels_last=False,
+        requested_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+    assert set(mapped_time.keys()) == {StemKind.INSTRUMENTAL, StemKind.VOCALS}
+    np.testing.assert_allclose(mapped_time[StemKind.INSTRUMENTAL], 0.2, atol=1e-6)
+    np.testing.assert_allclose(mapped_time[StemKind.VOCALS], 0.8, atol=1e-6)
+
+    # STFT domain: output 0 is unnamed "out_0", output 1 is explicitly named "vocals".
+    # Two-pass mapping reserves explicitly named "vocals" first so unnamed "out_0" never steals it.
+    spec_0 = np.full((1, 4, 9, 4), 0.3, dtype=np.float32)
+    spec_1 = np.full((1, 4, 9, 4), 0.7, dtype=np.float32)
+    metas_mixed: list[Any] = [SimpleNamespace(name="out_0"), SimpleNamespace(name="vocals")]
+    mapped_stft = engine._map_stft_outputs(
+        [spec_0, spec_1],
+        metas_mixed,
+        channels=2,
+        requested_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+    assert set(mapped_stft.keys()) == {StemKind.VOCALS, StemKind.INSTRUMENTAL}
+    np.testing.assert_allclose(mapped_stft[StemKind.VOCALS].real, 0.7, atol=1e-6)
+    np.testing.assert_allclose(mapped_stft[StemKind.INSTRUMENTAL].real, 0.3, atol=1e-6)
+
+    # 4-stem time domain: ["out_0", "bass", "other", "vocals"] -> out_0 takes unclaimed DRUMS
+    t0 = np.full((1, 2, 16), 0.1, dtype=np.float32)
+    t1 = np.full((1, 2, 16), 0.2, dtype=np.float32)
+    t2 = np.full((1, 2, 16), 0.3, dtype=np.float32)
+    t3 = np.full((1, 2, 16), 0.4, dtype=np.float32)
+    metas_4: list[Any] = [
+        SimpleNamespace(name="out_0"),
+        SimpleNamespace(name="bass"),
+        SimpleNamespace(name="other"),
+        SimpleNamespace(name="vocals"),
+    ]
+    mapped_4 = engine._map_time_outputs(
+        [t0, t1, t2, t3],
+        metas_4,
+        seg_len=16,
+        channels=2,
+        channels_last=False,
+        requested_stems=(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS, StemKind.OTHER),
+    )
+    assert set(mapped_4.keys()) == {StemKind.DRUMS, StemKind.BASS, StemKind.OTHER, StemKind.VOCALS}
+    np.testing.assert_allclose(mapped_4[StemKind.DRUMS], 0.1, atol=1e-6)
+    np.testing.assert_allclose(mapped_4[StemKind.BASS], 0.2, atol=1e-6)
+    np.testing.assert_allclose(mapped_4[StemKind.OTHER], 0.3, atol=1e-6)
+    np.testing.assert_allclose(mapped_4[StemKind.VOCALS], 0.4, atol=1e-6)
+
+
+def test_p2_b_5_separate_array_forwards_ep_config_to_extract_dry_lead_vocal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-B-5: OnnxStemEngine.separate_array forwards EP config to extract_dry_lead_vocal."""
+    from types import SimpleNamespace
+
+    import mashup_studio.sep_worker as sw
+
+    dummy_onnx = tmp_path / "forward_ep.onnx"
+    dummy_onnx.write_bytes(_p2_identity_onnx_bytes())
+
+    captured: dict[str, object] = {}
+
+    def _spy_extract_dry_lead_vocal(
+        vocal_stem: NDArray[np.float32],
+        *,
+        sample_rate_hz: int = 48_000,
+        **kwargs: object,
+    ) -> object:
+        captured["sample_rate_hz"] = sample_rate_hz
+        captured.update(kwargs)
+        zeros = np.zeros_like(vocal_stem, dtype=np.float32)
+        return SimpleNamespace(
+            dry_lead_vocals=vocal_stem.copy(),
+            backing_vocals=zeros,
+        )
+
+    monkeypatch.setattr(sw, "extract_dry_lead_vocal", _spy_extract_dry_lead_vocal)
+
+    cfg = SeparationEngineConfig(
+        segment_frames=64,
+        chunk_frames=128,
+        crossfade_frames=0,
+        prefer_gpu=False,
+        preferred_providers=("CPUExecutionProvider",),
+        allow_cpu_fallback=False,
+    )
+    engine = OnnxStemEngine(dummy_onnx, config=cfg)
+    audio = np.full((64, 2), 0.1, dtype=np.float32)
+    out = engine.separate_array(
+        audio,
+        stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+        sample_rate_hz=48_000,
+        overlap=2,
+        two_stage_dry_vocal=True,
+    )
+    assert StemKind.LEAD_VOCALS in out.stems
+    assert captured["prefer_gpu"] is False
+    assert captured["preferred_providers"] == ("CPUExecutionProvider",)
+    assert captured["allow_cpu_fallback"] is False
+
+
+def test_p2_b_6_karaoke_dereverb_config_validation_and_hop_clamping(tmp_path: Path) -> None:
+    """P2-B-6: Karaoke/dereverb fields validate in config and clamp hops during profile merge."""
+    from typing import Any
+
+    from mashup_studio.model_manager import ModelInferenceProfile
+
+    # Direct validation failures in SeparationEngineConfig.__post_init__
+    invalid_kwargs: list[dict[str, Any]] = [
+        {"karaoke_n_fft": 0},
+        {"karaoke_n_fft": 1023},
+        {"karaoke_n_fft": True},
+        {"karaoke_hop_length": 0},
+        {"karaoke_hop_length": False},
+        {"karaoke_n_fft": 1024, "karaoke_hop_length": 1024},
+        {"karaoke_compensate": 0.0},
+        {"karaoke_compensate": float("nan")},
+        {"karaoke_compensate": float("inf")},
+        {"karaoke_compensate": True},
+        {"karaoke_model_sample_rate_hz": 0},
+        {"karaoke_model_sample_rate_hz": True},
+        {"dereverb_n_fft": -4},
+        {"dereverb_n_fft": 513},
+        {"dereverb_hop_length": -1},
+        {"dereverb_n_fft": 512, "dereverb_hop_length": 512},
+        {"dereverb_compensate": -1.0},
+        {"dereverb_compensate": float("nan")},
+        {"dereverb_model_sample_rate_hz": -44_100},
+    ]
+    for bad in invalid_kwargs:
+        with pytest.raises(ContractValidationError):
+            SeparationEngineConfig(**bad)
+
+    # Profile hop clamping for karaoke & dereverb in _resolve_effective_params_and_config
+    models_dir = tmp_path / "models"
+    cache_dir = tmp_path / "cache"
+    mgr = ModelManager(models_dir=models_dir)
+    store = DiskStemCacheStore(cache_dir=cache_dir)
+
+    model_bytes = _p2_identity_onnx_bytes()
+    model_sha = hashlib.sha256(model_bytes).hexdigest()
+
+    primary_entry = ModelCatalogEntry(
+        checkpoint=ModelCheckpointRef(
+            model_id="p2-primary-vocal",
+            filename="p2_primary.onnx",
+            sha256=model_sha,
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        ),
+        display_name="Primary",
+        family="custom_onnx",
+        task=ModelTask.VOCAL_SEPARATION,
+        output_stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+    )
+    kara_entry = ModelCatalogEntry(
+        checkpoint=ModelCheckpointRef(
+            model_id="p2-kara-big-hop",
+            filename="p2_kara.onnx",
+            sha256=model_sha,
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        ),
+        display_name="Kara Big Hop",
+        family="custom_onnx",
+        task=ModelTask.KARAOKE_LEAD_BACKING,
+        output_stems=(StemKind.LEAD_VOCALS, StemKind.BACKING_VOCALS),
+        inference_profile=ModelInferenceProfile(n_fft=4_096, hop_length=1_024),
+    )
+    derev_entry = ModelCatalogEntry(
+        checkpoint=ModelCheckpointRef(
+            model_id="p2-derev-small-fft",
+            filename="p2_derev.onnx",
+            sha256=model_sha,
+            code_license="MIT",
+            weights_tier=ModelLicenseTier.MIT,
+        ),
+        display_name="Derev Small FFT",
+        family="custom_onnx",
+        task=ModelTask.DEREVERB,
+        output_stems=(StemKind.LEAD_VOCALS,),
+        inference_profile=ModelInferenceProfile(n_fft=512, hop_length=512),
+    )
+    for entry in (primary_entry, kara_entry, derev_entry):
+        mgr.register_model(entry)
+        mgr.download_model(entry.model_id, downloader=lambda _e, dst: dst.write_bytes(model_bytes))
+
+    inst_primary = mgr.activate_model(primary_entry.model_id)
+    params = StemSeparationParams(
+        model_id=primary_entry.model_id,
+        model_sha256=model_sha,
+        sample_rate_hz=48_000,
+        overlap=2,
+        two_stage_dry_vocal=True,
+    )
+
+    with SubprocessStemSeparator(model_manager=mgr, cache_store=store, max_workers=1) as sep:
+        _, resolved = sep._resolve_effective_params_and_config(
+            inst_primary,
+            params,
+            SeparationEngineConfig(
+                karaoke_n_fft=1_024,
+                prefer_gpu=False,
+            ),
+        )
+        assert resolved.karaoke_n_fft == 1_024
+        assert resolved.karaoke_hop_length == 512
+        assert resolved.dereverb_n_fft == 512
+        assert resolved.dereverb_hop_length == 256
+
+        # Pass-3: unconditional hop clamping even when karaoke/dereverb paths are explicit
+        # (bypassing profile resolution), plus n_fft < 16 and hop > DEFAULT_STFT_N_FFT // 2 guards.
+        with pytest.raises(ContractValidationError, match=">= 16"):
+            SeparationEngineConfig(karaoke_n_fft=8, karaoke_hop_length=4)
+        with pytest.raises(ContractValidationError, match="karaoke_hop_length"):
+            SeparationEngineConfig(karaoke_hop_length=2_048)
+
+        _, resolved_explicit = sep._resolve_effective_params_and_config(
+            inst_primary,
+            params,
+            SeparationEngineConfig(
+                karaoke_model_path=str(mgr.models_dir / kara_entry.filename),
+                karaoke_n_fft=512,
+                dereverb_model_path=str(mgr.models_dir / derev_entry.filename),
+                dereverb_n_fft=512,
+                prefer_gpu=False,
+            ),
+        )
+        assert resolved_explicit.karaoke_n_fft == 512
+        assert resolved_explicit.karaoke_hop_length == 256
+        assert resolved_explicit.dereverb_n_fft == 512
+        assert resolved_explicit.dereverb_hop_length == 256

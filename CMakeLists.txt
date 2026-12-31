@@ -108,19 +108,21 @@ target_compile_definitions(_rt_audio PRIVATE _USE_MATH_DEFINES NOMINMAX)
 
 if(APPLE)
     set_target_properties(
-        _rt_audio
+        _rt_audio _dsp_stretch
         PROPERTIES
             BUILD_WITH_INSTALL_RPATH FALSE
-            INSTALL_RPATH "@loader_path;@loader_path/../lib;@loader_path/../../../lib"
-            INSTALL_RPATH_USE_LINK_PATH TRUE
+            INSTALL_RPATH "@loader_path;@loader_path/../lib;@loader_path/../../.."
+            INSTALL_RPATH_USE_LINK_PATH FALSE
+            INSTALL_REMOVE_ENVIRONMENT_RPATH TRUE
     )
 elseif(UNIX)
     set_target_properties(
-        _rt_audio
+        _rt_audio _dsp_stretch
         PROPERTIES
             BUILD_WITH_INSTALL_RPATH FALSE
-            INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib;$ORIGIN/../../../lib"
-            INSTALL_RPATH_USE_LINK_PATH TRUE
+            INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib;$ORIGIN/../../.."
+            INSTALL_RPATH_USE_LINK_PATH FALSE
+            INSTALL_REMOVE_ENVIRONMENT_RPATH TRUE
     )
 endif()
 
@@ -148,3 +150,41 @@ else()
 endif()
 
 install(TARGETS _dsp_stretch _rt_audio DESTINATION mashup_studio)
+
+if(UNIX AND NOT APPLE)
+    get_filename_component(_MASHUP_CXX_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_MASHUP_CXX_PREFIX "${_MASHUP_CXX_BIN_DIR}" DIRECTORY)
+    set(_MASHUP_TOOLCHAIN_LIB_DIR "${_MASHUP_CXX_PREFIX}/lib")
+    find_program(_MASHUP_READELF NAMES "${CMAKE_READELF}" readelf)
+    install(
+        CODE "
+        foreach(_ext_name IN ITEMS \"$<TARGET_FILE_NAME:_dsp_stretch>\" \"$<TARGET_FILE_NAME:_rt_audio>\")
+            set(_installed_so \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/mashup_studio/\${_ext_name}\")
+            if(EXISTS \"\${_installed_so}\" AND NOT IS_SYMLINK \"\${_installed_so}\")
+                set(_needs_rpath_strip TRUE)
+                if(EXISTS \"${_MASHUP_READELF}\")
+                    execute_process(
+                        COMMAND \"${_MASHUP_READELF}\" -d \"\${_installed_so}\"
+                        OUTPUT_VARIABLE _elf_dyn
+                        RESULT_VARIABLE _elf_rc
+                        ERROR_QUIET
+                    )
+                    if(_elf_rc EQUAL 0)
+                        string(FIND \"\${_elf_dyn}\" \"${_MASHUP_TOOLCHAIN_LIB_DIR}\" _rpath_pos)
+                        if(_rpath_pos EQUAL -1)
+                            set(_needs_rpath_strip FALSE)
+                        endif()
+                    endif()
+                endif()
+                if(_needs_rpath_strip)
+                    file(RPATH_CHANGE
+                        FILE \"\${_installed_so}\"
+                        OLD_RPATH \"${_MASHUP_TOOLCHAIN_LIB_DIR}\"
+                        NEW_RPATH \"\"
+                    )
+                endif()
+            endif()
+        endforeach()
+        "
+    )
+endif()

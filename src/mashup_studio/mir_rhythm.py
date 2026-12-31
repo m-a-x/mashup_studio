@@ -1929,21 +1929,17 @@ def _run_onnx_beat_chunk(
     return _parse_model_outputs(raw_outputs, output_metas, expected_frames=num_frames)
 
 
-def _run_onnx_beat_inference(
-    session: _OnnxInferenceSessionProtocol,
+def _run_chunked_beat_inference(
     log_mel: NDArray[np.float32],
+    run_chunk: Callable[[NDArray[np.float32]], BeatActivations],
     *,
     chunk_size: int = BEAT_THIS_MAX_CHUNK_FRAMES,
     border_size: int = BEAT_THIS_CHUNK_BORDER_FRAMES,
 ) -> BeatActivations:
-    inputs = session.get_inputs()
-    if not inputs:
-        raise AudioProcessingError("ONNX beat_this model declares no input tensors.")
-
-    input_meta = inputs[0]
+    """Run windowed <=1500-frame chunked inference with keep-first border stitching."""
     num_frames = int(log_mel.shape[0])
     if num_frames <= chunk_size:
-        return _run_onnx_beat_chunk(session, input_meta, log_mel)
+        return run_chunk(log_mel)
 
     # CPJKU/beat_this windowed chunking (<= 1500 frames per call) prevents RoPE degradation
     # on full-length 3-60 minute DJ tracks while discarding border edge artifacts cleanly.
@@ -1965,7 +1961,7 @@ def _run_onnx_beat_inference(
 
     for idx, start in enumerate(starts):
         end = min(num_frames, start + chunk_size)
-        chunk_act = _run_onnx_beat_chunk(session, input_meta, log_mel[start:end])
+        chunk_act = run_chunk(log_mel[start:end])
         left_trim = 0 if idx == 0 else border_size
         right_trim = 0 if idx == (len(starts) - 1) else border_size
         valid_lo = start + left_trim
@@ -1987,6 +1983,26 @@ def _run_onnx_beat_inference(
         beat_logits=np.ascontiguousarray(beat_out, dtype=np.float32),
         downbeat_logits=np.ascontiguousarray(downbeat_out, dtype=np.float32),
         fps=BEAT_THIS_FPS,
+    )
+
+
+def _run_onnx_beat_inference(
+    session: _OnnxInferenceSessionProtocol,
+    log_mel: NDArray[np.float32],
+    *,
+    chunk_size: int = BEAT_THIS_MAX_CHUNK_FRAMES,
+    border_size: int = BEAT_THIS_CHUNK_BORDER_FRAMES,
+) -> BeatActivations:
+    inputs = session.get_inputs()
+    if not inputs:
+        raise AudioProcessingError("ONNX beat_this model declares no input tensors.")
+
+    input_meta = inputs[0]
+    return _run_chunked_beat_inference(
+        log_mel,
+        lambda chunk_mel: _run_onnx_beat_chunk(session, input_meta, chunk_mel),
+        chunk_size=chunk_size,
+        border_size=border_size,
     )
 
 
@@ -2068,8 +2084,10 @@ def _run_torch_gpu_checkpoint(
     log_mel: NDArray[np.float32],
     *,
     device_name: str,
+    chunk_size: int = BEAT_THIS_MAX_CHUNK_FRAMES,
+    border_size: int = BEAT_THIS_CHUNK_BORDER_FRAMES,
 ) -> BeatActivations:
-    """Execute a PyTorch beat_this final0 checkpoint on CUDA or MPS."""
+    """Execute a PyTorch beat_this final0 checkpoint on CUDA or MPS with RoPE chunking."""
     try:
         torch_mod = importlib.import_module("torch")
     except ImportError as err:
@@ -2095,20 +2113,33 @@ def _run_torch_gpu_checkpoint(
 
     try:
         model = load_model(str(model_path), device=device_name)
-        spect_tensor = torch_mod.from_numpy(log_mel).unsqueeze(0).to(device_name)
-        with torch_mod.inference_mode():
+
+        def _run_torch_chunk(chunk_mel: NDArray[np.float32]) -> BeatActivations:
+            expected_frames = int(chunk_mel.shape[0])
+            contiguous = np.ascontiguousarray(chunk_mel, dtype=np.float32)
+            spect_tensor = torch_mod.from_numpy(contiguous).unsqueeze(0).to(device_name)
             output = model(spect_tensor)
-        if isinstance(output, Mapping):
-            beat_arr = output["beat"].squeeze(0).detach().cpu().numpy()
-            db_arr = output["downbeat"].squeeze(0).detach().cpu().numpy()
-        else:
-            beat_arr = output[0].squeeze(0).detach().cpu().numpy()
-            db_arr = output[1].squeeze(0).detach().cpu().numpy()
-        return BeatActivations(
-            beat_logits=np.ascontiguousarray(beat_arr, dtype=np.float32),
-            downbeat_logits=np.ascontiguousarray(db_arr, dtype=np.float32),
-            fps=BEAT_THIS_FPS,
-        )
+            if isinstance(output, Mapping):
+                beat_arr = output["beat"].squeeze(0).detach().cpu().numpy()
+                db_arr = output["downbeat"].squeeze(0).detach().cpu().numpy()
+            else:
+                beat_arr = output[0].squeeze(0).detach().cpu().numpy()
+                db_arr = output[1].squeeze(0).detach().cpu().numpy()
+            return BeatActivations(
+                beat_logits=_squeeze_1d_logits(beat_arr, expected_frames, "beat"),
+                downbeat_logits=_squeeze_1d_logits(db_arr, expected_frames, "downbeat"),
+                fps=BEAT_THIS_FPS,
+            )
+
+        with torch_mod.inference_mode():
+            return _run_chunked_beat_inference(
+                log_mel,
+                _run_torch_chunk,
+                chunk_size=chunk_size,
+                border_size=border_size,
+            )
+    except AudioProcessingError:
+        raise
     except Exception as err:
         raise AudioProcessingError(
             f"PyTorch GPU inference failed for {model_path} on {device_name}: {err}"

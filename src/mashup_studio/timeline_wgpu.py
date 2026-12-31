@@ -54,6 +54,7 @@ from mashup_studio.timeline_state import (
     LaneLayerItem,
     LaneRect,
     MagneticSnapConfig,
+    Rect2D,
     TimelineController,
     TimelineInteractionMode,
     TimelineLayout,
@@ -329,7 +330,17 @@ _WARP_PIN_ACTIVE_RGBA: Final[tuple[float, float, float, float]] = (1.000, 0.940,
 _WARP_PIN_ACTIVE_BORDER_RGBA: Final[tuple[float, float, float, float]] = (1.000, 1.000, 1.000, 1.0)
 _SNAP_GUIDE_RGBA: Final[tuple[float, float, float, float]] = (0.180, 0.960, 0.780, 0.96)
 _PLAYHEAD_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.280, 0.340, 1.0)
+_PLAYHEAD_AURA_RGBA: Final[tuple[float, float, float, float]] = (0.980, 0.280, 0.340, 0.14)
 _PLAYHEAD_CAP_RGBA: Final[tuple[float, float, float, float]] = (1.000, 0.340, 0.400, 1.0)
+_MIX_BTN_IDLE_FILL_RGBA: Final[tuple[float, float, float, float]] = (0.105, 0.130, 0.185, 0.92)
+_MIX_BTN_IDLE_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.215, 0.265, 0.365, 0.92)
+_MIX_BTN_HOVER_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.480, 0.780, 0.980, 0.96)
+_MIX_BTN_MUTE_FILL_RGBA: Final[tuple[float, float, float, float]] = (0.851, 0.467, 0.024, 0.96)
+_MIX_BTN_MUTE_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.984, 0.749, 0.141, 1.0)
+_MIX_BTN_SOLO_FILL_RGBA: Final[tuple[float, float, float, float]] = (0.008, 0.518, 0.780, 0.96)
+_MIX_BTN_SOLO_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.220, 0.741, 0.973, 1.0)
+_CLIP_HUD_PILL_BG_RGBA: Final[tuple[float, float, float, float]] = (0.055, 0.072, 0.108, 0.84)
+_CLIP_HUD_PILL_BORDER_RGBA: Final[tuple[float, float, float, float]] = (0.210, 0.265, 0.375, 0.78)
 
 _TEXT_PRIMARY_RGBA: Final[tuple[float, float, float, float]] = (0.945, 0.965, 0.992, 0.96)
 _TEXT_META_RGBA: Final[tuple[float, float, float, float]] = (0.580, 0.775, 0.985, 0.92)
@@ -1742,6 +1753,48 @@ class TimelineGpuEngine:
                             radius_px=1.0,
                         )
 
+                # Direct-manipulation [M] / [S] lane header mix pills (strictly inside x < 116)
+                mix_rects = layout.lane_mix_button_rects(lane)
+                if mix_rects is not None:
+                    m_rect, s_rect = mix_rects
+                    primary_clip = lane.layers[0].clip
+                    lane_all_muted = all(layer.clip.muted for layer in lane.layers)
+                    lane_any_solo = any(layer.clip.solo for layer in lane.layers)
+                    for action_name, b_rect, is_on, on_fill, on_border in (
+                        (
+                            "mute",
+                            m_rect,
+                            lane_all_muted,
+                            _MIX_BTN_MUTE_FILL_RGBA,
+                            _MIX_BTN_MUTE_BORDER_RGBA,
+                        ),
+                        (
+                            "solo",
+                            s_rect,
+                            lane_any_solo,
+                            _MIX_BTN_SOLO_FILL_RGBA,
+                            _MIX_BTN_SOLO_BORDER_RGBA,
+                        ),
+                    ):
+                        if b_rect.y < rulers_bottom or b_rect.bottom > logical_h:
+                            continue
+                        is_hov = state.hovered_lane_mix_button == (
+                            primary_clip.clip_id,
+                            action_name,
+                        )
+                        _push(
+                            bg_rects,
+                            (b_rect.x, b_rect.y, b_rect.width, b_rect.height),
+                            on_fill if is_on else _MIX_BTN_IDLE_FILL_RGBA,
+                            (
+                                _MIX_BTN_HOVER_BORDER_RGBA
+                                if is_hov
+                                else (on_border if is_on else _MIX_BTN_IDLE_BORDER_RGBA)
+                            ),
+                            border_px=1.3 if (is_hov or is_on) else 0.9,
+                            radius_px=3.0,
+                        )
+
             # Lane waveform background
             l_fill = (
                 _HEADER_TRACK_BAR_RGBA
@@ -1840,6 +1893,37 @@ class TimelineGpuEngine:
                             _CLIP_TRIM_ACTIVE_RGBA if out_active else _CLIP_TRIM_HANDLE_RGBA,
                             radius_px=1.0,
                         )
+
+                    # Sleek top-left clip HUD telemetry pill (studio mode only, clear of waveform)
+                    if (
+                        lane.header_width > 0.0
+                        and not lane.is_overlaid
+                        and (cx1 - cx0) >= 118.0
+                        and vis_h >= 54.0
+                    ):
+                        hud_txt = self._clip_hud_caption(clip)
+                        pill_w = min(cx1 - cx0 - 14.0, float(len(hud_txt) * 6 + 10))
+                        pill_x = cx0 + 6.0
+                        # Shift slightly right if a warp anchor diamond sits right near clip start
+                        for anchor in clip.time_map:
+                            ax_chk = vp.frame_to_x(
+                                float(clip.timeline_offset_frames + anchor.target_frame)
+                            )
+                            if pill_x - 8.0 <= ax_chk <= pill_x + 14.0:
+                                pill_x = ax_chk + 12.0
+                                pill_w = min(pill_w, max(0.0, cx1 - pill_x - 8.0))
+                                break
+                        if pill_w >= 30.0:
+                            _push(
+                                lane_fg_rects,
+                                (pill_x, vis_y + 4.0, pill_w, 12.0),
+                                _CLIP_HUD_PILL_BG_RGBA,
+                                _CLIP_SELECTED_BORDER_RGBA
+                                if is_selected
+                                else _CLIP_HUD_PILL_BORDER_RGBA,
+                                border_px=0.9,
+                                radius_px=3.0,
+                            )
 
                 # WarpAnchor stems & diamond pin markers
                 marker_y = lane.y + min(14.0, lane.height * 0.25)
@@ -1946,14 +2030,24 @@ class TimelineGpuEngine:
         # 4c. Cue Marker flags on beat ruler (drawn in bg_rects so ruler_glyphs render ON TOP!)
         #     + subtle dashed vertical cue guides down the lanes (tempo_automation-aware)
         if state.manifest.cue_markers:
-            for cue in state.manifest.cue_markers:
-                cue_frame = master_beat_to_timeline_frame(
-                    cue.position_beats,
-                    sample_rate_hz=state.manifest.sample_rate_hz,
-                    master_bpm=state.manifest.master_bpm,
-                    tempo_automation=state.manifest.tempo_automation,
-                )
-                qx = vp.frame_to_x(cue_frame)
+            sorted_cues_rect = sorted(
+                (
+                    (
+                        vp.frame_to_x(
+                            master_beat_to_timeline_frame(
+                                cue.position_beats,
+                                sample_rate_hz=state.manifest.sample_rate_hz,
+                                master_bpm=state.manifest.master_bpm,
+                                tempo_automation=state.manifest.tempo_automation,
+                            )
+                        ),
+                        cue,
+                    )
+                    for cue in state.manifest.cue_markers
+                ),
+                key=lambda pair: pair[0],
+            )
+            for c_idx, (qx, cue) in enumerate(sorted_cues_rect):
                 # Evaluate cue loop span BEFORE skipping off-screen cue starts (M2)
                 if cue.loop_length_beats is not None and cue.loop_length_beats > 0.0:
                     loop_end_frame = master_beat_to_timeline_frame(
@@ -1984,8 +2078,13 @@ class TimelineGpuEngine:
                         dash_px=6.0,
                     )
                 flag_x = max(br.x, qx)
-                flag_w = min(50.0, max(18.0, float(len(cue.label[:7]) * 6 + 8)))
-                clipped_w = min(flag_w, max(0.0, br.right - flag_x))
+                next_qx = (
+                    sorted_cues_rect[c_idx + 1][0] - 4.0
+                    if c_idx + 1 < len(sorted_cues_rect)
+                    else br.right
+                )
+                desired_w = min(84.0, max(20.0, float(len(cue.label[:12]) * 6 + 10)))
+                clipped_w = min(desired_w, max(0.0, min(br.right, next_qx) - flag_x))
                 if clipped_w >= 2.0:
                     _push(
                         bg_rects,
@@ -2009,9 +2108,14 @@ class TimelineGpuEngine:
                     dash_px=10.0,
                 )
 
-        # 6. Playhead vertical cursor + downward top cap
+        # 6. Playhead vertical cursor + soft ruby aura glow + downward top cap
         px = vp.frame_to_x(float(state.playhead_frame))
         if pr.x <= px <= pr.right:
+            _push(
+                ruler_fg_rects,
+                (max(pr.x, px - 4.0), rulers_bottom, 8.0, max(0.0, logical_h - rulers_bottom)),
+                _PLAYHEAD_AURA_RGBA,
+            )
             _push(
                 ruler_fg_rects,
                 (px - 1.0, 0.0, 2.0, logical_h),
@@ -2061,10 +2165,10 @@ class TimelineGpuEngine:
         logical_w: float,
         logical_h: float,
     ) -> tuple[list[tuple[float, ...]], list[tuple[float, ...]], list[tuple[float, ...]]]:
-        """Build crisp studio HUD text glyph instances for left headers, rulers, & empty state."""
+        """Build studio HUD text glyph instances for headers, rulers, & lane/empty overlays."""
         header_glyphs: list[tuple[float, ...]] = []
         ruler_glyphs: list[tuple[float, ...]] = []
-        empty_glyphs: list[tuple[float, ...]] = []
+        lane_glyphs: list[tuple[float, ...]] = []
 
         def _emit_text(
             target: list[tuple[float, ...]],
@@ -2172,18 +2276,37 @@ class TimelineGpuEngine:
                 ph_x = vp.frame_to_x(float(state.playhead_frame))
                 cue_flag_spans: list[tuple[float, float]] = []
                 if state.manifest.cue_markers:
-                    for cue in state.manifest.cue_markers:
-                        cue_frame = master_beat_to_timeline_frame(
-                            cue.position_beats,
-                            sample_rate_hz=state.manifest.sample_rate_hz,
-                            master_bpm=state.manifest.master_bpm,
-                            tempo_automation=state.manifest.tempo_automation,
-                        )
-                        raw_qx = vp.frame_to_x(cue_frame)
+                    sorted_cues = sorted(
+                        (
+                            (
+                                vp.frame_to_x(
+                                    master_beat_to_timeline_frame(
+                                        cue.position_beats,
+                                        sample_rate_hz=state.manifest.sample_rate_hz,
+                                        master_bpm=state.manifest.master_bpm,
+                                        tempo_automation=state.manifest.tempo_automation,
+                                    )
+                                ),
+                                cue,
+                            )
+                            for cue in state.manifest.cue_markers
+                        ),
+                        key=lambda pair: pair[0],
+                    )
+                    for c_idx, (raw_qx, cue) in enumerate(sorted_cues):
                         if raw_qx < br.x - 2.0 or raw_qx > br.right + 2.0:
                             continue
                         qx = max(br.x, raw_qx)
-                        fw = min(50.0, max(18.0, float(len(cue.label[:7]) * 6 + 8)))
+                        next_qx = (
+                            sorted_cues[c_idx + 1][0] - 4.0
+                            if c_idx + 1 < len(sorted_cues)
+                            else br.right
+                        )
+                        fw = min(
+                            84.0,
+                            max(20.0, float(len(cue.label[:12]) * 6 + 10)),
+                            max(0.0, min(br.right, next_qx) - qx),
+                        )
                         cue_flag_spans.append((qx - 3.0, qx + fw + 4.0))
                 last_right = br.x - 100.0
                 for tl_frame, beat in mapped_beat_timeline_frames(ref_track.beat_grid, ref_primary):
@@ -2211,26 +2334,42 @@ class TimelineGpuEngine:
                     )
                     last_right = end_x
 
-        # 3b. Cue marker labels tucked inside beat-ruler flags
+        # 3b. Cue marker labels tucked inside beat-ruler flags (full up to 12 chars)
         if state.manifest.cue_markers and br.height >= 12.0:
-            for cue in state.manifest.cue_markers:
-                cue_frame = master_beat_to_timeline_frame(
-                    cue.position_beats,
-                    sample_rate_hz=state.manifest.sample_rate_hz,
-                    master_bpm=state.manifest.master_bpm,
-                    tempo_automation=state.manifest.tempo_automation,
-                )
-                qx = vp.frame_to_x(cue_frame)
+            sorted_cues_lbl = sorted(
+                (
+                    (
+                        vp.frame_to_x(
+                            master_beat_to_timeline_frame(
+                                cue.position_beats,
+                                sample_rate_hz=state.manifest.sample_rate_hz,
+                                master_bpm=state.manifest.master_bpm,
+                                tempo_automation=state.manifest.tempo_automation,
+                            )
+                        ),
+                        cue,
+                    )
+                    for cue in state.manifest.cue_markers
+                ),
+                key=lambda pair: pair[0],
+            )
+            for c_idx, (qx, cue) in enumerate(sorted_cues_lbl):
                 if qx < br.x - 2.0 or qx > br.right - 12.0:
                     continue
                 flag_x = max(br.x, qx)
+                next_qx = (
+                    sorted_cues_lbl[c_idx + 1][0] - 4.0
+                    if c_idx + 1 < len(sorted_cues_lbl)
+                    else br.right
+                )
+                avail_flag_w = min(76.0, max(0.0, min(br.right, next_qx) - flag_x - 6.0))
                 _emit_text(
                     ruler_glyphs,
-                    cue.label[:7].upper(),
-                    flag_x + 3.0,
+                    cue.label[:12].upper(),
+                    flag_x + 4.0,
                     br.y + max(2.0, (br.height - _FONT_GLYPH_H) * 0.5),
                     (0.04, 0.06, 0.10, 0.96),
-                    max_width_px=min(40.0, max(0.0, br.right - flag_x - 4.0)),
+                    max_width_px=avail_flag_w,
                 )
 
         # 4. Left Track & Stem Sub-Lane Header Labels (strictly inside x <= header_w - 30!)
@@ -2249,6 +2388,31 @@ class TimelineGpuEngine:
             text_x = lane.header_x + 14.0
             # Keep right edge [header_w - 32 .. header_w] clear for mode bars & scissor!
             safe_max_w = max(0.0, lane.header_width - 46.0)
+            mix_rects = layout.lane_mix_button_rects(lane)
+            visible_m_rect: Rect2D | None = (
+                mix_rects[0]
+                if (
+                    mix_rects is not None
+                    and mix_rects[0].y >= rulers_bottom
+                    and mix_rects[0].bottom <= logical_h
+                )
+                else None
+            )
+
+            def _line_max_w(
+                line_y: float,
+                *,
+                _base_w: float = safe_max_w,
+                _tx: float = text_x,
+                _m_rect: Rect2D | None = visible_m_rect,
+            ) -> float:
+                if _m_rect is None:
+                    return _base_w
+                if (line_y + _FONT_GLYPH_H) >= (_m_rect.y - 2.0) and line_y <= (
+                    _m_rect.bottom + 2.0
+                ):
+                    return min(_base_w, max(0.0, _m_rect.x - _tx - 4.0))
+                return _base_w
 
             if lane.is_track_header:
                 title = (
@@ -2291,7 +2455,7 @@ class TimelineGpuEngine:
                     text_x,
                     line1_y,
                     stem_txt_col,
-                    max_width_px=safe_max_w,
+                    max_width_px=_line_max_w(line1_y),
                 )
                 if vis_h >= 34.0:
                     line2_y = line1_y + 13.0
@@ -2302,7 +2466,7 @@ class TimelineGpuEngine:
                             text_x,
                             line2_y,
                             _TEXT_DIM_RGBA,
-                            max_width_px=safe_max_w,
+                            max_width_px=_line_max_w(line2_y),
                         )
                     else:
                         tag_txt, tag_col = self._clip_status_badge(lane.layers[0].clip)
@@ -2312,7 +2476,7 @@ class TimelineGpuEngine:
                             text_x,
                             line2_y,
                             tag_col,
-                            max_width_px=safe_max_w,
+                            max_width_px=_line_max_w(line2_y),
                         )
                 continue
 
@@ -2329,7 +2493,7 @@ class TimelineGpuEngine:
                 text_x,
                 line1_y,
                 _TEXT_PRIMARY_RGBA,
-                max_width_px=safe_max_w,
+                max_width_px=_line_max_w(line1_y),
             )
 
             if vis_h >= 34.0 and track is not None:
@@ -2339,13 +2503,14 @@ class TimelineGpuEngine:
                 if track.key_analysis is not None:
                     meta_parts.append(track.key_analysis.camelot.code)
                 meta_str = " \u00b7 ".join(meta_parts) if meta_parts else "UNANALYZED"
+                line2_y = line1_y + 13.0
                 _emit_text(
                     header_glyphs,
                     meta_str,
                     text_x,
-                    line1_y + 13.0,
+                    line2_y,
                     _TEXT_META_RGBA,
-                    max_width_px=safe_max_w,
+                    max_width_px=_line_max_w(line2_y),
                 )
 
             if vis_h >= 50.0:
@@ -2363,14 +2528,73 @@ class TimelineGpuEngine:
                 else:
                     sub_txt = "NO CLIPS"
                     sub_col = _TEXT_DIM_RGBA
+                line3_y = line1_y + 27.0
                 _emit_text(
                     header_glyphs,
                     sub_txt,
                     text_x,
-                    line1_y + 27.0,
+                    line3_y,
                     sub_col,
-                    max_width_px=safe_max_w,
+                    max_width_px=_line_max_w(line3_y),
                 )
+
+        # 4b. Direct-manipulation M / S glyph letters & Clip Top-Bar HUD pills
+        for lane in layout.lanes:
+            if lane.is_track_header or lane.bottom <= rulers_bottom or lane.y >= logical_h:
+                continue
+            vis_y = max(rulers_bottom, lane.y)
+            vis_h = min(logical_h, lane.bottom) - vis_y
+
+            mix_rects = layout.lane_mix_button_rects(lane)
+            if mix_rects is not None:
+                m_rect, s_rect = mix_rects
+                lane_all_muted = all(layer.clip.muted for layer in lane.layers)
+                lane_any_solo = any(layer.clip.solo for layer in lane.layers)
+                for glyph_ch, b_rect, is_on in (
+                    ("M", m_rect, lane_all_muted),
+                    ("S", s_rect, lane_any_solo),
+                ):
+                    if b_rect.y < rulers_bottom or b_rect.bottom > logical_h:
+                        continue
+                    _emit_text(
+                        header_glyphs,
+                        glyph_ch,
+                        b_rect.x + 6.0,
+                        b_rect.y + 4.0,
+                        (1.0, 1.0, 1.0, 0.98) if is_on else _TEXT_MUTED_RGBA,
+                        max_width_px=10.0,
+                    )
+
+            if lane.header_width > 0.0 and not lane.is_overlaid and vis_h >= 54.0:
+                for layer in lane.layers:
+                    clip = layer.clip
+                    tmap = layer.time_map
+                    cx0 = max(lane.x, vp.frame_to_x(float(tmap.active_timeline_start_frame)))
+                    cx1 = min(lane.right, vp.frame_to_x(float(tmap.active_timeline_end_frame)))
+                    if (cx1 - cx0) < 118.0:
+                        continue
+                    hud_txt = self._clip_hud_caption(clip)
+                    pill_x = cx0 + 6.0
+                    pill_w = min(cx1 - cx0 - 14.0, float(len(hud_txt) * 6 + 10))
+                    for anchor in clip.time_map:
+                        ax_chk = vp.frame_to_x(
+                            float(clip.timeline_offset_frames + anchor.target_frame)
+                        )
+                        if pill_x - 8.0 <= ax_chk <= pill_x + 14.0:
+                            pill_x = ax_chk + 12.0
+                            pill_w = min(pill_w, max(0.0, cx1 - pill_x - 8.0))
+                            break
+                    if pill_w >= 30.0:
+                        _emit_text(
+                            lane_glyphs,
+                            hud_txt,
+                            pill_x + 5.0,
+                            vis_y + 6.5,
+                            _TEXT_PRIMARY_RGBA
+                            if clip.clip_id == state.selected_clip_id
+                            else _TEXT_META_RGBA,
+                            max_width_px=max(0.0, pill_w - 8.0),
+                        )
 
         # 5. Empty-workspace onboarding copy centered inside empty lane card
         if self._show_empty_placeholder and not state.manifest.tracks and not state.manifest.clips:
@@ -2394,7 +2618,7 @@ class TimelineGpuEngine:
                     w_px = min(inner_max_w, max(0.0, len(line_txt) * adv - scale))
                     lx = card_x + 0.5 * (card_w - w_px)
                     _emit_text(
-                        empty_glyphs,
+                        lane_glyphs,
                         line_txt,
                         lx,
                         line_y,
@@ -2422,7 +2646,18 @@ class TimelineGpuEngine:
                     scale=1.0,
                 )
 
-        return (header_glyphs, ruler_glyphs, empty_glyphs)
+        return (header_glyphs, ruler_glyphs, lane_glyphs)
+
+    @classmethod
+    def _clip_hud_caption(cls, clip: StemClip) -> str:
+        stem_short = _STEM_DISPLAY_SHORT.get(clip.stem_kind, clip.stem_kind.value.upper())
+        parts: list[str] = [stem_short]
+        tag_txt, _ = cls._clip_status_badge(clip)
+        if tag_txt != "ACTIVE":
+            parts.append(tag_txt)
+        if abs(clip.gain_db) >= 0.15:
+            parts.append(f"{clip.gain_db:+.1f}DB")
+        return " \u00b7 ".join(parts)
 
     @staticmethod
     def _clip_status_badge(clip: StemClip) -> tuple[str, tuple[float, float, float, float]]:
@@ -2576,7 +2811,7 @@ class TimelineGpuEngine:
             self._ensure_rect_storage(len(rect_bytes))
             self._device.queue.write_buffer(self._rect_storage_buf, 0, rect_bytes)
 
-        header_glyphs, ruler_glyphs, empty_glyphs = self._build_text_instances(
+        header_glyphs, ruler_glyphs, lane_glyphs = self._build_text_instances(
             state,
             render_vp,
             layout,
@@ -2585,8 +2820,8 @@ class TimelineGpuEngine:
         )
         n_hdr_glyphs = len(header_glyphs)
         n_ruler_glyphs = len(ruler_glyphs)
-        n_empty_glyphs = len(empty_glyphs)
-        all_glyphs = header_glyphs + ruler_glyphs + empty_glyphs
+        n_lane_glyphs = len(lane_glyphs)
+        all_glyphs = header_glyphs + ruler_glyphs + lane_glyphs
         if all_glyphs:
             glyph_arr = np.asarray(all_glyphs, dtype=np.float32)
             glyph_bytes = np.ascontiguousarray(glyph_arr, dtype=np.float32).tobytes()
@@ -2644,10 +2879,10 @@ class TimelineGpuEngine:
                 rpass.set_pipeline(self._rect_pipeline)
                 rpass.set_bind_group(0, self._rect_bg)
                 rpass.draw(6, n_lane_fg, 0, n_bg)
-            if n_empty_glyphs > 0:
+            if n_lane_glyphs > 0:
                 rpass.set_pipeline(self._text_pipeline)
                 rpass.set_bind_group(0, self._text_bg)
-                rpass.draw(6, n_empty_glyphs, 0, n_hdr_glyphs + n_ruler_glyphs)
+                rpass.draw(6, n_lane_glyphs, 0, n_hdr_glyphs + n_ruler_glyphs)
 
         # 3a. Crisp HUD typography for left track/stem headers (scissored strictly to header gutter)
         if n_hdr_glyphs > 0 and raw_sc_x > 0:
@@ -2891,6 +3126,8 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
     loop_region_changed = QtCore.Signal(bool, int, int)  # (enabled, start_frame, end_frame)
     phrase_clicked = QtCore.Signal(int)  # phrase start timeline frame
     phrase_loop_requested = QtCore.Signal(int, int)  # (start_frame, end_frame)
+    lane_mix_toggle_requested = QtCore.Signal(str, str)  # (clip_id, "mute" | "solo")
+    lane_clips_mix_toggle_requested = QtCore.Signal(object, str)  # (tuple[str, ...], action)
     drag_finished = QtCore.Signal()
 
     def __init__(
@@ -3572,7 +3809,23 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             super().mousePressEvent(event)
             return
 
-        # 1. Track header collapse/expand/overlay toggle click
+        # 1a. Direct-manipulation [M] / [S] lane header mix pill click
+        mix_hit = layout.hit_test_lane_mix_button(
+            px,
+            py,
+            viewport_height_px=state.viewport.viewport_height_px,
+        )
+        if mix_hit is not None:
+            self._controller.set_selected_clip(mix_hit.clip_id)
+            self._controller.set_selected_warp_anchor(None)
+            self.clip_selected.emit(mix_hit.clip_id)
+            self.lane_mix_toggle_requested.emit(mix_hit.clip_id, mix_hit.action)
+            self.lane_clips_mix_toggle_requested.emit(mix_hit.clip_ids, mix_hit.action)
+            self._schedule_draw()
+            event.accept()
+            return
+
+        # 1b. Track header collapse/expand/overlay toggle click
         toggle_track_id = layout.hit_test_collapse_toggle(px, py)
         if toggle_track_id is not None:
             self.cycle_track_lane_mode(toggle_track_id)
@@ -3921,18 +4174,32 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
             event.accept()
             return
 
-        # Idle hover feedback on WarpAnchor pins, clip trim edges, clips, & phrase ruler blocks
+        # Idle hover feedback on lane M/S pills, WarpAnchor pins, clip edges, clips, & phrases
         layout = state.compute_layout()
-        anchor_hit = layout.hit_test_warp_anchor(px, py, vp)
+        mix_hit = layout.hit_test_lane_mix_button(
+            px,
+            py,
+            viewport_height_px=state.viewport.viewport_height_px,
+        )
+        new_hover_mix = (mix_hit.clip_id, mix_hit.action) if mix_hit is not None else None
+        anchor_hit = None if mix_hit is not None else layout.hit_test_warp_anchor(px, py, vp)
         new_hover_anchor = (
             (anchor_hit.clip_id, anchor_hit.anchor_index) if anchor_hit is not None else None
         )
-        edge_hit = None if anchor_hit is not None else layout.hit_test_clip_edge(px, py, vp)
+        edge_hit = (
+            None
+            if (mix_hit is not None or anchor_hit is not None)
+            else layout.hit_test_clip_edge(px, py, vp)
+        )
         new_hover_edge = (edge_hit.clip.clip_id, edge_hit.edge) if edge_hit is not None else None
         hit_clip = (
             edge_hit.clip
             if edge_hit is not None
-            else (None if anchor_hit is not None else layout.hit_test_clip(px, py, vp))
+            else (
+                None
+                if (mix_hit is not None or anchor_hit is not None)
+                else layout.hit_test_clip(px, py, vp)
+            )
         )
         new_hover_clip = hit_clip.clip_id if hit_clip is not None else None
 
@@ -3946,6 +4213,9 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         new_hover_phrase = phrase_hit.phrase_index if phrase_hit is not None else None
 
         dirty = False
+        if new_hover_mix != state.hovered_lane_mix_button:
+            self._controller.set_hovered_lane_mix_button(new_hover_mix)
+            dirty = True
         if new_hover_anchor != state.hovered_warp_anchor:
             self._controller.set_hovered_warp_anchor(new_hover_anchor)
             dirty = True
@@ -3962,6 +4232,8 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         # Contextual studio pointer cursor
         if self._space_held:
             self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        elif mix_hit is not None:
+            self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         elif anchor_hit is not None or edge_hit is not None:
             self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
         elif phrase_hit is not None or layout.hit_test_collapse_toggle(px, py) is not None:
@@ -3979,12 +4251,14 @@ class WaveformTimelineWidget(QRenderWidget):  # type: ignore[misc]
         if not self._disposed:
             state = self._controller.state
             dirty = (
-                state.hovered_warp_anchor is not None
+                state.hovered_lane_mix_button is not None
+                or state.hovered_warp_anchor is not None
                 or state.hovered_clip_edge is not None
                 or state.hovered_clip_id is not None
                 or state.hovered_phrase_index is not None
             )
             if dirty:
+                self._controller.set_hovered_lane_mix_button(None)
                 self._controller.set_hovered_warp_anchor(None)
                 self._controller.set_hovered_clip_edge(None)
                 self._controller.set_hovered_clip(None)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import shutil
 import struct
@@ -34,6 +35,7 @@ from mashup_studio.app import find_bundled_executable
 from mashup_studio.contracts import (
     DEFAULT_NI_STEM_SPECS,
     AudioProcessingError,
+    ContractValidationError,
     StemMuxCodec,
     StemMuxRequest,
     StemTrackSpec,
@@ -168,6 +170,18 @@ def _pack_itunes_freeform_atom(name: str, value: str, *, mean: str = _ITUNES_MEA
     return _pack_box(b"----", mean_box + name_box + data_box)
 
 
+def _validate_stem_bpm(bpm: float) -> float:
+    """Validate optional BPM for Apple ``tmpo`` integer and freeform ``bpm`` atoms."""
+    if (
+        isinstance(bpm, bool)
+        or not isinstance(bpm, (int, float))
+        or not math.isfinite(bpm)
+        or not (0.0 < float(bpm) <= 65_535.0)
+    ):
+        raise ContractValidationError(f"bpm must be a finite float in (0, 65535], got {bpm!r}.")
+    return float(bpm)
+
+
 def _build_apple_ilst_items(
     *,
     title: str | None = None,
@@ -187,10 +201,16 @@ def _build_apple_ilst_items(
         items.append(_pack_box(b"\xa9ART", _pack_ilst_data_box(1, artist.encode("utf-8"))))
         replaced_types.add(b"\xa9ART")
     if bpm is not None:
-        tmpo_int = max(0, min(65_535, round(float(bpm))))
-        items.append(_pack_box(b"tmpo", _pack_ilst_data_box(21, struct.pack(">H", tmpo_int))))
+        valid_bpm = _validate_stem_bpm(bpm)
+        tmpo_int = max(0, min(65_535, round(valid_bpm)))
+        # QuickTime type 21 is big-endian signed int (1/2/3/4/8B); pack >h up to 32767
+        # and >i for 32768..65535 so signed decoding never wraps negative.
+        tmpo_bytes = (
+            struct.pack(">h", tmpo_int) if tmpo_int <= 32_767 else struct.pack(">i", tmpo_int)
+        )
+        items.append(_pack_box(b"tmpo", _pack_ilst_data_box(21, tmpo_bytes)))
         replaced_types.add(b"tmpo")
-        bpm_str = _format_bpm_tag(bpm)
+        bpm_str = _format_bpm_tag(valid_bpm)
         items.append(_pack_itunes_freeform_atom("bpm", bpm_str))
         replaced_freeform.add("bpm")
     if key_text:
@@ -675,6 +695,7 @@ def inject_ni_stem_atom(
     entire multi-hundred-MB containers into RAM, adjusts ``stco``/``co64`` chunk offsets
     whenever ``moov`` precedes ``mdat``, and replaces ``mp4_path`` atomically.
     """
+    validated_bpm = _validate_stem_bpm(bpm) if bpm is not None else None
     target = Path(mp4_path)
     json_bytes = _normalize_stem_json_bytes(stem_metadata_json)
     moov_box, file_size = _read_moov_box_from_file(target)
@@ -685,7 +706,7 @@ def inject_ni_stem_atom(
         old_moov_end=moov_box.end,
         title=title,
         artist=artist,
-        bpm=bpm,
+        bpm=validated_bpm,
         key_text=key_text,
     )
 
@@ -760,7 +781,7 @@ def _decode_ilst_data_box(data_payload: bytes) -> str | None:
         return value_bytes.decode("utf-8", errors="replace")
     if data_type == 2:  # UTF-16BE
         return value_bytes.decode("utf-16-be", errors="replace")
-    if data_type in (0, 21, 22) and len(value_bytes) in (1, 2, 4, 8):
+    if data_type in (0, 21, 22) and len(value_bytes) in (1, 2, 3, 4, 8):
         signed = data_type == 21
         return str(int.from_bytes(value_bytes, byteorder="big", signed=signed))
     if value_bytes:
@@ -982,6 +1003,7 @@ def mux_stems(
 
     output_path = Path(request.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path = output_path.resolve()
     stem_json = build_ni_stem_metadata_json(request.stem_specs)
 
     with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".stem_mux_") as tmp_dir_str:
@@ -999,7 +1021,7 @@ def mux_stems(
         staged_output = tmp_dir / f"staged_{output_path.name}"
         cmd: list[str] = [ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
         for wav_path in wav_paths:
-            cmd.extend(["-i", str(wav_path)])
+            cmd.extend(["-protocol_whitelist", "file", "-i", f"file:{wav_path.resolve()}"])
 
         for idx in range(5):
             cmd.extend(["-map", f"{idx}:a:0"])
@@ -1024,7 +1046,7 @@ def mux_stems(
 
         # Use standard +faststart (NOT +use_metadata_tags) so moov/udta/meta preserves Apple
         # 'mdir' handler; standard Apple ilst atoms + NI 'stem' box are injected cleanly below.
-        cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(staged_output)])
+        cmd.extend(["-movflags", "+faststart", "-f", "mp4", f"file:{staged_output.resolve()}"])
 
         try:
             proc = subprocess.run(

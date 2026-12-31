@@ -1323,3 +1323,74 @@ def test_l1_hpcp_parameter_validation_and_non_finite_fold_rejection() -> None:
             warnings.simplefilter("error", RuntimeWarning)
             with pytest.raises(AudioProcessingError, match="NaN or Inf"):
                 fold_hpcp_36_to_12(bad_hpcp)
+
+
+def test_goal2_remediation_storage_transaction_commit_rollback_and_savepoint_guards(
+    tmp_path: Path,
+) -> None:
+    """Defect 10: COMMIT failure rolls back cleanly; savepoint guards check conn.in_transaction."""
+    db_file = tmp_path / "tx_hardening.sqlite3"
+    track_a = _make_sample_track(tag="commit-fail-a")
+    track_b = _make_sample_track(tag="commit-recover-b")
+
+    class _FailCommitConnProxy:
+        """Proxy around a real sqlite3.Connection that fails the first COMMIT while keeping tx."""
+
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.fail_next_commit = True
+            self.rollback_calls = 0
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(
+            self,
+            sql: str,
+            params: tuple[str | int | float | bytes | None, ...] | None = None,
+        ) -> sqlite3.Cursor:
+            if sql.strip().upper() == "COMMIT;" and self.fail_next_commit:
+                self.fail_next_commit = False
+                raise sqlite3.OperationalError("simulated COMMIT I/O failure")
+            if sql.strip().upper() == "ROLLBACK;":
+                self.rollback_calls += 1
+            if params is None:
+                return self._inner.execute(sql)
+            return self._inner.execute(sql, params)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    with TrackAnalysisStore(db_path=db_file) as store:
+        real_conn = store._conn
+        assert real_conn is not None
+        proxy = _FailCommitConnProxy(real_conn)
+        store._conn = cast("sqlite3.Connection", proxy)
+
+        # Failed COMMIT must issue ROLLBACK (since conn.in_transaction is True) and re-raise
+        with pytest.raises(sqlite3.OperationalError, match="simulated COMMIT"):
+            store.upsert_track(track_a)
+
+        assert proxy.rollback_calls == 1
+        assert real_conn.in_transaction is False
+        assert store.count_tracks() == 0
+
+        # Subsequent transaction works cleanly without stranded transaction state
+        store._conn = real_conn
+        store.upsert_track(track_b)
+        assert store.count_tracks() == 1
+
+        # Nested savepoint where SQLite/caller already ended the transaction must NOT mask
+        # the original exception with `sqlite3.OperationalError: no such savepoint`.
+        def _trigger_nested_rollback() -> None:
+            with store.transaction() as c1, store.transaction() as c2:
+                c2.execute("ROLLBACK;")
+                assert c1.in_transaction is False
+                raise RuntimeError("original-inner-error")
+
+        with pytest.raises(RuntimeError, match="original-inner-error"):
+            _trigger_nested_rollback()
+
+        # Store remains usable after nested rollback edge case
+        assert store.get_track(track_b.audio_sha256) == track_b
