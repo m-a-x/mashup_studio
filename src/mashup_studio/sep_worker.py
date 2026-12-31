@@ -25,6 +25,7 @@ Implements Licensing Track B multi-process source separation per ``docs/SPEC.md`
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib
 import math
 import multiprocessing
@@ -99,6 +100,11 @@ DEFAULT_POOL_WORKERS: Final[int] = 2
 DEFAULT_CANCEL_GRACE_SECONDS: Final[float] = 1.0
 DEFAULT_TEARDOWN_JOIN_SECONDS: Final[float] = 5.0
 _FINITE_CHECK_CHUNK_FRAMES: Final[int] = 262_144
+# Checkpoints >= 256 MiB (e.g., 953 MB Mel-Band RoFormer) allocate >15 GB on CPU if
+# ORT's CPU arena, memory pattern, and high-memory graph fusion remain enabled, causing
+# Linux OOM kills (SIGKILL / exitcode -9). Switching CPU sessions to low-memory mode
+# keeps peak RSS around ~4.0 GB while leaving smaller models (<256 MiB) at full speed.
+LARGE_MODEL_LOW_MEM_BYTES: Final[int] = 256 * 1024 * 1024
 
 
 class OverlapMode(IntEnum):
@@ -162,6 +168,11 @@ class _OnnxInferenceSessionProtocol(Protocol):
 class _OnnxSessionOptionsProtocol(Protocol):
     enable_mem_pattern: bool
     execution_mode: object
+
+
+class _OnnxLowMemSessionOptionsProtocol(_OnnxSessionOptionsProtocol, Protocol):
+    enable_cpu_mem_arena: bool
+    graph_optimization_level: object
 
 
 class _OnnxExecutionModeProtocol(Protocol):
@@ -924,15 +935,37 @@ def select_separation_onnx_providers(
 def _configure_session_options(
     ort_mod: _OnnxRuntimeModuleProtocol,
     providers: Sequence[str],
+    *,
+    model_size_bytes: int = 0,
 ) -> tuple[_OnnxSessionOptionsProtocol, bool, bool, str]:
     options = ort_mod.SessionOptions()
     directml = "DmlExecutionProvider" in providers
-    if directml:
+    cpu_only = not any(p != "CPUExecutionProvider" for p in providers)
+    low_mem_large_cpu = cpu_only and model_size_bytes >= LARGE_MODEL_LOW_MEM_BYTES
+    if directml or low_mem_large_cpu:
         # Per docs/SPEC.md: DirectML requires memory pattern disabled and sequential execution.
+        # Large CPU transformer checkpoints (>=256 MiB, e.g. 953 MB Mel-Band RoFormer) also
+        # disable memory pattern + CPU arena + high-memory graph passes to avoid >15 GB OOM
+        # kills (SIGKILL / exitcode -9) across repeated chunk forward passes.
         options.enable_mem_pattern = False
         exec_mode = getattr(ort_mod, "ExecutionMode", None)
         if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
             options.execution_mode = exec_mode.ORT_SEQUENTIAL
+    if low_mem_large_cpu:
+        low_mem_opts = cast("_OnnxLowMemSessionOptionsProtocol", options)
+        if hasattr(options, "enable_cpu_mem_arena"):
+            low_mem_opts.enable_cpu_mem_arena = False
+        opt_enum = getattr(ort_mod, "GraphOptimizationLevel", None)
+        if (
+            opt_enum is not None
+            and hasattr(opt_enum, "ORT_DISABLE_ALL")
+            and hasattr(options, "graph_optimization_level")
+        ):
+            low_mem_opts.graph_optimization_level = opt_enum.ORT_DISABLE_ALL
+        add_cfg = getattr(options, "add_session_config_entry", None)
+        if callable(add_cfg):
+            with contextlib.suppress(Exception):
+                add_cfg("session.disable_prepacking", "1")
     mode_name = str(getattr(options, "execution_mode", "ORT_SEQUENTIAL"))
     return options, directml, bool(options.enable_mem_pattern), mode_name
 
@@ -969,7 +1002,8 @@ def create_separation_onnx_session(
     path_obj = Path(model_path)
     if not path_obj.is_file():
         raise CacheIntegrityError(f"ONNX model checkpoint does not exist: {path_obj}")
-    if path_obj.stat().st_size == 0:
+    model_size_bytes = int(path_obj.stat().st_size)
+    if model_size_bytes == 0:
         raise CacheIntegrityError(
             f"ONNX model checkpoint {path_obj} is empty (0 bytes); re-download required."
         )
@@ -1000,7 +1034,7 @@ def create_separation_onnx_session(
         )
 
     sess_options, dml_configured, mem_pattern, exec_mode_str = _configure_session_options(
-        ort_mod, requested
+        ort_mod, requested, model_size_bytes=model_size_bytes
     )
     has_non_cpu = any(p != "CPUExecutionProvider" for p in requested)
 
@@ -1024,7 +1058,7 @@ def create_separation_onnx_session(
 
         cpu_providers = ("CPUExecutionProvider",)
         cpu_options, _, cpu_mem_pattern, cpu_exec_mode = _configure_session_options(
-            ort_mod, cpu_providers
+            ort_mod, cpu_providers, model_size_bytes=model_size_bytes
         )
         try:
             cpu_session = cast(
@@ -1064,6 +1098,35 @@ def create_separation_onnx_session(
                 f"Requested non-CPU providers {requested} for {path_obj}, but onnxruntime "
                 f"activated only {active} and allow_cpu_fallback=False."
             )
+        if model_size_bytes >= LARGE_MODEL_LOW_MEM_BYTES:
+            # Silent drop to CPU for a large checkpoint: rebuild cleanly with low-memory
+            # CPU options so the default arena/graph-fusion path cannot trigger OOM (-9).
+            del session
+            gc.collect()
+            cpu_providers = ("CPUExecutionProvider",)
+            cpu_options, _, mem_pattern, exec_mode_str = _configure_session_options(
+                ort_mod, cpu_providers, model_size_bytes=model_size_bytes
+            )
+            try:
+                session = cast(
+                    "_OnnxInferenceSessionProtocol",
+                    factory(
+                        str(path_obj),
+                        sess_options=cpu_options,
+                        providers=list(cpu_providers),
+                    ),
+                )
+            except Exception as cpu_err:
+                if is_corrupted_onnx_error(cpu_err):
+                    raise CacheIntegrityError(
+                        f"ONNX model {path_obj} has a corrupted protobuf or invalid graph "
+                        f"({type(cpu_err).__name__}: {cpu_err}). Re-download the checkpoint."
+                    ) from cpu_err
+                raise AudioProcessingError(
+                    f"ONNX session failed rebuilding low-memory CPUExecutionProvider "
+                    f"for {path_obj}: {cpu_err}"
+                ) from cpu_err
+            active = tuple(session.get_providers())
         return OnnxSeparationSession(
             session=session,
             telemetry=SeparationSessionTelemetry(
@@ -1644,6 +1707,10 @@ class OnnxStemEngine:
         session_factory: Callable[..., object] | None = None,
     ) -> None:
         self._model_path = Path(model_path)
+        try:
+            self._model_size_bytes = int(self._model_path.stat().st_size)
+        except OSError:
+            self._model_size_bytes = 0
         self._config = SeparationEngineConfig() if config is None else config
         self._expected_sha256 = expected_sha256
         self._checkpoint = checkpoint
@@ -1651,7 +1718,20 @@ class OnnxStemEngine:
         self._allow_unstated_verify = allow_unstated_verify
         self._session_factory = session_factory
 
-        self._handle = create_separation_onnx_session(
+        self._handle: OnnxSeparationSession | None = self._create_session()
+        self._last_session_telemetry = self._handle.telemetry
+        self._resolved_domain = self._detect_input_domain()
+        (
+            self._stft_n_fft,
+            self._stft_hop_length,
+            self._stft_dim_f,
+            self._stft_dim_t,
+            self._effective_segment_frames,
+        ) = self._resolve_stft_spec()
+        self._compensate = float(self._config.compensate)
+
+    def _create_session(self) -> OnnxSeparationSession:
+        return create_separation_onnx_session(
             self._model_path,
             preferred_providers=self._config.preferred_providers,
             prefer_gpu=self._config.prefer_gpu,
@@ -1664,19 +1744,25 @@ class OnnxStemEngine:
             allow_unstated_verify=self._allow_unstated_verify,
             session_factory=self._session_factory,
         )
-        self._resolved_domain = self._detect_input_domain()
-        (
-            self._stft_n_fft,
-            self._stft_hop_length,
-            self._stft_dim_f,
-            self._stft_dim_t,
-            self._effective_segment_frames,
-        ) = self._resolve_stft_spec()
-        self._compensate = float(self._config.compensate)
+
+    def _ensure_handle(self) -> OnnxSeparationSession:
+        if self._handle is None:
+            self._handle = self._create_session()
+            self._last_session_telemetry = self._handle.telemetry
+        return self._handle
+
+    def release_session(self) -> None:
+        """Release the loaded ONNX session to reclaim RAM before heavy post-processing."""
+        if self._handle is not None:
+            self._last_session_telemetry = self._handle.telemetry
+            self._handle = None
+            gc.collect()
 
     @property
     def telemetry(self) -> SeparationSessionTelemetry:
-        return self._handle.telemetry
+        if self._handle is not None:
+            return self._handle.telemetry
+        return self._last_session_telemetry
 
     @property
     def resolved_domain(self) -> ModelInputDomain:
@@ -1709,7 +1795,7 @@ class OnnxStemEngine:
         cfg_seg = self._config.segment_frames
         if self._resolved_domain is not ModelInputDomain.STFT:
             # Inspect static time dimension on 3D TIME-domain models: (B, C, T) or (B, T, C)
-            inputs = self._handle.session.get_inputs()
+            inputs = self._ensure_handle().session.get_inputs()
             eff_seg = cfg_seg
             if inputs:
                 in_shape = tuple(inputs[0].shape)
@@ -1737,7 +1823,7 @@ class OnnxStemEngine:
                         eff_seg = d1_int
             return (cfg_n_fft, cfg_hop, None, None, eff_seg)
 
-        inputs = self._handle.session.get_inputs()
+        inputs = self._ensure_handle().session.get_inputs()
         if not inputs:
             return (cfg_n_fft, cfg_hop, None, None, cfg_seg)
         in_shape = tuple(inputs[0].shape)
@@ -1796,7 +1882,7 @@ class OnnxStemEngine:
     def _detect_input_domain(self) -> ModelInputDomain:
         if self._config.input_domain is not ModelInputDomain.AUTO:
             return self._config.input_domain
-        inputs = self._handle.session.get_inputs()
+        inputs = self._ensure_handle().session.get_inputs()
         if not inputs:
             raise AudioProcessingError("ONNX separation model declares no input tensors.")
         rank = len(tuple(inputs[0].shape))
@@ -1814,20 +1900,23 @@ class OnnxStemEngine:
         input_name: str,
         feed_tensor: NDArray[np.float32],
     ) -> Sequence[object]:
+        handle = self._ensure_handle()
         try:
-            return self._handle.session.run(None, {input_name: feed_tensor})
+            return handle.session.run(None, {input_name: feed_tensor})
         except Exception as err:
             if is_corrupted_onnx_error(err):
                 raise CacheIntegrityError(
                     f"ONNX model {self._model_path} failed with invalid graph/protobuf error "
                     f"during execution: {err}"
                 ) from err
-            active = self._handle.telemetry.active_providers
+            active = handle.telemetry.active_providers
             has_non_cpu = any(p != "CPUExecutionProvider" for p in active)
             if not (self._config.allow_cpu_fallback and has_non_cpu):
                 raise AudioProcessingError(f"ONNX stem inference failed: {err}") from err
             # Hardware EP runtime failure -> transparently rebuild on CPU and retry
-            prev = self._handle.telemetry
+            prev = handle.telemetry
+            self._handle = None
+            gc.collect()
             cpu_handle = create_separation_onnx_session(
                 self._model_path,
                 preferred_providers=("CPUExecutionProvider",),
@@ -1848,6 +1937,7 @@ class OnnxStemEngine:
                     execution_mode=cpu_handle.telemetry.execution_mode,
                 ),
             )
+            self._last_session_telemetry = self._handle.telemetry
             try:
                 return self._handle.session.run(None, {input_name: feed_tensor})
             except Exception as cpu_err:
@@ -1865,7 +1955,7 @@ class OnnxStemEngine:
         bleed_gate_enabled: bool = False,
         model_produced_stems: set[StemKind] | None = None,
     ) -> dict[StemKind, NDArray[np.float32]]:
-        inputs = self._handle.session.get_inputs()
+        inputs = self._ensure_handle().session.get_inputs()
         input_meta = inputs[0]
         in_shape = tuple(input_meta.shape)
         seg_len, channels = segment.shape
@@ -1877,7 +1967,7 @@ class OnnxStemEngine:
             feed = np.ascontiguousarray(segment.T[np.newaxis, :, :], dtype=np.float32)
 
         raw_outputs = self._run_session_with_runtime_fallback(input_meta.name, feed)
-        output_metas = self._handle.session.get_outputs()
+        output_metas = self._ensure_handle().session.get_outputs()
         stem_arrays = self._map_time_outputs(
             raw_outputs,
             output_metas,
@@ -1928,7 +2018,7 @@ class OnnxStemEngine:
             window_type=self._config.stft_window,
             normalized=self._config.stft_normalized,
         )
-        inputs = self._handle.session.get_inputs()
+        inputs = self._ensure_handle().session.get_inputs()
         input_meta = inputs[0]
         full_freq_bins = int(spec.shape[1])
         orig_time_frames = int(spec.shape[2])
@@ -1974,7 +2064,7 @@ class OnnxStemEngine:
                 )
                 for out in raw_outputs
             ]
-        output_metas = self._handle.session.get_outputs()
+        output_metas = self._ensure_handle().session.get_outputs()
         stem_specs = self._map_stft_outputs(
             raw_outputs,
             output_metas,
@@ -2445,6 +2535,14 @@ class OnnxStemEngine:
             for stem_kind, buf in acc_buffers.items():
                 normalized = np.ascontiguousarray(buf * inv_weights, dtype=np.float32)
                 per_stem_chunks.setdefault(stem_kind, []).append(normalized)
+            del acc_buffers, weight_acc, inv_weights
+            if self._model_size_bytes >= LARGE_MODEL_LOW_MEM_BYTES:
+                gc.collect()
+
+        chunk_count = len(chunks)
+        del chunks, chunk_plans
+        if needs_model_resample:
+            del proc_audio
 
         stitched_stems: dict[StemKind, NDArray[np.float32]] = {}
         for stem_kind, stem_chunks in per_stem_chunks.items():
@@ -2465,6 +2563,9 @@ class OnnxStemEngine:
                     )
                 stitched = back
             stitched_stems[stem_kind] = stitched
+        del per_stem_chunks
+
+        session_telemetry = self.telemetry
 
         # Preserve Stage-0 full vocal stem before post-processing modifies vocal buffers
         raw_stage0_vocals = (
@@ -2475,6 +2576,9 @@ class OnnxStemEngine:
 
         # Post-processing Stage 1: Two-Stage Dry Lead Acapella (Karaoke -> Dereverb)
         if two_stage_dry_vocal:
+            if self._model_size_bytes >= LARGE_MODEL_LOW_MEM_BYTES:
+                # Reclaim Stage-0 large transformer RAM before loading Karaoke/Dereverb sessions.
+                self.release_session()
             vocal_audio = raw_stage0_vocals
             if vocal_audio is None:
                 raise AudioProcessingError(
@@ -2627,12 +2731,12 @@ class OnnxStemEngine:
             stems=final_stems,
             telemetry=SeparationInferenceTelemetry(
                 forward_passes=completed_passes,
-                chunk_count=len(chunks),
+                chunk_count=chunk_count,
                 overlap=ov,
                 segment_frames=seg_frames,
                 hop_frames=hop_used,
                 input_domain=self._resolved_domain,
-                session_telemetry=self._handle.telemetry,
+                session_telemetry=session_telemetry,
                 two_stage_dry_vocal=two_stage_dry_vocal,
                 bleed_gate_enabled=bleed_gate_enabled,
             ),
@@ -3127,9 +3231,19 @@ class SeparationWorkerPool:
                     job._state = JobState.FAILED
                 else:
                     exit_code = proc.exitcode
-                    job._error = AudioProcessingError(
-                        f"Separation worker subprocess exited unexpectedly (exitcode={exit_code})."
-                    )
+                    if exit_code in (-9, 137):
+                        job._error = AudioProcessingError(
+                            f"Separation worker subprocess was terminated by the OS "
+                            f"(SIGKILL / exitcode={exit_code}), typically due to insufficient "
+                            "system RAM for this model. Try closing other memory-intensive apps, "
+                            "lowering Overlap to Draft (2x), or selecting a lighter Track-B "
+                            "model (such as Kim Vocal 2 or SCNet 4-Stem)."
+                        )
+                    else:
+                        job._error = AudioProcessingError(
+                            "Separation worker subprocess exited unexpectedly "
+                            f"(exitcode={exit_code})."
+                        )
                     job._state = JobState.FAILED
 
             # Free pool slot and dispatch queued work BEFORE signalling done to callers

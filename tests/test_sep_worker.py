@@ -3270,3 +3270,274 @@ def test_p2_b_6_karaoke_dereverb_config_validation_and_hop_clamping(tmp_path: Pa
         assert resolved_explicit.karaoke_hop_length == 256
         assert resolved_explicit.dereverb_n_fft == 512
         assert resolved_explicit.dereverb_hop_length == 256
+
+
+def test_large_model_cpu_low_memory_session_options_and_sigkill_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large checkpoints (>=256 MiB) enable low-memory CPU ORT options and clear SIGKILL errors."""
+    from types import SimpleNamespace
+
+    import mashup_studio.sep_worker as sw
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.enable_mem_pattern = True
+            self.enable_cpu_mem_arena = True
+            self.execution_mode: object = "ORT_PARALLEL"
+            self.graph_optimization_level: object = "ORT_ENABLE_ALL"
+            self.config_entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            self.config_entries[key] = value
+
+    class _FakeExecMode:
+        ORT_SEQUENTIAL: object = "ORT_SEQUENTIAL"
+
+    class _FakeOptLevel:
+        ORT_DISABLE_ALL: object = "ORT_DISABLE_ALL"
+
+    class _FakeOrt:
+        ExecutionMode: sw._OnnxExecutionModeProtocol = _FakeExecMode()
+        GraphOptimizationLevel = _FakeOptLevel()
+
+        @staticmethod
+        def get_available_providers() -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        @staticmethod
+        def SessionOptions() -> _FakeSessionOptions:
+            return _FakeSessionOptions()
+
+        @staticmethod
+        def InferenceSession(
+            path_or_bytes: str,
+            sess_options: object | None = None,
+            providers: Sequence[str] | None = None,
+        ) -> sw._OnnxInferenceSessionProtocol:
+            del path_or_bytes, sess_options, providers
+            raise AssertionError("not called")
+
+    fake_ort = _FakeOrt()
+
+    # Small model (<256 MiB) on CPU keeps fast defaults (arena & graph opts untouched)
+    small_opts, _, small_mem_pat, _ = sw._configure_session_options(
+        fake_ort,
+        ("CPUExecutionProvider",),
+        model_size_bytes=64 * 1024 * 1024,
+    )
+    assert isinstance(small_opts, _FakeSessionOptions)
+    assert small_mem_pat is True
+    assert small_opts.enable_cpu_mem_arena is True
+    assert small_opts.graph_optimization_level == "ORT_ENABLE_ALL"
+    assert small_opts.config_entries == {}
+
+    # Large model (>=256 MiB, e.g. 953 MB RoFormer) on CPU engages low-memory mode (~4 GB peak)
+    large_opts, _, large_mem_pat, exec_mode = sw._configure_session_options(
+        fake_ort,
+        ("CPUExecutionProvider",),
+        model_size_bytes=sw.LARGE_MODEL_LOW_MEM_BYTES,
+    )
+    assert isinstance(large_opts, _FakeSessionOptions)
+    assert large_mem_pat is False
+    assert exec_mode == "ORT_SEQUENTIAL"
+    assert large_opts.enable_cpu_mem_arena is False
+    assert large_opts.graph_optimization_level == "ORT_DISABLE_ALL"
+    assert large_opts.config_entries.get("session.disable_prepacking") == "1"
+
+    # Large model on GPU keeps GPU graph optimizations enabled (only CPU-only uses ORT_DISABLE_ALL)
+    gpu_opts, _, gpu_mem_pat, _ = sw._configure_session_options(
+        fake_ort,
+        ("CUDAExecutionProvider", "CPUExecutionProvider"),
+        model_size_bytes=sw.LARGE_MODEL_LOW_MEM_BYTES,
+    )
+    assert isinstance(gpu_opts, _FakeSessionOptions)
+    assert gpu_mem_pat is True
+    assert gpu_opts.enable_cpu_mem_arena is True
+    assert gpu_opts.graph_optimization_level == "ORT_ENABLE_ALL"
+
+    # release_session() frees handle, preserves telemetry, and recreates cleanly on next call
+    model_path = tmp_path / "dummy_large_stub.onnx"
+    model_path.write_bytes(b"onnx-stub")
+    created_count = 0
+
+    class _FakeTimeSess:
+        def get_inputs(self) -> list[object]:
+            return [SimpleNamespace(name="mix", shape=(1, 2, 16))]
+
+        def get_outputs(self) -> list[object]:
+            return [SimpleNamespace(name="sources", shape=(1, 2, 2, 16))]
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        def run(
+            self,
+            _outs: object,
+            feed: dict[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            x = feed["mix"]
+            return [np.stack([x * 0.5, x * 0.5], axis=1)]
+
+    def _fake_factory(*_args: object, **_kwargs: object) -> _FakeTimeSess:
+        nonlocal created_count
+        created_count += 1
+        return _FakeTimeSess()
+
+    engine = OnnxStemEngine(
+        model_path,
+        config=SeparationEngineConfig(
+            segment_frames=16, chunk_frames=32, crossfade_frames=0, prefer_gpu=False
+        ),
+        session_factory=_fake_factory,
+    )
+    assert created_count == 1
+    engine.release_session()
+    assert engine.telemetry.active_providers == ("CPUExecutionProvider",)
+    out = engine.separate_array(
+        np.zeros((16, 2), dtype=np.float32),
+        stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+        sample_rate_hz=48_000,
+        overlap=2,
+    )
+    assert created_count == 2
+    assert set(out.stems.keys()) == {StemKind.VOCALS, StemKind.INSTRUMENTAL}
+
+    # Silent-drop-to-CPU rebuild on large checkpoints re-creates session with low-mem CPU opts
+    # and maps rebuild errors cleanly to AudioProcessingError (never leaking raw exceptions).
+    monkeypatch.setattr(sw, "LARGE_MODEL_LOW_MEM_BYTES", 4)
+    seen_calls: list[tuple[bool, list[str]]] = []
+
+    def _silent_drop_factory(
+        _path: str,
+        *,
+        sess_options: object = None,
+        providers: list[str] | None = None,
+    ) -> _FakeTimeSess:
+        mem_pat = bool(getattr(sess_options, "enable_mem_pattern", True))
+        seen_calls.append((mem_pat, list(providers or [])))
+        return _FakeTimeSess()
+
+    rebuilt = sw.create_separation_onnx_session(
+        model_path,
+        preferred_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+        allow_cpu_fallback=True,
+        session_factory=_silent_drop_factory,
+    )
+    assert len(seen_calls) == 2
+    assert seen_calls[0][1] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert seen_calls[1] == (False, ["CPUExecutionProvider"])
+    assert rebuilt.telemetry.fell_back_to_cpu is True
+    assert rebuilt.telemetry.enable_mem_pattern is False
+
+    fail_calls = 0
+
+    def _failing_rebuild_factory(
+        _path: str,
+        *,
+        sess_options: object = None,
+        providers: list[str] | None = None,
+    ) -> _FakeTimeSess:
+        nonlocal fail_calls
+        del sess_options, providers
+        fail_calls += 1
+        if fail_calls == 2:
+            raise RuntimeError("simulated rebuild boom")
+        return _FakeTimeSess()
+
+    with pytest.raises(AudioProcessingError, match="rebuilding low-memory CPUExecutionProvider"):
+        sw.create_separation_onnx_session(
+            model_path,
+            preferred_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+            allow_cpu_fallback=True,
+            session_factory=_failing_rebuild_factory,
+        )
+
+    # Large checkpoint with two_stage_dry_vocal=True releases Stage-0 session before Stage-1
+    engine_large = OnnxStemEngine(
+        model_path,
+        config=SeparationEngineConfig(
+            segment_frames=16, chunk_frames=32, crossfade_frames=0, prefer_gpu=False
+        ),
+        session_factory=_fake_factory,
+    )
+    from mashup_studio.stem_post import extract_dry_lead_vocal as orig_dry
+
+    released_before_stage1: list[bool] = []
+
+    def _spy_dry(
+        vocal_audio: NDArray[np.float32],
+        **kwargs: object,
+    ) -> object:
+        released_before_stage1.append(engine_large._handle is None)
+        return orig_dry(vocal_audio, sample_rate_hz=int(str(kwargs.get("sample_rate_hz", 48_000))))
+
+    monkeypatch.setattr(sw, "extract_dry_lead_vocal", _spy_dry)
+    engine_large.separate_array(
+        np.zeros((16, 2), dtype=np.float32),
+        stems=(StemKind.LEAD_VOCALS, StemKind.INSTRUMENTAL),
+        sample_rate_hz=48_000,
+        overlap=2,
+        two_stage_dry_vocal=True,
+    )
+    assert released_before_stage1 == [True]
+
+    # SIGKILL (exitcode=-9) surfaces an actionable OOM message instead of a bare exitcode
+    class _FakeKilledProc:
+        pid = 99999
+        exitcode = -9
+
+        def start(self) -> None:
+            return None
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float | None = None) -> None:
+            del timeout
+
+    class _FakePipe:
+        def poll(self, timeout: float = 0.0) -> bool:
+            del timeout
+            return False
+
+        def close(self) -> None:
+            return None
+
+    class _FakeCtx:
+        def Pipe(self, duplex: bool = False) -> tuple[_FakePipe, _FakePipe]:
+            del duplex
+            return (_FakePipe(), _FakePipe())
+
+        def Process(self, **_kwargs: object) -> _FakeKilledProc:
+            return _FakeKilledProc()
+
+    import multiprocessing
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda _m: _FakeCtx())
+    chk = ModelCheckpointRef(
+        model_id="kim-mel-band-roformer-vocals",
+        filename=model_path.name,
+        sha256="b" * 64,
+        code_license="MIT",
+        weights_tier=ModelLicenseTier.MIT,
+    )
+    with sw.SeparationWorkerPool(max_workers=1) as pool:
+        job = pool.submit(
+            source_path=model_path,
+            source_audio_sha256="a" * 64,
+            params=StemSeparationParams(
+                model_id="kim-mel-band-roformer-vocals",
+                model_sha256="b" * 64,
+                sample_rate_hz=48_000,
+                overlap=2,
+            ),
+            stems=(StemKind.VOCALS, StemKind.INSTRUMENTAL),
+            model_path=model_path,
+            model_checkpoint=chk,
+            cache_dir=tmp_path,
+            config=SeparationEngineConfig(prefer_gpu=False),
+        )
+        with pytest.raises(AudioProcessingError, match=r"SIGKILL / exitcode=-9.*RAM"):
+            job.result(timeout=5.0)

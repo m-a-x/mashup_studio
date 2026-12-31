@@ -120,6 +120,7 @@ from mashup_studio.gui_widgets import (
     CommandPaletteItem,
     IsolatorCurveWidget,
     StereoLevelMeterWidget,
+    StudioComboBox,
     StudioCommandPaletteDialog,
     StudioToastOverlay,
     TapTempoTracker,
@@ -579,7 +580,7 @@ QFrame#TimelineToolbar QPushButton {
     font-size: 11px;
 }
 QFrame#TimelineToolbar QComboBox {
-    padding: 2px 6px;
+    padding: 2px 20px 2px 6px;
     font-size: 11px;
 }
 QLabel {
@@ -897,6 +898,22 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {
     selection-background-color: #2563EB;
     selection-color: #FFFFFF;
 }
+QComboBox {
+    combobox-popup: 0;
+    padding-right: 24px;
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 20px;
+    border: none;
+    background: transparent;
+}
+QComboBox::down-arrow {
+    image: none;
+    width: 0px;
+    height: 0px;
+}
 QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover {
     border-color: #3B4B6E;
 }
@@ -909,12 +926,27 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     border-color: #1E2536;
 }
 QComboBox QAbstractItemView {
-    background-color: #141925;
+    background-color: #121724;
     color: #F1F5F9;
-    border: 1px solid #2E3B57;
+    border: 1px solid #334466;
+    border-radius: 6px;
+    padding: 3px;
     selection-background-color: #1E3A5F;
     selection-color: #FFFFFF;
     outline: none;
+}
+QComboBox QAbstractItemView::item {
+    min-height: 24px;
+    padding: 3px 10px;
+    border-radius: 4px;
+}
+QComboBox QAbstractItemView::item:hover {
+    background-color: #1B2740;
+    color: #F8FAFC;
+}
+QComboBox QAbstractItemView::item:selected {
+    background-color: #1E3A5F;
+    color: #FFFFFF;
 }
 QTableView {
     background-color: #0B0E14;
@@ -3994,7 +4026,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
         key_lbl.setObjectName("MutedLabel")
         master_row.addWidget(key_lbl)
 
-        self._master_key_combo = QtWidgets.QComboBox(transport_card)
+        self._master_key_combo = StudioComboBox(transport_card)
         for ckey in ALL_CAMELOT_KEYS:
             self._master_key_combo.addItem(
                 f"{ckey.code} · {ckey.canonical_name} ({ckey.open_key})",
@@ -4014,7 +4046,7 @@ class TransportIsolatorDock(QtWidgets.QDockWidget):
         dev_lbl.setObjectName("MutedLabel")
         dev_row.addWidget(dev_lbl)
 
-        self._device_combo = QtWidgets.QComboBox(transport_card)
+        self._device_combo = StudioComboBox(transport_card)
         self._device_combo.setSizeAdjustPolicy(
             QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -6419,7 +6451,7 @@ class ExportMashupDialog(QtWidgets.QDialog):
         fmt_lay.addWidget(self._browse_btn, 1, 3)
 
         fmt_lay.addWidget(QtWidgets.QLabel("Audio Format:", fmt_card), 2, 0)
-        self._format_combo = QtWidgets.QComboBox(fmt_card)
+        self._format_combo = StudioComboBox(fmt_card)
         self._format_combo.addItem("24-bit WAV (PCM_24 + RIFF/ID3)", ExportAudioFormat.WAV_24)
         self._format_combo.addItem("24-bit FLAC (Lossless + Vorbis)", ExportAudioFormat.FLAC_24)
         self._format_combo.addItem("320 kbps CBR MP3 (LAME + ID3)", ExportAudioFormat.MP3_320_CBR)
@@ -6433,7 +6465,7 @@ class ExportMashupDialog(QtWidgets.QDialog):
 
         self._stem_codec_label = QtWidgets.QLabel("Stem Codec:", fmt_card)
         fmt_lay.addWidget(self._stem_codec_label, 3, 0)
-        self._stem_codec_combo = QtWidgets.QComboBox(fmt_card)
+        self._stem_codec_combo = StudioComboBox(fmt_card)
         self._stem_codec_combo.addItem("ALAC (Lossless)", StemMuxCodec.ALAC)
         self._stem_codec_combo.addItem("AAC (Lossy)", StemMuxCodec.AAC)
         fmt_lay.addWidget(self._stem_codec_combo, 3, 1)
@@ -6449,13 +6481,13 @@ class ExportMashupDialog(QtWidgets.QDialog):
 
         self._id3_version_label = QtWidgets.QLabel("ID3 Tag Version:", fmt_card)
         fmt_lay.addWidget(self._id3_version_label, 4, 0)
-        self._id3_version_combo = QtWidgets.QComboBox(fmt_card)
+        self._id3_version_combo = StudioComboBox(fmt_card)
         self._id3_version_combo.addItem("ID3v2.3 (Legacy Pioneer CDJ / UTF-16)", Id3Version.ID3V2_3)
         self._id3_version_combo.addItem("ID3v2.4 (Modern UTF-8)", Id3Version.ID3V2_4)
         fmt_lay.addWidget(self._id3_version_combo, 4, 1)
 
         fmt_lay.addWidget(QtWidgets.QLabel("Key Notation:", fmt_card), 4, 2)
-        self._key_notation_combo = QtWidgets.QComboBox(fmt_card)
+        self._key_notation_combo = StudioComboBox(fmt_card)
         self._key_notation_combo.addItem("Camelot", KeyTagNotation.CAMELOT)
         self._key_notation_combo.addItem("Standard", KeyTagNotation.STANDARD)
         self._key_notation_combo.addItem("Open Key", KeyTagNotation.OPEN_KEY)
@@ -6546,7 +6578,7 @@ class ExportMashupDialog(QtWidgets.QDialog):
         master_lay.addWidget(QtWidgets.QLabel("Loudness Preset:", master_card), 2, 0)
         preset_row = QtWidgets.QHBoxLayout()
         preset_row.setSpacing(5)
-        self._mastering_preset_combo = QtWidgets.QComboBox(master_card)
+        self._mastering_preset_combo = StudioComboBox(master_card)
         self._mastering_preset_combo.addItem(
             "Streaming -14 LUFS", MasteringPreset.STREAMING_14_LUFS
         )
@@ -7587,7 +7619,7 @@ class StemSeparationDialog(QtWidgets.QDialog):
         model_row = QtWidgets.QHBoxLayout()
         model_row.setSpacing(8)
         model_row.addWidget(QtWidgets.QLabel("Checkpoint:", model_card))
-        self._model_combo = QtWidgets.QComboBox(model_card)
+        self._model_combo = StudioComboBox(model_card)
         self._model_combo.setSizeAdjustPolicy(
             QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -7673,7 +7705,7 @@ class StemSeparationDialog(QtWidgets.QDialog):
         opt_lay.addWidget(opt_title, 0, 0, 1, 2)
 
         opt_lay.addWidget(QtWidgets.QLabel("Overlap Quality:", opt_card), 1, 0)
-        self._overlap_combo = QtWidgets.QComboBox(opt_card)
+        self._overlap_combo = StudioComboBox(opt_card)
         self._overlap_combo.addItem("Draft (Overlap 2 — Fastest)", OverlapMode.DRAFT)
         self._overlap_combo.addItem("Balanced (Overlap 4 — Recommended)", OverlapMode.BALANCED)
         self._overlap_combo.addItem("High (Overlap 6 — High Detail)", OverlapMode.HIGH)
@@ -8589,7 +8621,7 @@ class CueMarkersDialog(QtWidgets.QDialog):
         grid.addWidget(self._beat_spin, 0, 3)
 
         grid.addWidget(QtWidgets.QLabel("Kind:", form_card), 1, 0)
-        self._kind_combo = QtWidgets.QComboBox(form_card)
+        self._kind_combo = StudioComboBox(form_card)
         for kind in CueKind:
             self._kind_combo.addItem(kind.value.replace("_", " ").title(), kind)
         grid.addWidget(self._kind_combo, 1, 1)
@@ -9202,7 +9234,7 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
         row1.addWidget(self._zoom_fit_btn)
 
         # Phrase Snap selector (generous width prevents "Snap: 8B"/"Snap: 16B" clipping!)
-        self._snap_combo = QtWidgets.QComboBox(toolbar)
+        self._snap_combo = StudioComboBox(toolbar)
         self._snap_combo.addItem("Snap: Off", 0)
         self._snap_combo.addItem("Snap: 4B", 4)
         self._snap_combo.addItem("Snap: 8B", 8)
@@ -9214,7 +9246,7 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
         row1.addWidget(self._snap_combo)
 
         # Lane display mode selector
-        self._lane_mode_combo = QtWidgets.QComboBox(toolbar)
+        self._lane_mode_combo = StudioComboBox(toolbar)
         self._lane_mode_combo.addItem("Lanes: Mix", LaneDisplayMode.COLLAPSED)
         self._lane_mode_combo.addItem("Lanes: 4-Stem", LaneDisplayMode.EXPANDED_STACKED)
         self._lane_mode_combo.addItem("Lanes: Overlay", LaneDisplayMode.OVERLAID)
@@ -9300,7 +9332,7 @@ class TimelineWorkspaceWidget(QtWidgets.QWidget):
         self._preset_lbl.setObjectName("MutedLabel")
         row2.addWidget(self._preset_lbl)
 
-        self._bpm_preset_combo = QtWidgets.QComboBox(toolbar)
+        self._bpm_preset_combo = StudioComboBox(toolbar)
         self._bpm_preset_combo.addItem("70-140 BPM", BpmRangePreset.BPM_70_140)
         self._bpm_preset_combo.addItem("90-180 BPM", BpmRangePreset.BPM_90_180)
         self._bpm_preset_combo.setSizeAdjustPolicy(

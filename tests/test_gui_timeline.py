@@ -3997,3 +3997,152 @@ def test_pass2_slice_c_catalog_clear_minimap_solo_and_palette_focus(
     cat2.mark_model_status(ent2.model_id, ModelStatusKind.VERIFIED_OK, result=ok_res)
     cat2.mark_model_status(ent2.model_id, ModelStatusKind.CORRUPTED)
     assert cat2.data(cat2.index(row2, 0), int(ModelCatalogRole.VERIFICATION_RESULT)) is None
+
+
+def test_studio_combo_box_collapses_after_selection_and_blocks_closed_wheel(
+    qt_app: QtWidgets.QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """StudioComboBox collapses cleanly after every selection, widens popups, and guards wheel."""
+    from mashup_studio.gui_widgets import StudioComboBox
+
+    host = QtWidgets.QWidget()
+    lay = QtWidgets.QVBoxLayout(host)
+    combo = StudioComboBox(host)
+    combo.setFixedWidth(110)
+    combo.addItem("Short", 0)
+    combo.addItem("Kim Mel-Band RoFormer (Vocals — SOTA) · 953 MB", 1)
+    combo.addItem("SCNet 4-Stem (MIT) · 52 MB", 2)
+    lay.addWidget(combo)
+    host.resize(260, 100)
+    host.show()
+    qt_app.processEvents()
+
+    activated_rows: list[int] = []
+    activated_texts: list[str] = []
+    hide_count = 0
+    orig_hide = combo.hidePopup
+
+    def _counting_hide() -> None:
+        nonlocal hide_count
+        hide_count += 1
+        orig_hide()
+
+    monkeypatch.setattr(combo, "hidePopup", _counting_hide)
+    combo.activated.connect(activated_rows.append)
+    combo.textActivated.connect(activated_texts.append)
+
+    def _is_open() -> bool:
+        return combo.is_popup_open
+
+    try:
+        # 1. Closed wheelEvent is ignored so scrolling docks/dialogs never changes selection
+        wheel_ev = QtGui.QWheelEvent(
+            QtCore.QPointF(20.0, 12.0),
+            QtCore.QPointF(20.0, 12.0),
+            QtCore.QPoint(0, 0),
+            QtCore.QPoint(0, -120),
+            QtCore.Qt.MouseButton.NoButton,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+            QtCore.Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        combo.wheelEvent(wheel_ev)
+        assert combo.currentIndex() == 0
+        assert wheel_ev.isAccepted() is False
+
+        # 2. Opening popup auto-expands view width to fit long untruncated labels
+        combo.showPopup()
+        qt_app.processEvents()
+        assert _is_open() is True
+        view = combo.view()
+        assert view.minimumWidth() > combo.width()
+
+        # 3. Press + Release on item 2 selects, collapses ONCE, emits accurate text, clears focus
+        idx2 = view.model().index(2, 0)
+        rect2 = view.visualRect(idx2)
+        pt2 = QtCore.QPointF(rect2.center())
+        hide_before = hide_count
+        QtWidgets.QApplication.sendEvent(
+            view.viewport(),
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pt2,
+                pt2,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QtWidgets.QApplication.sendEvent(
+            view.viewport(),
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                pt2,
+                pt2,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        qt_app.processEvents()
+        assert combo.currentIndex() == 2
+        assert activated_rows[-1] == 2
+        assert activated_texts[-1] == "SCNet 4-Stem (MIT) · 52 MB"
+        assert hide_count == hide_before + 1
+        assert _is_open() is False
+        assert combo.hasFocus() is False
+
+        # 4. Re-selecting ALREADY-active item 2 via Return collapses & snapshots textActivated
+        # even if an activated slot mutates the row label.
+        def _mutate_on_activate(r: int) -> None:
+            if r == 1:
+                combo.setItemText(1, "MUTATED")
+
+        combo.activated.connect(_mutate_on_activate)
+        combo.showPopup()
+        qt_app.processEvents()
+        assert _is_open() is True
+        view.setCurrentIndex(view.model().index(1, 0))
+        QtWidgets.QApplication.sendEvent(
+            view,
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Return,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        qt_app.processEvents()
+        assert combo.currentIndex() == 1
+        assert activated_texts[-1] == "Kim Mel-Band RoFormer (Vocals — SOTA) · 953 MB"
+        assert _is_open() is False
+        assert combo.hasFocus() is False
+
+        # 5. Keyboard Escape closes open popup AND clears focus so Space transport works
+        combo.setFocus()
+        combo.showPopup()
+        qt_app.processEvents()
+        assert _is_open() is True
+        QtWidgets.QApplication.sendEvent(
+            view,
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_Escape,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        qt_app.processEvents()
+        assert _is_open() is False
+        assert combo.hasFocus() is False
+
+        # 6. Clicking an open StudioComboBox header collapses it instead of reopening
+        combo.showPopup()
+        qt_app.processEvents()
+        assert _is_open() is True
+        combo.showPopup()
+        qt_app.processEvents()
+        assert _is_open() is False
+    finally:
+        host.close()
+        host.deleteLater()
+        qt_app.processEvents()

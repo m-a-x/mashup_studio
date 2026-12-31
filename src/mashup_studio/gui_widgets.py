@@ -21,6 +21,9 @@ Implements premier audio-engineering UI components under Licensing Track B
   Camelot key pills in the virtualized 5,000+ track library browser.
 - :class:`StudioCommandPaletteDialog`: keyboard-first ``Ctrl+K`` fuzzy command palette
   with category pills, shortcut keycaps, and dynamic phrase/cue jump actions.
+- :class:`StudioComboBox`: studio-grade ``QComboBox`` with guaranteed cross-platform
+  (Wayland/X11/Windows/macOS) popup collapse on selection, auto-expanding popup width,
+  accidental wheel-scroll protection, and custom antialiased vector chevron indicator.
 - :class:`StudioToastOverlay`: sleek non-blocking floating toast with optional quick
   action button (e.g. one-click Undo).
 - :class:`TapTempoTracker`: outlier-resistant DJ tap-tempo BPM estimator.
@@ -2465,6 +2468,294 @@ class StudioCommandPaletteDialog(QtWidgets.QDialog):
         return super().eventFilter(watched, event)
 
 
+# ---------------------------------------------------------------------------
+# 9. StudioComboBox — Cross-Platform Reliable Dropdown Selector
+# ---------------------------------------------------------------------------
+
+
+class StudioComboBox(QtWidgets.QComboBox):
+    """Studio-grade dropdown selector with guaranteed collapse and crisp UX.
+
+    Fixes Qt6 Wayland/WSLg and Fusion popup quirks while upgrading everyday UX:
+    - Always collapses immediately after any user selection (including re-selecting
+      the already-active item, keyboard Enter/Escape, or Wayland compositor clicks),
+      and returns keyboard focus cleanly so transport shortcuts (e.g. ``Space``)
+      remain active immediately.
+    - Clicking an already-open combo button cleanly collapses the popup instead of
+      re-opening it.
+    - Auto-expands popup width to display full untruncated item labels even when
+      the host toolbar/dock combo box is compact.
+    - Ignores accidental mouse-wheel scrolling while closed so hovering over docks
+      or dialogs never inadvertently changes keys, audio devices, or models.
+    - Paints an antialiased vector chevron that highlights and flips when open.
+    """
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._popup_open = False
+        self._popup_just_closed_at = 0.0
+        self._hovered = False
+        self._alive = True
+        self._committing_selection = False
+        self._activated_in_current_popup = False
+        self._watched_popup_win: QtWidgets.QWidget | None = None
+        self.destroyed.connect(self._mark_destroyed)
+
+        self.setMaxVisibleItems(12)
+        self.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+        popup_view = QtWidgets.QListView(self)
+        popup_view.setMouseTracking(True)
+        popup_view.setUniformItemSizes(True)
+        popup_view.setTextElideMode(QtCore.Qt.TextElideMode.ElideRight)
+        popup_view.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        popup_view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        popup_view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        popup_view.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        popup_view.setSpacing(1)
+        self.setView(popup_view)
+
+        self.activated.connect(self._on_item_activated)
+        popup_view.clicked.connect(self._on_view_clicked)
+        popup_view.installEventFilter(self)
+        popup_view.viewport().installEventFilter(self)
+
+    def _mark_destroyed(self, _obj: object = None) -> None:
+        self._alive = False
+
+    @property
+    def is_popup_open(self) -> bool:
+        """Whether the dropdown popup list is currently open."""
+        if not self._popup_open:
+            return False
+        view = self.view()
+        popup_win = view.window()
+        if popup_win is not None and popup_win is not self.window():
+            return bool(popup_win.isVisible())
+        return bool(view.isVisible())
+
+    def _compute_popup_width(self) -> int:
+        fm = self.fontMetrics()
+        max_text_w = 0
+        for idx in range(self.count()):
+            text = self.itemText(idx)
+            if text:
+                max_text_w = max(max_text_w, int(fm.horizontalAdvance(text)))
+        scrollbar_pad = 64 if self.count() > self.maxVisibleItems() else 44
+        needed = max(int(self.width()), max_text_w + scrollbar_pad)
+        max_cap = 580
+        scr = self.screen()
+        if scr is not None:
+            avail_w = int(scr.availableGeometry().width())
+            if avail_w > 120:
+                max_cap = min(max_cap, avail_w - 32)
+        return min(needed, max(int(self.width()), max_cap))
+
+    def showPopup(self) -> None:
+        if not self.isEnabled() or self.count() == 0:
+            return
+        if self._popup_open:
+            self.hidePopup()
+            return
+        view = self.view()
+        if view is not None:
+            popup_w = self._compute_popup_width()
+            view.setMinimumWidth(popup_w)
+            popup_win = view.window()
+            if popup_win is not None and popup_win is not self.window():
+                popup_win.setMinimumWidth(popup_w)
+                if self._watched_popup_win is not popup_win:
+                    popup_win.installEventFilter(self)
+                    self._watched_popup_win = popup_win
+        self._popup_open = True
+        self._activated_in_current_popup = False
+        super().showPopup()
+        self.update()
+
+    def hidePopup(self) -> None:
+        if self._popup_open:
+            self._popup_just_closed_at = time.monotonic()
+        self._popup_open = False
+        super().hidePopup()
+        view = self.view()
+        if view is not None:
+            popup_win = view.window()
+            if popup_win is not None and popup_win is not self.window() and popup_win.isVisible():
+                popup_win.hide()
+        self.update()
+
+    def _ensure_popup_closed(self) -> None:
+        if not self._alive or self._popup_open:
+            return
+        view = self.view()
+        popup_win = view.window()
+        if popup_win is not None and popup_win is not self.window() and popup_win.isVisible():
+            popup_win.hide()
+
+    def _collapse_after_selection(self) -> None:
+        was_open = self._popup_open
+        self.hidePopup()
+        if (was_open or self.hasFocus()) and not isinstance(self.window(), QtWidgets.QDialog):
+            self.clearFocus()
+        QtCore.QTimer.singleShot(0, self._ensure_popup_closed)
+
+    def _commit_row_selection(self, row: int) -> None:
+        if self._activated_in_current_popup:
+            self._collapse_after_selection()
+            return
+        if not (0 <= row < self.count()):
+            self._collapse_after_selection()
+            return
+        # Snapshot label before closing or emitting so slots mutating the combo never corrupt it.
+        item_text = self.itemText(row)
+        self._activated_in_current_popup = True
+        self._collapse_after_selection()
+        self._committing_selection = True
+        try:
+            if row != self.currentIndex():
+                self.setCurrentIndex(row)
+            self.activated.emit(row)
+            self.textActivated.emit(item_text)
+        finally:
+            self._committing_selection = False
+
+    def _on_item_activated(self, _index: int) -> None:
+        self._activated_in_current_popup = True
+        if not self._committing_selection:
+            self._collapse_after_selection()
+
+    def _on_view_clicked(self, index: QtCore.QModelIndex) -> None:
+        if not index.isValid():
+            return
+        if not bool(index.flags() & QtCore.Qt.ItemFlag.ItemIsEnabled):
+            return
+        if self._activated_in_current_popup:
+            self._collapse_after_selection()
+            return
+        self._commit_row_selection(int(index.row()))
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            if self._popup_open:
+                self.hidePopup()
+                event.accept()
+                return
+            if (time.monotonic() - self._popup_just_closed_at) < 0.18:
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        if not self._popup_open:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        etype = event.type()
+        if (
+            self._watched_popup_win is not None
+            and watched is self._watched_popup_win
+            and etype in (QtCore.QEvent.Type.Hide, QtCore.QEvent.Type.Close)
+        ):
+            if self._popup_open:
+                self._popup_just_closed_at = time.monotonic()
+                self._popup_open = False
+                self.update()
+            return False
+        view = self.view()
+        if view is not None:
+            if (
+                watched is view
+                and etype in (QtCore.QEvent.Type.Hide, QtCore.QEvent.Type.Close)
+                and self._popup_open
+            ):
+                self._popup_just_closed_at = time.monotonic()
+                self._popup_open = False
+                self.update()
+                return False
+            if (
+                watched is view.viewport()
+                and etype == QtCore.QEvent.Type.MouseButtonRelease
+                and isinstance(event, QtGui.QMouseEvent)
+                and event.button() == QtCore.Qt.MouseButton.LeftButton
+            ):
+                if self._activated_in_current_popup:
+                    if self._popup_open:
+                        self._collapse_after_selection()
+                    return True
+                pos = event.position().toPoint()
+                idx = view.indexAt(pos)
+                if idx.isValid() and bool(idx.flags() & QtCore.Qt.ItemFlag.ItemIsEnabled):
+                    self._commit_row_selection(int(idx.row()))
+                    return True
+            if (
+                watched is view
+                and etype == QtCore.QEvent.Type.KeyPress
+                and isinstance(event, QtGui.QKeyEvent)
+            ):
+                key = event.key()
+                if key == QtCore.Qt.Key.Key_Escape:
+                    self._collapse_after_selection()
+                    return True
+                if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
+                    if self._activated_in_current_popup:
+                        if self._popup_open:
+                            self._collapse_after_selection()
+                        return True
+                    cur = view.currentIndex()
+                    if cur.isValid() and bool(cur.flags() & QtCore.Qt.ItemFlag.ItemIsEnabled):
+                        self._commit_row_selection(int(cur.row()))
+                        return True
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QtGui.QPainter(self)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            if not self.isEnabled():
+                color = QtGui.QColor("#475569")
+            elif self._popup_open:
+                color = QtGui.QColor("#38BDF8")
+            elif self._hovered or self.hasFocus():
+                color = QtGui.QColor("#CBD5E1")
+            else:
+                color = QtGui.QColor("#7D8FA9")
+            pen = QtGui.QPen(color, 1.55)
+            pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+
+            cx = float(self.width()) - 11.0
+            cy = float(self.height()) * 0.5
+            half_w = 3.4
+            half_h = 1.8
+            path = QtGui.QPainterPath()
+            if self._popup_open:
+                path.moveTo(cx - half_w, cy + half_h)
+                path.lineTo(cx, cy - half_h)
+                path.lineTo(cx + half_w, cy + half_h)
+            else:
+                path.moveTo(cx - half_w, cy - half_h)
+                path.lineTo(cx, cy + half_h)
+                path.lineTo(cx + half_w, cy - half_h)
+            painter.drawPath(path)
+        finally:
+            painter.end()
+
+
 __all__ = [
     "CAMELOT_SECTOR_HEX",
     "BipolarDbSlider",
@@ -2473,6 +2764,7 @@ __all__ = [
     "CommandPaletteItem",
     "IsolatorCurveWidget",
     "StereoLevelMeterWidget",
+    "StudioComboBox",
     "StudioCommandPaletteDialog",
     "StudioToastOverlay",
     "TapTempoTracker",
